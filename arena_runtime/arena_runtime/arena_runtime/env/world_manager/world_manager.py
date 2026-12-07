@@ -108,10 +108,10 @@ def _outside_rects(cells: np.ndarray, rects: Sequence[tuple[tuple[int, int], tup
     return cells[keep]
 
 
-def _inside_polygon(polygon: shapely.Polygon, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+def _inside_polygon(polygon: shapely.Geometry, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     """shapely.contains_xy(polygon, xs, ys), testing only the points inside the polygon's bounds: a target area is a few
     metres across, the candidates a whole floor (1.6 M cells on the v2 twin, seconds for contains_xy over all of them)."""
-    minx, miny, maxx, maxy = polygon.bounds
+    minx, miny, maxx, maxy = shapely.bounds(polygon)
     inside = (xs >= minx) & (xs <= maxx) & (ys >= miny) & (ys <= maxy)
     idx = np.flatnonzero(inside)
     inside[idx] = shapely.contains_xy(polygon, xs[idx], ys[idx])
@@ -537,7 +537,7 @@ class WorldManager(NodeInterface):
         safe_dist: float,
         forbidden_zones: list[PositionRadius] | None = None,
         forbid: bool = True,
-        polygon: shapely.Polygon | None = None,
+        polygon: shapely.Geometry | None = None,
         level_id: str = "",
     ) -> list[Position]:
         """Sample n map positions with Euclidean safe_dist (metres) clearance from obstacles and from each other.
@@ -612,7 +612,7 @@ class WorldManager(NodeInterface):
             for safe_dist_cells in cells:
                 world_map.occupancy.available(safe_dist_cells)
 
-    def get_position_on_map(self, safe_dist: float, forbidden_zones: list[PositionRadius] | None = None, forbid: bool = True, level_id: str = "", polygon: shapely.Polygon | None = None) -> Position:
+    def get_position_on_map(self, safe_dist: float, forbidden_zones: list[PositionRadius] | None = None, forbid: bool = True, level_id: str = "", polygon: shapely.Geometry | None = None) -> Position:
         return self.get_positions_on_map(n=1, safe_dist=safe_dist, forbidden_zones=forbidden_zones, forbid=forbid, level_id=level_id, polygon=polygon)[0]
 
     id_gen = itertools.count()

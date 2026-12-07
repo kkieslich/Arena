@@ -39,6 +39,11 @@ class MissTally:
         for name in names:
             self._misses.pop(name, None)
 
+    def forget_under(self, namespace: str) -> None:
+        """Stop tracking the nodes under namespace until they answer again."""
+        prefix = f"{namespace.rstrip('/')}/"
+        self._misses = {name: count for name, count in self._misses.items() if not name.startswith(prefix)}
+
     def record(self, answered: set[str]) -> str | None:
         """Count one round and return a node that reached the limit, a round most nodes missed counts for nobody."""
         known = self._misses.keys() | answered
@@ -83,6 +88,7 @@ class NodePinger:
         # the service each node was last pinged on: a lifecycle node's get_parameters can show up in the graph before its
         # get_state, and an answer on the first must not make it a tracked plain node once the second shows up
         self._pinged_on: dict[str, str] = {}
+        self._removed: set[str] = set()
 
     def _executor_nodes(self) -> set[str]:
         """The pinging node and every node its executor spins."""
@@ -100,8 +106,8 @@ class NodePinger:
         return {name for name in self._side.node_names() if name.startswith(f"{self._root}/")} if self._side is not None else set()
 
     def _targets(self) -> dict[str, str]:
-        """Each node under the root outside this process, and the service to ping it on."""
-        services = {name for name, _ in self._node.get_service_names_and_types() if name.startswith(f"{self._root}/")}
+        """Each node under the root outside this process and outside removed robots' namespaces, and the service to ping it on."""
+        services = {name for name, _ in self._node.get_service_names_and_types() if name.startswith(f"{self._root}/") and not any(name.startswith(prefix) for prefix in self._removed)}
         nodes = {name.removesuffix(_PARAM_SERVICE) for name in services if name.endswith(_PARAM_SERVICE)} - self._executor_nodes() - self._side_nodes()
         nodes = {name for name in nodes if not _HELPER.search(name)}
         return {name: name + _STATE_SERVICE if name + _STATE_SERVICE in services else name + _PARAM_SERVICE for name in nodes}
@@ -135,6 +141,15 @@ class NodePinger:
         before = len(self._clients)
         self._sync_clients(self._targets(), timeout)
         return len(self._clients) - before
+
+    def forget_under(self, namespace: str) -> None:
+        """Stop pinging the nodes under the namespace of a removed robot until `track_under` names it again."""
+        self._tally.forget_under(namespace)
+        self._removed.add(f"{namespace.rstrip('/')}/")
+
+    def track_under(self, namespace: str) -> None:
+        """Ping the nodes under the namespace of a robot set up again."""
+        self._removed.discard(f"{namespace.rstrip('/')}/")
 
     async def round(self, timeout: float, *, new_episode: bool) -> str | None:
         """Ping once and return a node that stopped answering or left its active state, or None."""
