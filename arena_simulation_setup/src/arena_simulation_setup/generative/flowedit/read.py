@@ -22,7 +22,7 @@ import math
 import random
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     import shapely
 
     from arena_simulation_setup.shared.world import Door
-    from arena_simulation_setup.tree.World.model import World
+    from arena_simulation_setup.tree.World.model import Level, World
 
 TYPES_DIR = "types"
 PROVENANCE = "provenance.yaml"
@@ -134,6 +134,14 @@ class Graph:
     purposes: dict[str, str]
     #: door name -> the rooms that contain it
     doors: dict[str, list[str]]
+    #: connector ref (`elevator:*` or `stair:*`) -> destination connector refs
+    connects_floor: dict[str, list[str]] = attrs.Factory(dict)
+    #: connector ref -> floor ids containing it
+    connector_floors: dict[str, list[str]] = attrs.Factory(dict)
+    #: connector ref -> room names containing it
+    connector_rooms: dict[str, list[str]] = attrs.Factory(dict)
+    #: gated refs (`door:*`, `elevator:*`, `stair:*`) -> locked bool
+    gated: dict[str, bool] = attrs.Factory(dict)
     text_sha: str = ""
 
     def exterior_doors(self) -> list[str]:
@@ -150,12 +158,24 @@ def read_graph(scene: Scene) -> Graph:
     objects = {_name(id): Thing(_name(id), model=str(e.props.get("model", ""))) for id, e in scene.entities.items() if id.startswith("obj:")}
     purposes: dict[str, str] = {}
     doors: dict[str, list[str]] = {_name(id): [] for id in scene.entities if id.startswith("door:")}
+    connects_floor: dict[str, list[str]] = {}
+    connector_floors: dict[str, list[str]] = {}
+    connector_rooms: dict[str, list[str]] = {}
+    gated: dict[str, bool] = {}
     for f in scene.facts:
         p = dict(f.params)
         if f.verb == "has_purpose" and f.subject.startswith("room:"):
             purposes[_name(f.subject)] = _name(f.object)
         elif f.verb == "contains" and f.subject.startswith("room:") and str(f.object).startswith("door:"):
             doors.setdefault(_name(f.object), []).append(_name(f.subject))
+        elif f.verb == "contains" and f.subject.startswith("room:") and str(f.object).startswith(("elevator:", "stair:")):
+            connector_rooms.setdefault(str(f.object), []).append(_name(f.subject))
+        elif f.verb == "contains" and f.subject.startswith("floor:") and str(f.object).startswith(("elevator:", "stair:")):
+            connector_floors.setdefault(str(f.object), []).append(_name(f.subject))
+        elif f.verb == "connects_floor":
+            connects_floor.setdefault(f.subject, []).append(str(f.object))
+        elif f.verb == "gated":
+            gated[f.subject] = bool(f.object)
         if not f.subject.startswith("obj:"):
             continue
         t = objects.setdefault(_name(f.subject), Thing(_name(f.subject)))
@@ -188,7 +208,15 @@ def read_graph(scene: Scene) -> Graph:
         if not t.affords and t.service in by_service:
             source, affords = by_service[t.service]
             t.affords = [attrs.evolve(a, origin=f"obj:{source} (same service type)") for a in affords]
-    return Graph(objects, purposes, {d: sorted(set(r)) for d, r in doors.items()})
+    return Graph(
+        objects,
+        purposes,
+        {d: sorted(set(r)) for d, r in doors.items()},
+        {k: sorted(set(v)) for k, v in connects_floor.items()},
+        {k: sorted(set(v)) for k, v in connector_floors.items()},
+        {k: sorted(set(r)) for k, r in connector_rooms.items()},
+        gated,
+    )
 
 
 @attrs.frozen
@@ -211,15 +239,41 @@ class NeedPlan:
         return {"use": {"target": self.target, **use}}
 
 
-def plan_needs(graph: Graph, settings: Mapping[str, Any], floor: str, notes: list[str]) -> dict[str, NeedPlan]:
-    """Each need the graph's objects on `floor` satisfy, with the objects that serve it and how they are used."""
+def reachable_floors(graph: Graph, start_floor: str) -> set[str]:
+    """Floors reachable from `start_floor` over open `connects_floor` links in `graph`."""
+    shut = {ref for ref, locked in graph.gated.items() if locked}
+    adj: dict[str, set[str]] = {}
+    for src, dsts in graph.connects_floor.items():
+        if src in shut:
+            continue
+        for dst in dsts:
+            if dst in shut:
+                continue
+            for fa in graph.connector_floors.get(src, ()):
+                for fb in graph.connector_floors.get(dst, ()):
+                    adj.setdefault(fa, set()).add(fb)
+    seen = {start_floor}
+    stack = [start_floor]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def plan_needs(graph: Graph, settings: Mapping[str, Any], floor: str | Collection[str], notes: list[str]) -> dict[str, NeedPlan]:
+    """Each need the graph's objects on `floor` (or reachable `floors`) satisfy, with the objects that serve it and how they are used."""
+    floors = {floor} if isinstance(floor, str) else set(floor)
+    label = floor if isinstance(floor, str) else ", ".join(sorted(floors))
     by_need: dict[str, list[tuple[Thing, Affordance]]] = {}
     synthesized: set[str] = set()
     for name, t in sorted(graph.objects.items()):
         usable = t.usable()
-        if t.floor != floor:
+        if t.floor not in floors:
             if t.satisfies or usable:
-                notes.append(f"obj:{name}: on floor {t.floor!r}, people walk floor {floor!r} only, left out of the needs")
+                notes.append(f"obj:{name}: on floor {t.floor!r}, people walk floor {label!r} only, left out of the needs")
             continue
         if not usable:
             if t.satisfies:
@@ -249,7 +303,7 @@ def plan_needs(graph: Graph, settings: Mapping[str, Any], floor: str, notes: lis
         t0, a0 = chosen[0]
         target = t0.name
         if len(names) > 1:
-            if service is None or {t.name for t in graph.objects.values() if t.service == service and t.floor == floor} != set(names):
+            if service is None or {t.name for t in graph.objects.values() if t.service == service and t.floor in floors} != set(names):
                 raise ValueError(f"need:{need}: {list(names)} satisfy it, but people seek several objects only by a service type all of them, and nothing else on the floor, have")
             target = service
         if t0.dwell is None:
@@ -269,6 +323,7 @@ class Floor:
     origin: Point
     grid: Any
     statics: list[dict[str, Any]]
+    compacted: Level | None = None
 
     def shape(self, room: str) -> shapely.Polygon | None:
         import shapely
@@ -304,35 +359,57 @@ def _origins(root: Path, world: World) -> dict[str, tuple[float, float]]:
 
 def _floor(root: Path, world: World, graph: Graph) -> Floor:
     """The level people walk, with the graph's modelled objects the world does not hold stamped onto its grid."""
-    from ..scenario.occupancy import level_grid, world_statics
+    from ..scenario.formats import _working_level
+    from ..scenario.occupancy import _footprints, level_grid, world_statics
     from ..scenario.promptgen.world import Grid
 
     level = first_level(root, world)
     if level is None:
         raise ValueError(f"{root.name}: no level with zones to place people on")
     level_id = str(level["id"])
+    origins = _origins(root, world)
+    multi = len(world.levels) > 1 and bool(graph.connects_floor)
+    compacted: Level | None = None
+    sample_world = world
+    zones = list(level.get("zones") or [])
+    origin = origins.get(level_id, (0.0, 0.0))
+    if multi:
+        from arena_simulation_setup.tree.World.membership import derive
+        from arena_simulation_setup.tree.World.model import World as WorldModel
+
+        compacted = attrs.evolve(world.compact_world(origins), id=level_id)
+        sample_world = WorldModel.from_levels(compacted)
+        walkable = attrs.evolve(compacted, zones=[z for z in compacted.zones if z.floor is not None])
+        zones = list(_working_level(walkable, derive(WorldModel.from_levels(walkable), "auto")).get("zones") or [])
+        origin = (0.0, 0.0)
     held = {o.name for lv in world.levels.values() for o in lv.objects}
-    statics = list(world_statics(root, world))
+    statics = list(world_statics(root, sample_world))
     # a demand-only node (no model) is a HumanSim target, not an obstacle; the others are stamped with their true footprint,
     # as the runtime and the use-point check see them, an OBJECT_STAMP box only where the model does not resolve
-    extra = [t for t in sorted(graph.objects.values(), key=lambda t: t.name) if t.name not in held and t.floor == level_id and t.model]
+    floors = set(world.levels) if multi else {level_id}
+    extra = [t for t in sorted(graph.objects.values(), key=lambda t: t.name) if t.name not in held and t.floor in floors and t.model]
     if extra:
         from arena_simulation_setup.shared.entities import Obstacle
         from arena_simulation_setup.tree.World.view import WorldView
 
-        from ..scenario.occupancy import _footprints
-
-        prints = _footprints(WorldView(Path(root).resolve()), world, [Obstacle.parse({"name": t.name, "model": t.model, "pose": [t.x, t.y, t.yaw]}) for t in extra])
-        for t, footprint in zip(extra, prints, strict=True):
+        obstacles = []
+        poses = []
+        for t in extra:
+            ox, oy = origins.get(t.floor, (0.0, 0.0)) if multi else (0.0, 0.0)
+            px, py = t.x + ox, t.y + oy
+            poses.append((px, py))
+            obstacles.append(Obstacle.parse({"name": t.name, "model": t.model, "pose": [px, py, t.yaw]}))
+        prints = _footprints(WorldView(Path(root).resolve()), world, obstacles)
+        for t, (px, py), footprint in zip(extra, poses, prints, strict=True):
             if footprint is not None and footprint.is_empty:
                 continue
-            entry: dict[str, Any] = {"name": t.name, "model": t.model, "pose": [t.x, t.y], "radius": OBJECT_STAMP, "resolved": footprint is not None}
+            entry: dict[str, Any] = {"name": t.name, "model": t.model, "pose": [px, py], "radius": OBJECT_STAMP, "resolved": footprint is not None}
             if footprint is not None:
                 entry["polygon"] = list(footprint.exterior.coords)[:-1]
             statics.append(entry)
-    loaded = level_grid(root, statics, world)
+    loaded = level_grid(root, statics, sample_world)
     grid = None if loaded is None else Grid(occupied=loaded[0], res=loaded[1], ox=loaded[2], oy=loaded[3])
-    return Floor(root, world, level_id, list(level.get("zones") or []), _origins(root, world).get(level_id, (0.0, 0.0)), grid, statics)
+    return Floor(root, world, level_id, zones, origin, grid, statics, compacted)
 
 
 def _objects(graph: Graph, floor: Floor, notes: list[str]) -> list[dict[str, Any]]:
@@ -347,7 +424,7 @@ def _objects(graph: Graph, floor: Floor, notes: list[str]) -> list[dict[str, Any
     for name, t in sorted(graph.objects.items()):
         if name in held:
             lid, o = held[name]
-            moved = lid != t.floor or math.dist((o.pose.position.x - origins.get(lid, (0, 0))[0], o.pose.position.y - origins.get(lid, (0, 0))[1]), (t.x, t.y)) > POSE_TOLERANCE
+            moved = lid != t.floor or math.dist((o.pose.position.x, o.pose.position.y), (t.x, t.y)) > POSE_TOLERANCE
             if moved:
                 raise ValueError(f"obj:{name} is an object of world.yaml, a scenario cannot move it: move it with `flowedit edit`, which moves it in world.yaml too")
             continue
@@ -379,12 +456,15 @@ def _robot(floor: Floor, settings: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _homes(floor: Floor, robot: Mapping[str, Any] | None) -> frozenset[str]:
+    from arena_simulation_setup.tree.World.model import World as WorldModel
+
     from ..scenario.zone_screen import ref_safe_zones, screen_zones
 
     g = floor.grid
     clearance_map = None if g is None else (g.dist, g.res, g.ox, g.oy)
     route = P.route_points(robot, floor.zones) if robot else []
-    verdicts = screen_zones(floor.zones, world_root=floor.root, route=route, statics=floor.statics, min_route_clearance=P.MIN_ROUTE_CLEARANCE, robot_zones=P.robot_zones(robot or {}), clearance_map=clearance_map, world=floor.world)
+    screen_world = floor.world if floor.compacted is None else WorldModel.from_levels(floor.compacted)
+    verdicts = screen_zones(floor.zones, world_root=floor.root, route=route, statics=floor.statics, min_route_clearance=P.MIN_ROUTE_CLEARANCE, robot_zones=P.robot_zones(robot or {}), clearance_map=clearance_map, world=screen_world)
     return frozenset(ref_safe_zones(verdicts))
 
 
@@ -516,7 +596,7 @@ def _entrances(floor: Floor, graph: Graph, base: Base, settings: Mapping[str, An
     cfg = settings["entrances"]
     if float(cfg["rate"]) <= 0:
         return {}, {}
-    level = floor.world.levels[floor.level_id]
+    level = floor.compacted if floor.compacted is not None else floor.world.levels[floor.level_id]
     doors = {d.name: d for d in level.doors}
     regions: dict[str, Any] = {}
     types: dict[str, dict[str, Any]] = {}
@@ -566,6 +646,121 @@ def _entrances(floor: Floor, graph: Graph, base: Base, settings: Mapping[str, An
     return regions, types
 
 
+def _scenario_teleport_zones(site: Site, base_root: Path | None = None) -> list[dict[str, Any]]:
+    """Scenario-authored `teleport_zones` of `site.scenario` with any gated connector closed (`open` false, `belt` 0.0)."""
+    if not site.scenario:
+        return []
+    from arena_simulation_setup.tree.World.Scenario import TeleportZone
+
+    from ..scenario.formats import read_scenario
+
+    roots = [Path(site.root)] + ([Path(base_root)] if base_root is not None else [])
+    path = next((r / "scenarios" / site.scenario / "scenario.yaml" for r in roots if (r / "scenarios" / site.scenario / "scenario.yaml").is_file()), None)
+    if path is None:
+        return []
+    raw_zones = list(read_scenario(path).get("teleport_zones") or [])
+    if not raw_zones:
+        return []
+    gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
+    parsed = [TeleportZone.parse(item) for item in raw_zones]
+    kinds = {z.name: ("stair" if z.kind in ("stairs", "escalator") else "elevator") for z in parsed}
+    out: list[dict[str, Any]] = []
+    for raw, z in zip(raw_zones, parsed, strict=True):
+        ref = f"{kinds[z.name]}:{z.name}"
+        dest_refs = [f"{kinds[d]}:{d}" for d in z.destinations if d in kinds]
+        shut = not z.open or ref in gated or (bool(dest_refs) and all(d in gated for d in dest_refs))
+        item = dict(raw)
+        if shut:
+            item["open"] = False
+            item["belt"] = 0.0
+        else:
+            item.setdefault("open", bool(z.open))
+            item.setdefault("belt", float(z.belt))
+        out.append(item)
+    return out
+
+
+def connector_zones(site: Site, *, base_root: Path | None = None) -> list[dict[str, Any]]:
+    """Every vertical connector of `site` (scenario `teleport_zones`, world stairs/escalators and world elevators) in
+    HumanSim's map-frame teleport-zone form, with gated connectors closed (`open` false, `belt` 0.0)."""
+    from arena_simulation_setup.tree.World.model import elevator_doorway_pose
+
+    origins = _origins(site.root, site.world)
+    gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
+    out = _scenario_teleport_zones(site, base_root)
+    all_stairs = [s for lv in site.world.levels.values() for s in lv.stairs if s.kind != "ramp"]
+    stair_names = {s.name for s in all_stairs}
+    blocked_stairs = {s.name for s in all_stairs if f"stair:{s.name}" in gated}
+    blocked_stairs |= {s.to for s in all_stairs if s.name in blocked_stairs and s.to} | {s.name for s in all_stairs if s.to and s.to in blocked_stairs}
+    blocked_groups = {s.group for s in all_stairs if s.group and s.name in blocked_stairs}
+    if blocked_groups:
+        blocked_stairs |= {s.name for s in all_stairs if s.group in blocked_groups}
+    elev_names = {e.name for lv in site.world.levels.values() for e in lv.elevators}
+
+    def pose(p: tuple[float, float, float], ox: float, oy: float) -> dict[str, float]:
+        return {"x": round(p[0] + ox, 4), "y": round(p[1] + oy, 4), "theta": round(p[2], 6)}
+
+    for level_id, level in site.world.levels.items():
+        ox, oy = origins.get(level_id, (0.0, 0.0))
+        for s in level.stairs:
+            if s.kind == "ramp":
+                continue
+            shut = s.name in blocked_stairs
+            zone = s.teleport_zone(stair_names, running=not shut)
+            out.append(
+                {
+                    "name": zone.name,
+                    "kind": zone.kind,
+                    "destinations": list(zone.destinations),
+                    "entry": pose(zone.entry, ox, oy),
+                    "wait": pose(zone.wait, ox, oy),
+                    "hold": pose(zone.hold, ox, oy),
+                    "footprint": [{"x": round(x + ox, 4), "y": round(y + oy, 4)} for x, y in zone.footprint],
+                    "open": bool(zone.open) and not shut,
+                    "delay": float(zone.delay),
+                    "belt": 0.0 if shut else float(zone.belt),
+                }
+            )
+        for e in level.elevators:
+            ref = f"elevator:{e.name}"
+            dests = [d for d in e.destinations if d in elev_names]
+            open_dests = [d for d in dests if f"elevator:{d}" not in gated]
+            shut = ref in gated or not e.accept_outside_calls or (bool(dests) and not open_dests)
+            entry_pose = elevator_doorway_pose(e, standoff=0.3)
+            wait_pose = elevator_doorway_pose(e, standoff=0.8)
+            yaw = entry_pose.orientation.to_yaw()
+            out.append(
+                {
+                    "name": e.name,
+                    "kind": "elevator",
+                    "destinations": dests,
+                    "entry": pose((entry_pose.position.x, entry_pose.position.y, yaw), ox, oy),
+                    "wait": pose((wait_pose.position.x, wait_pose.position.y, yaw), ox, oy),
+                    "hold": pose((e.position.x, e.position.y, yaw), ox, oy),
+                    "footprint": [{"x": round(c.x + ox, 4), "y": round(c.y + oy, 4)} for c in e.cabin_corners()],
+                    "open": not shut,
+                    "delay": round(max(1.0, e.travel_time + e.transition_time * 2.0), 3),
+                    "belt": 0.0,
+                }
+            )
+    return out
+
+
+def _stopped_escalator_timeline(site: Site) -> list[dict[str, Any]]:
+    """A `t = 0` timeline entry stopping any gated world escalator half so the runtime calls `stairs_changed(..., False)`."""
+    gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
+    escs = [s for lv in site.world.levels.values() for s in lv.stairs if s.kind == "escalator"]
+    shut = {s.name for s in escs if f"stair:{s.name}" in gated}
+    shut |= {s.to for s in escs if s.name in shut and s.to} | {s.name for s in escs if s.to and s.to in shut}
+    shut_groups = {s.group for s in escs if s.group and s.name in shut}
+    if shut_groups:
+        shut |= {s.name for s in escs if s.group in shut_groups}
+    stopped = [s.name for s in escs if s.name in shut]
+    if not stopped:
+        return []
+    return [{"at": 0.0, "set": [{"entity": name, "field": "running", "value": "false"} for name in dict.fromkeys(stopped)]}]
+
+
 @attrs.define
 class Result:
     doc: dict[str, Any]
@@ -575,6 +770,8 @@ class Result:
     provenance: dict[str, Any]
     #: the world the scenario is written into
     root: Path
+    #: every vertical connector in HumanSim teleport-zone form (scenario + world), with gated ones closed (`open: False, belt: 0.0`)
+    teleport_zones: list[dict[str, Any]] = attrs.Factory(list)
 
 
 def read(site: Site, settings: Mapping[str, Any] | None = None, seed: int = 0, notes: list[str] | None = None, *, base: Site | None = None) -> Result:
@@ -589,7 +786,8 @@ def read(site: Site, settings: Mapping[str, Any] | None = None, seed: int = 0, n
     text = dumps(site.graph)
     floor = _floor(site.root, site.world, graph)
     objects = _objects(graph, floor, notes)
-    needs = plan_needs(graph, settings, floor.level_id, notes)
+    floors: str | set[str] = reachable_floors(graph, floor.level_id) if floor.compacted is not None else floor.level_id
+    needs = plan_needs(graph, settings, floors, notes)
     if not needs:
         notes.append("needs: no object on the people's level satisfies a need or affords a use, people only walk")
     robot = _robot(floor, settings)
@@ -601,6 +799,13 @@ def read(site: Site, settings: Mapping[str, Any] | None = None, seed: int = 0, n
     doc: dict[str, Any] = {"objects": objects, "humans": humans, "regions": regions}
     if robot is not None:
         doc["robots"] = [robot]
+    scenario_tz = _scenario_teleport_zones(site, people_from.floor.root)
+    if scenario_tz:
+        doc["teleport_zones"] = scenario_tz
+    timeline = _stopped_escalator_timeline(site)
+    if timeline:
+        doc["timeline"] = timeline
+    compiled_tz = connector_zones(site, base_root=people_from.floor.root)
     provenance = {
         "generator": "flowedit read",
         "world": site.name,
@@ -613,9 +818,10 @@ def read(site: Site, settings: Mapping[str, Any] | None = None, seed: int = 0, n
         "settings": dict(settings),
         "needs": {n: {"target": p.target, "interaction": p.kind, "meet": p.meet, "amount": p.amount, "dwell": p.dwell, "objects": list(p.objects), "synthesized": p.synthesized} for n, p in needs.items()},
         "entrances": sorted(k[: -len("_source")] for k in regions if k.endswith("_source")),
+        **({"connectors": {z["name"]: {"kind": z.get("kind", ""), "open": bool(z.get("open", True)), "belt": float(z.get("belt", 0.0))} for z in compiled_tz}} if compiled_tz else {}),
         "notes": list(notes),
     }
-    return Result(doc, {**types, **visitor_types}, needs, notes, provenance, Path(site.root))
+    return Result(doc, {**types, **visitor_types}, needs, notes, provenance, Path(site.root), compiled_tz)
 
 
 def _dump(doc: Mapping[str, Any]) -> str:
@@ -648,8 +854,10 @@ def render(result: Result, name: str) -> dict[str, str]:
     return files
 
 
-def write(result: Result, name: str, force: bool = False) -> Path:
+def write(result: Result, name: str, force: bool = False, *, costmap: bool = False) -> Path:
     """Write `scenarios/<name>/` into the site's world, replacing only a generated scenario unless `force`, its stale type files removed."""
+    from .edit import write_costmap
+
     if result.provenance["edits"] and not (result.root / EDITS).is_file():
         raise ValueError(f"{result.provenance['world']} is not saved: `flowedit edit --write` saves an edited world before its scenario is read into it")
     out = result.root / "scenarios" / name
@@ -662,4 +870,6 @@ def write(result: Result, name: str, force: bool = False) -> Path:
     for rel, text in files.items():
         (out / rel).parent.mkdir(parents=True, exist_ok=True)
         (out / rel).write_text(text)
+    if costmap:
+        write_costmap(open_site(result.root, result.provenance.get("scenario"), result.provenance.get("seed")), result.root)
     return out

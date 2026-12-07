@@ -27,7 +27,7 @@ scaled to the crowd's pedestrian-seconds (people times T), so it compares with a
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import attrs
@@ -36,6 +36,7 @@ from .maps import BINS, HEADINGS, STANDING, FlowGrid
 
 if TYPE_CHECKING:
     import numpy as np
+    import scipy.sparse
 
 Point = tuple[float, float]
 
@@ -94,6 +95,17 @@ class Need:
     amount: float = 100.0
 
 
+@attrs.frozen
+class ConnectorLink:
+    """A directed vertical-connector ride from `entry` to `exit` (map frame), costing `cost_m` of walking and `seconds` of ride time."""
+
+    name: str
+    entry: Point
+    exit: Point
+    cost_m: float
+    seconds: float
+
+
 @attrs.define
 class Scene:
     """What the forecaster reads off a site. `free` marks the walkable nav cells, `sub` of them per grid cell and side, row 0 at y0."""
@@ -108,6 +120,7 @@ class Scene:
     stand: float = 8.0
     name: str = ""
     notes: list[str] = attrs.Factory(list)
+    links: tuple[ConnectorLink, ...] = ()
 
     @property
     def nav_res(self) -> float:
@@ -313,6 +326,29 @@ def _nearest_free(free: np.ndarray) -> np.ndarray:
     return (ii * free.shape[1] + jj).ravel()
 
 
+def _directed_nav_graph(
+    base_graph: scipy.sparse.csr_matrix,
+    links: Sequence[ConnectorLink],
+    node_of: Callable[[Point], int],
+) -> tuple[scipy.sparse.csr_matrix, scipy.sparse.csr_matrix, dict[tuple[int, int], ConnectorLink]]:
+    """Symmetrize `base_graph` and add directed `ConnectorLink` edges `(node(entry) -> node(exit))`."""
+    import scipy.sparse
+
+    sym = (base_graph + base_graph.T).tocsr()
+    edge_links: dict[tuple[int, int], ConnectorLink] = {}
+    for link in links:
+        a, b = int(node_of(link.entry)), int(node_of(link.exit))
+        if a != b and ((a, b) not in edge_links or link.cost_m < edge_links[(a, b)].cost_m):
+            edge_links[(a, b)] = link
+    if edge_links:
+        rows = [a for a, _ in edge_links]
+        cols = [b for _, b in edge_links]
+        existing = [float(sym[a, b]) for a, b in edge_links]
+        vals = [min(old, lnk.cost_m) if old > 0.0 else lnk.cost_m for old, lnk in zip(existing, edge_links.values(), strict=True)]
+        sym = (sym - scipy.sparse.csr_matrix((existing, (rows, cols)), shape=sym.shape) + scipy.sparse.csr_matrix((vals, (rows, cols)), shape=sym.shape)).tocsr()
+    return sym, sym.T.tocsr(), edge_links
+
+
 class _Paths:
     """Shortest paths on a scene's nav graph from a set of sources, computed in batches."""
 
@@ -325,8 +361,15 @@ class _Paths:
         free = np.asarray(scene.free, bool)
         self.ny, self.nx = free.shape
         self.res = scene.nav_res
-        self.graph, _ = _nav_graph(free, self.res)
+        base_graph, _ = _nav_graph(free, self.res)
         self.nearest = _nearest_free(free)
+        self.directed = bool(scene.links)
+        self.link_edges: dict[tuple[int, int], ConnectorLink] = {}
+        if self.directed:
+            self.graph, self.rev_graph, self.link_edges = _directed_nav_graph(base_graph, scene.links, self.node)
+        else:
+            self.graph = base_graph
+            self.rev_graph = base_graph
         g = scene.grid
         xs = g.x0 + (np.arange(self.nx) + 0.5) * self.res
         ys = g.y0 + (np.arange(self.ny) + 0.5) * self.res
@@ -349,15 +392,16 @@ class _Paths:
         """The free nav cell nearest point `p`, as HumanSim snaps a target onto its navmesh."""
         return int(self.nearest[self.raw(p)])
 
-    def trees(self, sources: Sequence[int]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    def trees(self, sources: Sequence[int], *, reverse: bool = False) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         """Distance and predecessor rows of every source; call per batch to keep memory small."""
         import scipy.sparse.csgraph
 
         out = {}
         unique = sorted(set(sources))
+        mat = self.rev_graph if (reverse and self.directed) else self.graph
         for k in range(0, len(unique), self.BATCH):
             batch = unique[k : k + self.BATCH]
-            dist, pred = scipy.sparse.csgraph.dijkstra(self.graph, directed=False, indices=batch, return_predecessors=True)
+            dist, pred = scipy.sparse.csgraph.dijkstra(mat, directed=self.directed, indices=batch, return_predecessors=True)
             for s, d, p in zip(batch, dist, pred, strict=True):
                 out[s] = (d, p)
         return out
@@ -375,9 +419,7 @@ class _Paths:
             path.append(nxt)
         return path[::-1]
 
-    def deposit(self, nodes: Sequence[int], speed: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
-        """(flat cell index times bins, heading index, seconds) of walking `nodes` at `speed`, half of each step's time at
-        either end, its heading averaged over HEADING_WINDOW steps, and the path's length (m) and time (s)."""
+    def _deposit_floor(self, nodes: Sequence[int], speed: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
         import numpy as np
 
         if len(nodes) < 2:
@@ -394,6 +436,58 @@ class _Paths:
         secs = np.concatenate([dt / 2, dt / 2])
         ok = cells >= 0
         return cells[ok] * BINS, heads[ok], secs[ok], float(step.sum()), float(dt.sum())
+
+    def deposit(self, nodes: Sequence[int], speed: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+        """(flat cell index times bins, heading index, seconds) of walking `nodes` at `speed`, half of each step's time at
+        either end, its heading averaged over HEADING_WINDOW steps, and the path's length (m) and time (s)."""
+        import numpy as np
+
+        if not self.link_edges:
+            return self._deposit_floor(nodes, speed)
+        if len(nodes) < 2:
+            return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0), 0.0, 0.0
+        has_jump = any((int(nodes[k]), int(nodes[k + 1])) in self.link_edges for k in range(len(nodes) - 1))
+        if not has_jump:
+            return self._deposit_floor(nodes, speed)
+        flats: list[np.ndarray] = []
+        heads: list[np.ndarray] = []
+        secs: list[np.ndarray] = []
+        total_m = 0.0
+        total_s = 0.0
+        seg_start = 0
+        for k in range(len(nodes) - 1):
+            pair = (int(nodes[k]), int(nodes[k + 1]))
+            link = self.link_edges.get(pair)
+            if link is None:
+                continue
+            if k + 1 - seg_start >= 2:
+                f, h, s, dm, ds = self._deposit_floor(nodes[seg_start : k + 1], speed)
+                flats.append(f)
+                heads.append(h)
+                secs.append(s)
+                total_m += dm
+                total_s += ds
+            theta = math.atan2(self.y[pair[1]] - self.y[pair[0]], self.x[pair[1]] - self.x[pair[0]])
+            h_idx = int(math.floor((theta + math.pi) / (2 * math.pi) * HEADING_STEPS)) % HEADING_STEPS
+            for end_node in pair:
+                c = int(self.cell[end_node])
+                if c >= 0:
+                    flats.append(np.array([c * BINS], np.int64))
+                    heads.append(np.array([h_idx], np.int64))
+                    secs.append(np.array([link.seconds / 2.0]))
+            total_m += link.cost_m
+            total_s += link.seconds
+            seg_start = k + 1
+        if len(nodes) - seg_start >= 2:
+            f, h, s, dm, ds = self._deposit_floor(nodes[seg_start:], speed)
+            flats.append(f)
+            heads.append(h)
+            secs.append(s)
+            total_m += dm
+            total_s += ds
+        if not flats:
+            return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0), total_m, total_s
+        return np.concatenate(flats), np.concatenate(heads), np.concatenate(secs), total_m, total_s
 
     def stand(self, node: int) -> int:
         """Flat cell-and-bin index of standing at `node`, -1 off the rooms."""
@@ -429,7 +523,9 @@ def layers(scene: Scene) -> Layers:
             meta.append((person, kind, demand, segment, int(keep.sum())))
 
     spot_nodes = [[paths.node(d.spot(k)) for k in range(QUEUE_SPOTS + 1)] for d in demands]
-    fronts = paths.trees([s[0] for s in spot_nodes])
+    front_ids = [s[0] for s in spot_nodes]
+    fronts = paths.trees(front_ids)
+    to_fronts = paths.trees(front_ids, reverse=True) if paths.directed else fronts
     stop_nodes = [[paths.node(p) for p in person.stops] for person in people]
     start_nodes = [paths.node(person.start) for person in people]
     n_people, n_demands = len(people), len(demands)
@@ -466,6 +562,7 @@ def layers(scene: Scene) -> Layers:
     for o in range(n_demands):
         front = spot_nodes[o][0]
         dist, pred = fronts[front]
+        _, rev_pred = to_fronts[front]
         for p, person in enumerate(people):
             if stuck[p] or not np.isfinite(dist[stop_nodes[p][0]]):
                 continue
@@ -473,7 +570,7 @@ def layers(scene: Scene) -> Layers:
             if route is None:
                 continue
             back = paths.deposit(route, person.speed)
-            there = [paths.deposit(path[::-1], person.speed) if (path := paths.trace(pred, front, s)) is not None else None for s in stop_nodes[p]]
+            there = [paths.deposit(path[::-1], person.speed) if (path := paths.trace(rev_pred, front, s)) is not None else None for s in stop_nodes[p]]
             parts[(p, o)] = (back, there)
 
     # schedules: each need's trips go to its nearest object from each stop
@@ -656,4 +753,4 @@ def predict(layers: Layers, params: Params) -> np.ndarray:
     return out * (people_s / total) if total > 0 else out
 
 
-__all__ = ["PARAM_BOUNDS", "PARAM_FIELDS", "Demand", "Layers", "Need", "Params", "Person", "Scene", "heading_table", "layers", "predict", "schedule", "trip_shares", "waits"]
+__all__ = ["PARAM_BOUNDS", "PARAM_FIELDS", "ConnectorLink", "Demand", "Layers", "Need", "Params", "Person", "Scene", "heading_table", "layers", "predict", "schedule", "trip_shares", "waits"]
