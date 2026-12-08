@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping
 from pathlib import Path
@@ -454,6 +455,511 @@ def test_infra_cli_search_mode_defaults_to_stations_only_and_accepts_joint() -> 
     assert default_args.search_mode == "stations_only"
     assert default_args.max_relocations == 3
 
+    seq_args = parser.parse_args(["infra", "layouts", "--dry-run", "--search-mode", "sequential", "--max-relocations", "2"])
+    assert seq_args.search_mode == "sequential"
+    assert seq_args.max_relocations == 2
+
     joint_args = parser.parse_args(["infra", "layouts", "--dry-run", "--search-mode", "joint", "--max-relocations", "2"])
     assert joint_args.search_mode == "joint"
     assert joint_args.max_relocations == 2
+
+    es_default = parser.parse_args(["infra", "search"])
+    assert es_default.search_mode == "stations_only"
+    es_joint = parser.parse_args(["infra", "search", "--search-mode", "joint", "--max-relocations", "2"])
+    assert es_joint.search_mode == "joint"
+    assert es_joint.max_relocations == 2
+
+
+def test_score_parity_sequential_mode_non_shoreline_pockets_and_zero_gain_filter(local_root: Path) -> None:
+    _write_test_assets(local_root)
+    place.clear_cache()
+    wdir = _build_corridor_world(local_root)
+    site = open_site(wdir)
+    groups = _group_occupancies()
+    keep_out = MV.IN.keep_out(wdir / "scenarios" / "study" / "scenario.yaml")
+    facts = place.SiteFacts(
+        entrances=(
+            place.Entrance("west", "building", ((1.0, 2.0),), recipients=True),
+            place.Entrance("east", "building", ((19.0, 2.0),), recipients=True),
+        ),
+        courier_access=(2.5, 4.05),
+    )
+    loading_spot = next(s for s in place.candidate_spots(site, "loading_point") if s.valid and s.zone == "concourse" and not any(s.keep_clear.intersects(k) for k in keep_out))
+
+    # 1. Exact score parity when 0 relocations are allowed across stations_only, sequential, and joint
+    st0 = MV.joint_movable_search(site, groups, mode="stations_only", top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
+    sq0 = MV.joint_movable_search(site, groups, mode="sequential", max_relocations=0, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
+    jt0 = MV.joint_movable_search(site, groups, mode="joint", max_relocations=0, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
+    assert st0[0].shoreline_before_s_h > 25.0
+    assert st0[0].shoreline_after_s_h == pytest.approx(st0[0].shoreline_before_s_h)
+    assert st0[0].scored.score == pytest.approx(sq0[0].scored.score)
+    assert st0[0].scored.score == pytest.approx(jt0[0].scored.score)
+    assert (st0[0].scored.exposure or {})["long_cane"] == pytest.approx((jt0[0].scored.exposure or {})["long_cane"])
+
+    classified = {c.name: c for c in MV.classify_site(site)}
+    bin_spots = [sp for sp in MV.candidate_relocations(site, classified["south_bin"], facts=facts, long_cane=groups["long_cane"], step_m=1.0) if sp.valid]
+    pocket_spots = [sp for sp in bin_spots if sp.piece == -1]
+    assert pocket_spots
+    assert all(sp.shoreline.band_area_m2 == 0.0 and sp.shoreline.cane_exposure_s_h == 0.0 for sp in pocket_spots)
+
+    sq = MV.joint_movable_search(site, groups, mode="sequential", max_relocations=3, step_m=1.5, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
+    jt = MV.joint_movable_search(site, groups, mode="joint", max_relocations=3, max_plans=5, step_m=1.5, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
+    assert st0[0].scored.score > sq[0].scored.score + 1.0
+    assert sq[0].scored.score >= jt[0].scored.score - 1e-6
+
+    no_south_cane = np.zeros((18, 42), dtype=float)
+    no_south_cane[12:16, 14:26] = 0.05
+    zero_cane_groups = {
+        "adult": groups["adult"],
+        "wheelchair": groups["wheelchair"],
+        "long_cane": Occupancy(0.0, 0.0, 0.5, no_south_cane),
+    }
+    sq_zero = MV.joint_movable_search(site, zero_cane_groups, mode="sequential", max_relocations=3, step_m=2.0, top=2, loading=loading_spot, keep_out=keep_out, facts=facts)
+    assert not sq_zero[0].relocations
+
+
+def test_rigid_support_parent_co_relocation_and_clinical_office_vocab(local_root: Path) -> None:
+    from arena_simulation_setup.tree.World import FORMAT
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+
+    assert MV.classify_by_semantics("Hospital/IV_Stand")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Hospital/Vital_Signal_Station")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Hospital/Biohazard_Container")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Hospital/SM_MopSet_01a")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Hospital/SM_Scale_01a")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Office/SM_Extinguisher")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Hospital/Exam_Table")[0] is MV.MovableCategory.FIXED_ARCHITECTURE
+
+    for mname, ann in (
+        ("work_table", {"face": "+x", "bounding_box": [[-0.35, 0.35], [-0.65, 0.65], [0.0, 0.74]], "tags": ["domain::office", "kind::table", "mount::floor"]}),
+        ("huge_secretary_desk", {"face": "+x", "bounding_box": [[-0.40, 0.40], [-1.40, 1.40], [0.0, 0.75]], "tags": ["domain::office", "kind::desk", "mount::floor"]}),
+        ("pc_monitor", {"face": "+x", "bounding_box": [[-0.10, 0.10], [-0.25, 0.25], [0.0, 0.40]], "tags": ["domain::office", "mount::floor"]}),
+        ("pc_keyboard", {"face": "+x", "bounding_box": [[-0.08, 0.08], [-0.20, 0.20], [0.0, 0.04]], "tags": ["domain::office", "mount::floor"]}),
+    ):
+        d = local_root / "Common" / "Object" / mname
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "annotation.yaml").write_text(yaml.safe_dump(ann))
+
+    wdir = local_root / "worlds" / "desk_support_world"
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / "world.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "format": FORMAT,
+                "levels": [
+                    {
+                        "id": "0",
+                        "zones": [{"name": "office_hall", "polygon": [[0.0, 0.0], [14.0, 0.0], [14.0, 8.0], [0.0, 8.0]]}],
+                        "walls": [{"path": [[0.0, 0.0], [14.0, 0.0], [14.0, 8.0], [0.0, 8.0]], "closed": True}],
+                        "objects": [
+                            {"name": "sec_table", "model": "Common/Object/work_table", "pose": [6.0, 0.45, 0.0, 0.0, 0.0, 1.5708]},
+                            {"name": "mon_1", "model": "Common/Object/pc_monitor", "pose": [6.15, 0.40, 0.74, 0.0, 0.0, 1.5708]},
+                            {"name": "kbd_1", "model": "Common/Object/pc_keyboard", "pose": [5.85, 0.55, 0.74, 0.0, 0.0, 1.5708]},
+                            {"name": "exec_desk", "model": "Common/Object/huge_secretary_desk", "pose": [11.0, 4.0, 0.0, 0.0, 0.0, 0.0]},
+                        ],
+                    }
+                ],
+            },
+            sort_keys=False,
+        )
+    )
+    site = open_site(wdir)
+    cls_map = {c.name: c for c in MV.classify_site(site)}
+    assert cls_map["exec_desk"].category is MV.MovableCategory.FIXED_ARCHITECTURE
+    assert "oversized_desk" in cls_map["exec_desk"].why
+
+    assert cls_map["sec_table"].is_movable
+    assert cls_map["sec_table"].rigid_children == ("kbd_1", "mon_1")
+    assert cls_map["mon_1"].support_parent == "sec_table"
+    assert cls_map["kbd_1"].support_parent == "sec_table"
+
+    cane_arr = np.full((18, 30), 0.001, dtype=float)
+    cane_arr[0:3, :] = 0.40
+    cane_occ = Occupancy(0.0, 0.0, 0.5, cane_arr)
+    spots = [sp for sp in MV.candidate_relocations(site, cls_map["sec_table"], long_cane=cane_occ, step_m=1.0) if sp.valid]
+    best = min(spots, key=lambda sp: sp.shoreline.cane_exposure_s_h)
+    kids = MV._build_child_relocations(site, cls_map["sec_table"], best.x, best.y, best.yaw)
+    assert len(kids) == 2
+    rel = MV.ObjectRelocation(
+        name="sec_table",
+        model=cls_map["sec_table"].model,
+        category=cls_map["sec_table"].category,
+        level="0",
+        zone="office_hall",
+        from_x=cls_map["sec_table"].x,
+        from_y=cls_map["sec_table"].y,
+        from_yaw=cls_map["sec_table"].yaw,
+        to_x=best.x,
+        to_y=best.y,
+        to_yaw=best.yaw,
+        z=0.0,
+        old_footprint=cls_map["sec_table"].footprint,  # type: ignore[arg-type]
+        new_footprint=best.footprint,
+        shoreline_before_s_h=30.0,
+        shoreline_after_s_h=best.shoreline.cane_exposure_s_h,
+        child_relocations=kids,
+    )
+    moved_site = MV.apply_relocations(site, [rel])
+    objs_after = {o.name: o for o in moved_site.world.levels["0"].objects}
+    parent_fp = place._placed(cls_map["sec_table"].local_footprint, best.x, best.y, best.yaw)  # type: ignore[arg-type]
+    for cname in ("mon_1", "kbd_1"):
+        co = objs_after[cname]
+        assert co.pose.position.z == pytest.approx(0.74)
+        assert parent_fp.buffer(0.05).covers(shapely.Point(co.pose.position.x, co.pose.position.y))
+    takeovers = {t["name"]: t for t in MV.relocation_takeover_objects(site, [rel])}
+    assert {"sec_table", "mon_1", "kbd_1"} <= set(takeovers)
+    assert takeovers["mon_1"]["pose"][2] == pytest.approx(0.74)
+
+
+def test_load_occupancy_auto_and_joint_entrance_search(local_root: Path) -> None:
+    import pandas as pd
+
+    from arena_simulation_setup.generative.flowedit import demand as DE
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+    wdir = _build_corridor_world(local_root)
+    site = open_site(wdir)
+    groups = _group_occupancies()
+
+    grp_pq = local_root / "infra_occupancy.parquet"
+    pd.DataFrame(
+        [
+            {"world": site.key, "group": "adult", "planner": "p", "stage": "s1", "x": 5.25, "y": 2.25, "cell_m": 0.5, "ped_seconds": 120.0},
+            {"world": site.key, "group": "long_cane", "planner": "p", "stage": "s1", "x": 10.25, "y": 0.25, "cell_m": 0.5, "ped_seconds": 240.0},
+        ]
+    ).to_parquet(grp_pq)
+    flow_pq = local_root / "flow_cells.parquet"
+    pd.DataFrame(
+        [
+            {"flow_world": site.key, "planner": "p", "stage": "s1", "x": 5.25, "y": 2.25, "cell_m": 0.5, "ped_seconds": 180.0},
+        ]
+    ).to_parquet(flow_pq)
+
+    g_auto, occ_none = MV.load_occupancy_auto(grp_pq, site.key, 300.0)
+    assert g_auto is not None and occ_none is None and set(g_auto) == {"adult", "long_cane"}
+    g_none, occ_auto = MV.load_occupancy_auto(flow_pq, site.key, 300.0)
+    assert g_none is None and occ_auto is not None and occ_auto.present > 0.0
+
+    keep_out = MV.IN.keep_out(wdir / "scenarios" / "study" / "scenario.yaml")
+    entrances = (
+        place.Entrance("west", "building", ((1.0, 2.0),), recipients=True),
+        place.Entrance("east", "building", ((19.0, 2.0),), recipients=True),
+    )
+    facts = place.SiteFacts(entrances=entrances, courier_access=(2.5, 4.05))
+    loading_spot = next(s for s in place.candidate_spots(site, "loading_point") if s.valid and s.zone == "concourse" and not any(s.keep_clear.intersects(k) for k in keep_out))
+    base_sp = search.Search(site, loading=loading_spot, keep_out=keep_out, facts=facts, elements={"locker": DE.locker_element(outlet=False)})
+    dem = DE.Demand(rate_per_h=3.0)
+    cost = DE.Cost(exposure={"adult": 1.0, "wheelchair": 1.0, "long_cane": 1.0}, band_m=2.0)
+
+    _, r_st, m_st = MV.joint_entrance_search(base_sp, entrances, costs=[cost], reaches=[25.0], margins=[1.2], demand=dem, groups=groups, mode="stations_only", step_m=2.0)
+    _, r_sq, m_sq = MV.joint_entrance_search(base_sp, entrances, costs=[cost], reaches=[25.0], margins=[1.2], demand=dem, groups=groups, mode="sequential", step_m=2.0)
+    _, r_jt, m_jt = MV.joint_entrance_search(base_sp, entrances, costs=[cost], reaches=[25.0], margins=[1.2], demand=dem, groups=groups, mode="joint", step_m=2.0)
+    assert m_st["shoreline_before_s_h"] == pytest.approx(m_jt["shoreline_before_s_h"])
+    pa_st = next(x for x in r_st[0]["layouts"] if x["role"] == "pedestrian_aware")
+    pa_sq = next(x for x in r_sq[0]["layouts"] if x["role"] == "pedestrian_aware")
+    pa_jt = next(x for x in r_jt[0]["layouts"] if x["role"] == "pedestrian_aware")
+    assert pa_st["cost"]["long_cane"] > pa_sq["cost"]["long_cane"] + 25.0
+    assert pa_st["value"] > pa_sq["value"] + 1.0
+    assert pa_sq["value"] >= pa_jt["value"] - 1e-6
+    assert pa_jt["relocations"]
+
+
+def test_tactile_path_world_schema_round_trip_and_rule_tactile_path(local_root: Path) -> None:
+    from arena_simulation_setup.tree.World import FORMAT, TactilePath, parse_world, write_world
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+
+    assert place.Rule.TACTILE_PATH in place.FACT_RULES
+    assert place.Rule.TACTILE_PATH not in place.NO_DATA_RULES
+    assert place.TACTILE_MARGIN_M == pytest.approx(0.6)
+
+    # 1. Empty tactile_paths is omitted on dump; populated tactile_paths round-trips cleanly
+    plain_raw = {
+        "format": FORMAT,
+        "levels": [
+            {
+                "id": "0",
+                "zones": [{"name": "hall", "polygon": [[0.0, 0.0], [12.0, 0.0], [12.0, 6.0], [0.0, 6.0]]}],
+                "walls": [{"path": [[0.0, 0.0], [12.0, 0.0], [12.0, 6.0], [0.0, 6.0]], "closed": True}],
+            }
+        ],
+    }
+    plain_world = parse_world(plain_raw)
+    assert plain_world.levels["0"].tactile_paths == []
+    dumped_plain = write_world(plain_world)
+    assert "tactile_paths" not in dumped_plain
+
+    with_tp_raw = {
+        "format": FORMAT,
+        "levels": [
+            {
+                **plain_raw["levels"][0],
+                "tactile_paths": [
+                    {"name": "main_strip", "path": [[1.0, 2.5], [6.0, 2.5], [11.0, 2.5]]},
+                    {"name": "wide_branch", "path": [[6.0, 2.5], [6.0, 5.0]], "width": 0.4},
+                ],
+            }
+        ],
+    }
+    tp_world = parse_world(with_tp_raw)
+    tps = tp_world.levels["0"].tactile_paths
+    assert len(tps) == 2
+    assert isinstance(tps[0], TactilePath)
+    assert tps[0].name == "main_strip" and tps[0].width == pytest.approx(0.30)
+    assert len(tps[0].segments()) == 2
+    assert tps[0].shape().area == pytest.approx(10.0 * 0.30, rel=1e-2)
+    assert tps[1].width == pytest.approx(0.40)
+
+    round_tripped = parse_world(yaml.safe_load(write_world(tp_world)))
+    assert len(round_tripped.levels["0"].tactile_paths) == 2
+    assert round_tripped.levels["0"].tactile_paths[0].name == "main_strip"
+    assert round_tripped.levels["0"].tactile_paths[1].width == pytest.approx(0.40)
+    shifted = round_tripped.levels["0"].shifted(2.0, -1.0)
+    assert shifted.tactile_paths[0].path[0].x == pytest.approx(3.0)
+    assert shifted.tactile_paths[0].path[0].y == pytest.approx(1.5)
+
+    no_tp_dir = local_root / "worlds" / "tp_unknown"
+    no_tp_dir.mkdir(parents=True, exist_ok=True)
+    (no_tp_dir / "world.yaml").write_text(yaml.safe_dump(plain_raw, sort_keys=False))
+    site_no_tp = open_site(no_tp_dir)
+    spots_unknown = place.candidate_spots(site_no_tp, "bay_pair")
+    assert {s.verdict[place.Rule.TACTILE_PATH] for s in spots_unknown} == {place.Verdict.UNKNOWN}
+
+    south_spot = next(s for s in spots_unknown if s.frame.n[1] > 0.99 and 4.0 < s.objects[0].x < 8.0)
+    front_y = max(float(g.bounds[3]) for o in south_spot.objects for g in (o.footprint, o.dock))
+
+    fail_strip = TactilePath(path=[[0.5, front_y + 0.15 + 0.45], [11.5, front_y + 0.15 + 0.45]], name="close", width=0.30).shape()
+    pass_strip = TactilePath(path=[[0.5, front_y + 0.15 + 0.65], [11.5, front_y + 0.15 + 0.65]], name="clear", width=0.30).shape()
+
+    spots_fail = place.candidate_spots(site_no_tp, "bay_pair", facts=place.SiteFacts(tactile_paths=fail_strip))
+    matched_fail = next(s for s in spots_fail if s.id == south_spot.id)
+    assert matched_fail.verdict[place.Rule.TACTILE_PATH] is place.Verdict.FAIL
+
+    spots_pass = place.candidate_spots(site_no_tp, "bay_pair", facts=place.SiteFacts(tactile_paths=pass_strip))
+    matched_pass = next(s for s in spots_pass if s.id == south_spot.id)
+    assert matched_pass.verdict[place.Rule.TACTILE_PATH] is place.Verdict.PASS
+
+    auto_tp_dir = local_root / "worlds" / "tp_auto"
+    auto_tp_dir.mkdir(parents=True, exist_ok=True)
+    auto_doc = copy.deepcopy(plain_raw)
+    auto_doc["levels"][0]["tactile_paths"] = [{"name": "close", "path": [[0.5, round(front_y + 0.60, 4)], [11.5, round(front_y + 0.60, 4)]], "width": 0.30}]
+    (auto_tp_dir / "world.yaml").write_text(yaml.safe_dump(auto_doc, sort_keys=False))
+    spots_auto = place.candidate_spots(open_site(auto_tp_dir), "bay_pair")
+    matched_auto = next(s for s in spots_auto if s.id == south_spot.id)
+    assert matched_auto.verdict[place.Rule.TACTILE_PATH] is place.Verdict.FAIL
+
+
+def test_movable_tactile_clearance_and_demand_aware_relocation(local_root: Path) -> None:
+    from arena_simulation_setup.tree.World import FORMAT
+
+    _write_test_assets(local_root)
+    disp_dir = local_root / "Common" / "Object" / "water_cooler"
+    disp_dir.mkdir(parents=True, exist_ok=True)
+    (disp_dir / "annotation.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "face": "+x",
+                "bounding_box": [[-0.25, 0.25], [-0.25, 0.25], [0.0, 1.25]],
+                "tags": ["domain::common", "kind::dispenser", "mount::floor"],
+                "desc": "freestanding chilled water dispenser",
+            }
+        )
+    )
+
+    place.clear_cache()
+    wdir = local_root / "worlds" / "tactile_demand_world"
+    (wdir / "scenarios" / "study").mkdir(parents=True, exist_ok=True)
+    world_doc = {
+        "format": FORMAT,
+        "levels": [
+            {
+                "id": "0",
+                "zones": [{"name": "concourse", "polygon": [[0.0, 0.0], [24.0, 0.0], [24.0, 6.0], [0.0, 6.0]]}],
+                "walls": [{"path": [[0.0, 0.0], [24.0, 0.0], [24.0, 6.0], [0.0, 6.0]], "closed": True}],
+                "tactile_paths": [{"name": "south_guide", "path": [[0.5, 1.35], [23.5, 1.35]], "width": 0.30}],
+                "objects": [
+                    {"name": "encroaching_sign", "model": "Common/Object/wayfinding_sign", "pose": [5.0, 0.78, 0.0, 0.0, 0.0, 1.5708]},
+                    {"name": "cooler_1", "model": "Common/Object/water_cooler", "pose": [3.5, 0.35, 0.0, 0.0, 0.0, 1.5708]},
+                ],
+            }
+        ],
+    }
+    (wdir / "world.yaml").write_text(yaml.safe_dump(copy.deepcopy(world_doc), sort_keys=False))
+    (wdir / "scenarios" / "study" / "scenario.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "format": "arena-scenario/2",
+                "regions": {
+                    "src_w": {
+                        "type": "source",
+                        "polygon": [{"x": 0.5, "y": 2.4}, {"x": 1.8, "y": 2.4}, {"x": 1.8, "y": 3.8}, {"x": 0.5, "y": 3.8}],
+                        "config": {"rate_profile": [{"t": 0.0, "rate": 0.25}], "agent": {"agent_type": "adult", "sink_affinity": [{"sink": "snk_e", "weight": 1.0}]}},
+                    },
+                    "snk_e": {
+                        "type": "sink",
+                        "polygon": [{"x": 22.2, "y": 2.4}, {"x": 23.5, "y": 2.4}, {"x": 23.5, "y": 3.8}, {"x": 22.2, "y": 3.8}],
+                    },
+                },
+            },
+            sort_keys=False,
+        )
+    )
+
+    site = open_site(wdir)
+    cls_by_name = {c.name: c for c in MV.classify_site(site)}
+    sign_c = cls_by_name["encroaching_sign"]
+    cooler_c = cls_by_name["cooler_1"]
+
+    assert sign_c.demand_class == "inert" and not sign_c.has_demand and not sign_c.powered
+    assert cooler_c.demand_class == "fountain" and cooler_c.has_demand and cooler_c.powered
+
+    facts = place.SiteFacts(
+        entrances=(place.Entrance("west_in", "building", ((1.5, 3.0),), recipients=True),),
+        courier_access=(22.5, 5.4),
+        outlets=((3.0, 5.9), (8.5, 5.9)),
+    )
+    tactile_geom = place.level_tactile_paths(site.world.levels["0"], facts)
+    assert tactile_geom is not None
+
+    sign_before = MV.shoreline_exposure(site, "0", sign_c.footprint, facts=facts)  # type: ignore[arg-type]
+    assert sign_before.cane_exposure_s_h > 0.5
+    sign_cands = MV.candidate_relocations(site, sign_c, facts=facts, step_m=1.0, max_relocation_m=8.0)
+    assert any("tactile_path" in sp.problems for sp in sign_cands)
+    valid_sign = [sp for sp in sign_cands if sp.valid]
+    assert valid_sign
+    assert all(float(tactile_geom.distance(sp.footprint)) >= place.TACTILE_MARGIN_M - 1e-6 for sp in valid_sign)
+
+    cooler_cands = MV.candidate_relocations(site, cooler_c, facts=facts, step_m=1.0, max_relocation_m=20.0)
+    south_cooler_cands = [sp for sp in cooler_cands if sp.y < 1.0]
+    assert south_cooler_cands
+    assert all("tactile_path" in sp.problems for sp in south_cooler_cands)
+    far_east_cands = [sp for sp in cooler_cands if sp.y > 5.0 and sp.x > 19.5]
+    assert far_east_cands
+    assert all("outlet_cable" in sp.problems for sp in far_east_cands)
+    valid_cooler = [sp for sp in cooler_cands if sp.valid]
+    assert valid_cooler
+    for sp in valid_cooler:
+        assert sp.y >= 2.2
+        assert sp.cable_run_m is not None and sp.cable_run_m <= place.OUTLET_CABLE_M + 1e-6
+        assert sp.service_zone is not None and float(tactile_geom.distance(sp.service_zone)) >= place.TACTILE_MARGIN_M - 1e-6
+
+    nx, ny = 50, 14
+    cane_grid = np.zeros((ny, nx), dtype=float)
+    cane_grid[0:4, :] = 0.18
+    groups = {
+        "adult": search.Occupancy(0.0, 0.0, 0.5, np.full((ny, nx), 0.03, dtype=float)),
+        "long_cane": search.Occupancy(0.0, 0.0, 0.5, cane_grid),
+    }
+    load_sp = next(s for s in place.candidate_spots(site, "loading_point", facts=facts) if s.valid)
+    jt = MV.joint_movable_search(
+        site,
+        groups,
+        mode="joint",
+        rate_per_h=6.0,
+        top=3,
+        max_relocations=2,
+        max_plans=4,
+        step_m=1.5,
+        max_relocation_m=8.0,
+        loading=load_sp,
+        facts=facts,
+    )
+    assert jt and jt[0].relocations
+    assert jt[0].shoreline_after_s_h < jt[0].shoreline_before_s_h - 5.0
+    by_rel = {r.name: r for r in jt[0].relocations}
+    assert "cooler_1" in by_rel
+    assert by_rel["cooler_1"].demand_class == "fountain"
+    assert by_rel["cooler_1"].to_y >= 2.2
+    assert by_rel["cooler_1"].to_x < 10.0
+
+
+def test_sloped_level_floor_z_at_and_movable_z_rel(local_root: Path) -> None:
+    from arena_simulation_setup.tree.World import FORMAT
+
+    _write_test_assets(local_root)
+    for mname, ann in (
+        ("work_table", {"face": "+x", "bounding_box": [[-0.35, 0.35], [-0.65, 0.65], [0.0, 0.74]], "tags": ["domain::office", "kind::table", "mount::floor"]}),
+        ("pc_monitor", {"face": "+x", "bounding_box": [[-0.10, 0.10], [-0.25, 0.25], [0.0, 0.40]], "tags": ["domain::office", "mount::floor"]}),
+    ):
+        d = local_root / "Common" / "Object" / mname
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "annotation.yaml").write_text(yaml.safe_dump(ann))
+
+    place.clear_cache()
+    wdir = local_root / "worlds" / "sloped_concourse"
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / "world.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "format": FORMAT,
+                "defaults": {"floor": False, "ceiling": False},
+                "levels": [
+                    {
+                        "id": "0",
+                        "zones": [
+                            {"name": "lower_hall", "polygon": [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]]},
+                            {"name": "upper_slope", "polygon": [[10.0, 0.0], [30.0, 0.0], [30.0, 8.0], [10.0, 8.0]]},
+                        ],
+                        "walls": [{"path": [[0.0, 0.0], [30.0, 0.0], [30.0, 8.0], [0.0, 8.0]], "closed": True}],
+                        "ramps": [
+                            {"name": "slab_lower", "mouth": [0.0, 4.0], "size": [10.0, 8.0], "base": -2.35},
+                            {"name": "slab_upper", "mouth": [10.0, 4.0], "size": [20.0, 8.0], "base": 1.18, "rise": 1.00},
+                        ],
+                        "objects": [
+                            {"name": "lower_bin", "model": "Common/Object/trash_bin", "pose": [3.0, 0.45, -2.33, 0.0, 0.0, 1.5708]},
+                            {"name": "upper_sign", "model": "Common/Object/wayfinding_sign", "pose": [20.0, 0.45, 1.70, 0.0, 0.0, 1.5708]},
+                            {"name": "upper_table", "model": "Common/Object/work_table", "pose": [16.0, 0.50, 1.49, 0.0, 0.0, 1.5708]},
+                            {"name": "upper_mon", "model": "Common/Object/pc_monitor", "pose": [16.0, 0.50, 2.23, 0.0, 0.0, 1.5708]},
+                        ],
+                    }
+                ],
+            },
+            sort_keys=False,
+        )
+    )
+
+    site = open_site(wdir)
+    lv = site.world.levels["0"]
+    assert lv.floor_z_at(3.0, 4.0) == pytest.approx(-2.35)
+    assert lv.floor_z_at(20.0, 4.0) == pytest.approx(1.68)
+
+    cls_map = {c.name: c for c in MV.classify_site(site)}
+    assert cls_map["lower_bin"].is_movable and cls_map["lower_bin"].z_rel == pytest.approx(0.02)
+    assert cls_map["upper_sign"].is_movable and cls_map["upper_sign"].z_rel == pytest.approx(0.02)
+    assert cls_map["upper_table"].is_movable and cls_map["upper_table"].rigid_children == ("upper_mon",)
+    assert cls_map["upper_mon"].support_parent == "upper_table"
+
+    cands = [sp for sp in MV.candidate_relocations(site, cls_map["upper_table"], step_m=2.0) if sp.valid]
+    assert cands
+    chosen = max(cands, key=lambda sp: sp.x)
+    assert chosen.z == pytest.approx(lv.floor_z_at(chosen.x, chosen.y) + cls_map["upper_table"].z_rel)
+    kids = MV._build_child_relocations(site, cls_map["upper_table"], chosen.x, chosen.y, chosen.yaw)
+    assert len(kids) == 1
+    assert kids[0].z == pytest.approx(chosen.z + 0.74)
+    rel = MV.ObjectRelocation(
+        name="upper_table",
+        model=cls_map["upper_table"].model,
+        category=cls_map["upper_table"].category,
+        level="0",
+        zone="upper_slope",
+        from_x=cls_map["upper_table"].x,
+        from_y=cls_map["upper_table"].y,
+        from_yaw=cls_map["upper_table"].yaw,
+        to_x=chosen.x,
+        to_y=chosen.y,
+        to_yaw=chosen.yaw,
+        z=chosen.z,
+        old_footprint=cls_map["upper_table"].footprint,  # type: ignore[arg-type]
+        new_footprint=chosen.footprint,
+        shoreline_before_s_h=10.0,
+        shoreline_after_s_h=0.0,
+        child_relocations=kids,
+    )
+    moved = MV.apply_relocations(site, [rel])
+    after_objs = {o.name: o for o in moved.world.levels["0"].objects}
+    assert after_objs["upper_table"].pose.position.z == pytest.approx(chosen.z)
+    assert after_objs["upper_mon"].pose.position.z == pytest.approx(chosen.z + 0.74)

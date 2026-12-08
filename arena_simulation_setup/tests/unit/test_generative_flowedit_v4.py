@@ -153,3 +153,72 @@ def test_saved_world_stamps_furniture_and_locked_doors_into_costmap_png(tmp_path
     # Locked south_door (6.0, 1.9) is stamped occupied (0), unlocked north_door (6.0, 6.1) remains free (255).
     assert _pixel_at(map_dir, "0", 6.0, 1.9) == 0
     assert _pixel_at(map_dir, "0", 6.0, 6.1) == 255
+
+    # Unlocking a base-locked door via `EditType.ACCESS` re-opens `map/0.png`, while `WorldView.save` also stamps base-locked doors.
+    reopened = save(apply(locked, EditType.ACCESS, "door:south_door", {"locked": False}))
+    assert _pixel_at(reopened / "map", "0", 6.0, 1.9) == 255
+    base_locked_dir = tmp_path / "base_locked_world"
+    raw_doc = yaml.safe_load((site.root / "world.yaml").read_text())
+    raw_doc["levels"][0]["doors"][0]["semantics"] = [{"preset": "gate", "params": {"locked": True}}]
+    base_locked_dir.mkdir(parents=True, exist_ok=True)
+    (base_locked_dir / "world.yaml").write_text(yaml.safe_dump(raw_doc, sort_keys=False))
+    WorldView(base_locked_dir).save(WorldView(base_locked_dir).load())
+    assert _pixel_at(base_locked_dir / "map", "0", 6.0, 1.9) == 0
+    assert _pixel_at(base_locked_dir / "map", "0", 6.0, 6.1) == 255
+
+
+def test_refusal_runs_fast_geometric_checks_before_site_findings_with_identical_verdicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import arena_simulation_setup.generative.flowedit.generate as gen_mod
+    import arena_simulation_setup.metrics.use_points as up_mod
+
+    robots = [{"start": [1.0, 4.0, 0.0], "phases": [{"goto": [10.0, 4.0, 0.0]}]}]
+    site = _world(tmp_path, extra_walls=[[[0.82, 3.58], [0.82, 3.62]]], robots=robots)
+    real_check = up_mod.check
+    calls: list[str] = []
+
+    def _counted_check(*args: Any, **kwargs: Any) -> Any:
+        calls.append("check")
+        return real_check(*args, **kwargs)
+
+    def _legacy_refusal(base: Site, cand: Site, touched: set[str]) -> str | None:
+        before = {(f.object, f.point) for f in gen_mod.site_findings(base)}
+        for finding in gen_mod.site_findings(cand):
+            if finding.point != "model" and (finding.object in touched or (finding.object, finding.point) not in before):
+                return str(finding)
+        for name in sorted(touched):
+            for fn in (
+                lambda n: gen_mod.dock_in_wall(cand, n),
+                lambda n: gen_mod.endpoint_refusal(cand, n),
+                lambda n: gen_mod.queue_refusal(cand, n),
+            ):
+                if (why := fn(name)) is not None:
+                    return why
+        return None
+
+    # Fast-rejected poses (doorway throat, <0.9 m pocket, robot endpoint) must never invoke expensive `use_points.check`.
+    fast_rejects = [
+        apply(site, EditType.MOVE, "obj:fountain", {"x": 4.5, "y": 1.9, "yaw": 0.0}),
+        apply(site, EditType.MOVE, "obj:fountain", {"x": 0.41, "y": 2.8, "yaw": math.pi / 2}),
+        apply(site, EditType.MOVE, "obj:fountain", {"x": 1.1, "y": 4.0, "yaw": 0.0}),
+    ]
+    gen_mod._FINDINGS.clear()
+    monkeypatch.setattr(up_mod, "check", _counted_check)
+    for cand in fast_rejects:
+        assert refusal(site, cand, {"fountain"}) is not None
+    assert calls == []
+
+    # Valid poses and `use_points`-rejected poses preserve 100% identical boolean refusal semantics against legacy order.
+    probe_poses = [
+        (4.5, 1.9, 0.0),
+        (0.41, 2.8, math.pi / 2),
+        (1.1, 4.0, 0.0),
+        (0.3, 6.2, 0.0),
+        (13.7, 6.0, math.pi),
+        (13.7, 6.0, 0.0),
+    ]
+    for x, y, yaw in probe_poses:
+        cand = apply(site, EditType.MOVE, "obj:fountain", {"x": x, "y": y, "yaw": yaw})
+        assert (refusal(site, cand, {"fountain"}) is None) == (_legacy_refusal(site, cand, {"fountain"}) is None)

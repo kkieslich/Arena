@@ -393,6 +393,58 @@ def object_box(obstacle: Obstacle, annotation: Mapping[str, object] | None) -> s
     return shapely.affinity.translate(polygon, xoff=obstacle.pose.position.x, yoff=obstacle.pose.position.y)
 
 
+_STATIC_RASTER_CACHE: dict[bytes, tuple[np.ndarray, tuple[float, float], Any]] = {}
+_BARE_FLOOR_CACHE: dict[tuple[bytes, float, bool], tuple[np.ndarray, np.ndarray, tuple[float, float], float, np.ndarray]] = {}
+_STATIC_EXACT_CACHE: dict[tuple[bytes, float], tuple[shapely.STRtree | None, shapely.Geometry]] = {}
+
+
+def _static_shapes_key(shapes: Mapping[str, Any], resolution: float) -> bytes:
+    import hashlib
+
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{resolution}:{shapes.get('padding', 5)}:".encode())
+    for key in ("rooms", "doors", "cabins", "walls"):
+        geom = shapes.get(key)
+        if geom is not None:
+            h.update(shapely.to_wkb(geom))
+    return h.digest()
+
+
+def _static_raster(shapes: Mapping[str, Any], resolution: float, s_key: bytes) -> tuple[np.ndarray, tuple[float, float], Any]:
+    hit = _STATIC_RASTER_CACHE.get(s_key)
+    if hit is not None:
+        return hit
+    if len(_STATIC_RASTER_CACHE) >= 64:
+        _STATIC_RASTER_CACHE.clear()
+    padding = int(shapes.get("padding", 5))
+    cabins = shapes.get("cabins")
+    grid, origin = Map.rasterize(shapes["rooms"], shapes["doors"], shapes["walls"], resolution=resolution, padding=padding, static_objects=(), asset_color=None, asset_name_color=None, cabins=cabins)
+    frame = Map.pixel_frame(shapes["rooms"], shapes["doors"], shapes["walls"], resolution=resolution, padding=padding, cabins=cabins)
+    _STATIC_RASTER_CACHE[s_key] = (grid, origin, frame)
+    return grid, origin, frame
+
+
+def _static_exact_geom(shapes: Mapping[str, Any], clearance: float, s_key: bytes) -> tuple[shapely.STRtree | None, shapely.Geometry]:
+    ekey = (s_key, clearance)
+    hit = _STATIC_EXACT_CACHE.get(ekey)
+    if hit is not None:
+        return hit
+    if len(_STATIC_EXACT_CACHE) >= 64:
+        _STATIC_EXACT_CACHE.clear()
+    free = shapely.union_all([shapely.force_2d(shapes[key]) for key in ("rooms", "doors", "cabins") if key in shapes])
+    walls = shapes["walls"]
+    if shapely.get_num_geometries(shapes["doors"]) > 0:
+        walls = shapely.difference(walls, shapes["doors"])
+    wall_parts = list(shapely.get_parts(walls))
+    static_edges = [*wall_parts, *shapely.get_parts(shapely.boundary(free))]
+    tree = shapely.STRtree(static_edges) if static_edges else None
+    room = shapely.buffer(free, -clearance)
+    if wall_parts:
+        room = shapely.difference(room, shapely.buffer(shapely.union_all(wall_parts), clearance))
+    _STATIC_EXACT_CACHE[ekey] = (tree, room)
+    return tree, room
+
+
 def level_floor(level: Level, boxes: Iterable[tuple[str, shapely.Polygon]], *, resolution: float = RESOLUTION, clearance: float = WALKER_CLEARANCE, open_doors: bool = False, exact: bool = True) -> Floor:
     """The floor of `level` among `boxes` (name, level-frame polygon): its rooms, door spans and cabins, the walls HumanSim
     gets (`all_walls`) and the boxes occupied, walkable `clearance` from them, in connected parts. A door is floor only
@@ -401,14 +453,43 @@ def level_floor(level: Level, boxes: Iterable[tuple[str, shapely.Polygon]], *, r
     cell, which lets a passage up to a cell narrower than twice `clearance` through."""
     boxes = tuple(boxes)
     shapes = level.grid_shapes(asset_color="black", asset_name_color=None, static_objects=boxes, open_doors=open_doors)
-    grid, origin = Map.rasterize(resolution=resolution, **shapes)
+    s_key = _static_shapes_key(shapes, resolution)
+    if not boxes:
+        b_key = (s_key, clearance, exact)
+        cached = _BARE_FLOOR_CACHE.get(b_key)
+        if cached is not None:
+            return Floor(cached[0], cached[1], (), cached[2], cached[3], cached[4].copy())
+        base_grid, origin, _ = _static_raster(shapes, resolution, s_key)
+        grid = base_grid.copy()
+        near = clearance_of(grid, resolution)
+        walkable = _exact(near, grid, shapes, origin, resolution, clearance, s_key=s_key) if exact else near >= clearance - resolution / 2
+        labels, _, _ = components(walkable, walkable)
+        if len(_BARE_FLOOR_CACHE) >= 64:
+            _BARE_FLOOR_CACHE.clear()
+        _BARE_FLOOR_CACHE[b_key] = (grid, labels, origin, resolution, near.copy())
+        return Floor(grid, labels, (), origin, resolution, near)
+    base_grid, origin, frame = _static_raster(shapes, resolution, s_key)
+    grid = base_grid.copy()
+    for _, poly in boxes:
+        if (masked := frame.polygon_mask(poly)) is not None:
+            r0, c0, mask = masked
+            grid[r0 : r0 + mask.shape[0], c0 : c0 + mask.shape[1]][mask] = 0
     near = clearance_of(grid, resolution)
-    walkable = _exact(near, grid, shapes, origin, resolution, clearance) if exact else near >= clearance - resolution / 2
+    walkable = _exact(near, grid, shapes, origin, resolution, clearance, s_key=s_key) if exact else near >= clearance - resolution / 2
     labels, _, _ = components(walkable, walkable)
     return Floor(grid, labels, boxes, origin, resolution, near)
 
 
-def _exact(near: np.ndarray, grid: np.ndarray, shapes: Mapping[str, Any], origin: tuple[float, float], resolution: float, clearance: float) -> np.ndarray:
+def _exact(
+    near: np.ndarray,
+    grid: np.ndarray,
+    shapes: Mapping[str, Any],
+    origin: tuple[float, float],
+    resolution: float,
+    clearance: float,
+    *,
+    s_key: bytes | None = None,
+) -> np.ndarray:
     """The cells walkable `clearance` from the walls, the occupied shapes and the edge of the free rooms, doors and cabins
     that `shapes` draws (`Level.grid_shapes`), the raster's clearance `near` of the cells within `EXACT_BAND` of
     `clearance` replaced by their centres' distance to those shapes. A wall drawn as a line of cells, and the frame, put a
@@ -419,21 +500,24 @@ def _exact(near: np.ndarray, grid: np.ndarray, shapes: Mapping[str, Any], origin
     band = (grid == 255) & (near >= clearance - EXACT_BAND) & ~walkable
     if not band.any():
         return walkable
-    free = shapely.union_all([shapely.force_2d(shapes[key]) for key in ("rooms", "doors", "cabins") if key in shapes])
-    walls = shapes["walls"]
-    if shapely.get_num_geometries(shapes["doors"]) > 0:
-        walls = shapely.difference(walls, shapes["doors"])  # the doors drawn over the walls
-    occupied = [*shapely.get_parts(walls), *(polygon for _, polygon in shapes.get("static_objects") or ())]
+    key = _static_shapes_key(shapes, resolution) if s_key is None else s_key
+    static_tree, room_base = _static_exact_geom(shapes, clearance, key)
+    box_polys = [polygon for _, polygon in shapes.get("static_objects") or ()]
     rows, cols = np.nonzero(band)
     xs = origin[0] + (cols + 0.5) * resolution
     ys = origin[1] + (grid.shape[0] - 1 - rows + 0.5) * resolution
-    edges = [*occupied, *shapely.get_parts(shapely.boundary(free))]
-    if edges:
-        (index, _), distance = shapely.STRtree(edges).query_nearest(shapely.points(xs, ys), return_distance=True, all_matches=False)
-        near[rows[index], cols[index]] = distance
-    room = shapely.buffer(free, -clearance)
-    if occupied:
-        room = shapely.difference(room, shapely.buffer(shapely.union_all(occupied), clearance))
+    pts = shapely.points(xs, ys)
+    best_dist = np.full(len(rows), np.inf, dtype=float)
+    if static_tree is not None:
+        (s_idx, _), s_dist = static_tree.query_nearest(pts, return_distance=True, all_matches=False)
+        best_dist[s_idx] = np.minimum(best_dist[s_idx], s_dist)
+    if box_polys:
+        (b_idx, _), b_dist = shapely.STRtree(box_polys).query_nearest(pts, return_distance=True, all_matches=False)
+        best_dist[b_idx] = np.minimum(best_dist[b_idx], b_dist)
+    finite = np.isfinite(best_dist)
+    if finite.any():
+        near[rows[finite], cols[finite]] = best_dist[finite]
+    room = shapely.difference(room_base, shapely.buffer(shapely.union_all(box_polys), clearance)) if box_polys else room_base
     # every cell the walkable floor touches: within half a cell's diagonal of it
     reached = shapely.buffer(room, resolution * 0.71)
     shapely.prepare(reached)

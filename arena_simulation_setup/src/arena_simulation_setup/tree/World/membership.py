@@ -16,18 +16,23 @@ if typing.TYPE_CHECKING:
 _DOOR_MARGIN_M = 0.3
 
 
-def _inside(level: Level, point: Position) -> list[str]:
+def _inside(level: Level, point: Position, zone_shapes: list[tuple[str, typing.Any, typing.Any]] | None = None) -> list[str]:
     import shapely
 
     spot = shapely.Point(point.x, point.y)
+    if zone_shapes is not None:
+        return [name for name, shape, _ in zone_shapes if shape.covers(spot)]
     return [zone.name for zone in level.zones if len(zone.polygon) >= 3 and zone.shape().covers(spot)]
 
 
-def _beside(level: Level, start: Position, end: Position) -> list[str]:
+def _beside(level: Level, start: Position, end: Position, zone_shapes: list[tuple[str, typing.Any, typing.Any]] | None = None) -> list[str]:
     import shapely
 
     middle = shapely.Point((start.x + end.x) / 2, (start.y + end.y) / 2)
-    near = sorted((zone.shape().boundary.distance(middle), zone.name) for zone in level.zones if len(zone.polygon) >= 3)
+    if zone_shapes is not None:
+        near = sorted((boundary.distance(middle), name) for name, _, boundary in zone_shapes)
+    else:
+        near = sorted((zone.shape().boundary.distance(middle), zone.name) for zone in level.zones if len(zone.polygon) >= 3)
     return [name for distance, name in near if distance <= _DOOR_MARGIN_M]
 
 
@@ -81,35 +86,36 @@ def derive(world: World, mode: str = 'auto') -> Scene:
 
     for level_id, level in world.levels.items():
         floor = f'floor:{level_id}'
+        zone_shapes = [(zone.name, shape := zone.shape(), shape.boundary) for zone in level.zones if len(zone.polygon) >= 3]
         for zone in level.zones:
             if f'room:{zone.name}' not in stated_members:
                 add(floor, 'contains', f'room:{zone.name}')
         for door in level.doors:
-            rooms = _beside(level, door.start, door.end)
+            rooms = _beside(level, door.start, door.end, zone_shapes)
             contain(rooms, f'door:{door.name}')
             if len(rooms) >= 2 and f'door:{door.name}' not in stated_doors:
                 add(f'room:{rooms[0]}', 'connects', f'room:{rooms[1]}', {'door': f'door:{door.name}'})
         for entity in level.objects:
-            contain(_inside(level, entity.pose.position), f'obj:{entity.name}')
+            contain(_inside(level, entity.pose.position, zone_shapes), f'obj:{entity.name}')
         for light in level.lights:
             placed = anchor_light(light, level.objects)
             if placed.pose is not None and not placed.spec.ambient:
-                contain(_inside(level, placed.position), f'light:{light.name}')
+                contain(_inside(level, placed.position, zone_shapes), f'light:{light.name}')
         objects = {entity.name: entity for entity in level.objects}
         for sound in level.sounds:
             where = sound.position if sound.position is not None else objects[sound.attach].pose.position if sound.attach in objects else None
             if where is not None:
-                contain(_inside(level, where), f'sound:{sound.name}')
+                contain(_inside(level, where, zone_shapes), f'sound:{sound.name}')
         for elevator in level.elevators:
             if f'elevator:{elevator.name}' not in stated_members:
                 add(floor, 'contains', f'elevator:{elevator.name}')
-            contain(_inside(level, elevator.position), f'elevator:{elevator.name}')
+            contain(_inside(level, elevator.position, zone_shapes), f'elevator:{elevator.name}')
             for destination in elevator.destinations:
                 add(f'elevator:{elevator.name}', 'connects_floor', f'elevator:{destination}')
         for stair in level.stairs:
             if f'stair:{stair.name}' not in stated_members:
                 add(floor, 'contains', f'stair:{stair.name}')
-            contain(_inside(level, stair.position), f'stair:{stair.name}')
+            contain(_inside(level, stair.position, zone_shapes), f'stair:{stair.name}')
             if stair.to:
                 add(f'stair:{stair.name}', 'connects_floor', f'stair:{stair.to}')
     return scene

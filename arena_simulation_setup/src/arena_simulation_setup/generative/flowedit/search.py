@@ -85,8 +85,8 @@ ROBOT_SPEED_MPS = 1.14
 #: The joint top 10 are distinct layouts: one enters only if, against every better-ranked layout, at least one of its
 #: elements sits at least this far from that element's spot there [m]
 DISTINCT_M = 5.0
-#: Supported INFRA layout search modes (`stations_only` default, `joint` station + movable-object relocation)
-SEARCH_MODES = ("stations_only", "joint")
+#: Supported INFRA layout search modes (`stations_only` default, `sequential` two-stage, `joint` station + movable-object relocation)
+SEARCH_MODES = ("stations_only", "sequential", "joint")
 #: Candidates the exposure ranking checks at most before it gives up filling its top (each takes the full check)
 MAX_RANKED_CHECKS = 50_000
 
@@ -550,6 +550,7 @@ class Search:
         base: NavrBase | None = None,
         facts: place.SiteFacts | None = None,
         elements: Mapping[str, place.Element] | None = None,
+        precomputed_spots: Mapping[str, Sequence[Spot]] | None = None,
     ) -> None:
         import shapely
 
@@ -570,7 +571,8 @@ class Search:
         unknown = sorted(set(self.elements) - {*SEARCHED, LOADING})
         if unknown:
             raise ValueError(f"elements name {unknown}, not elements of a layout ({', '.join((*SEARCHED, LOADING))})")
-        found = {name: place.candidate_spots(site, self.elements.get(name, name), zones=self._zones(name, zones), exclude=exclude, facts=facts) for name in (*SEARCHED, LOADING)}
+        found = {name: list(precomputed_spots[name]) if (precomputed_spots is not None and name in precomputed_spots) else place.candidate_spots(site, self.elements.get(name, name), zones=self._zones(name, zones), exclude=exclude, facts=facts) for name in (*SEARCHED, LOADING)}
+        self._raw_spots: dict[str, tuple[Spot, ...]] = {name: tuple(pool) for name, pool in found.items()}
         if loading is None:
             loading = self.placements.get(LOADING, Placement()).pin
             if loading is None:

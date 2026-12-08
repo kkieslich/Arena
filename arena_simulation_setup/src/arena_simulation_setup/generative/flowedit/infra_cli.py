@@ -409,15 +409,20 @@ def _cmd_premise(args: argparse.Namespace) -> int:
     return _write_layout_suite(args, space, IN.PREMISE_SUITE, runs, seeds, rate, header, extra)
 
 
-def _groups(args: argparse.Namespace, space: _Space, occupancy: SE.Occupancy | None) -> dict[str, SE.Occupancy] | None:
+def _groups(args: argparse.Namespace, space: _Space, occupancy: SE.Occupancy | None, auto_groups: dict[str, SE.Occupancy] | None = None) -> dict[str, SE.Occupancy] | None:
     """The walker groups' occupancy the joint ranking scores: `--group-occupancy` (arena-evaluation's group cells),
-    else the flow cells' occupancy of all walkers as one group, else None (a dry run without either)."""
+    auto-detected group cells passed via `--occupancy`, else the flow cells' occupancy of all walkers as one group."""
     if args.group_occupancy:
         groups = SE.Occupancy.from_group_cells(args.group_occupancy, space.site.key, args.duration)
         missing = [g for g in SE.GROUPS if g not in groups]
         if missing:
             _log(f"the group cells hold no walker time of {missing}: the joint ranking scores {sorted(groups)}")
         return groups
+    if auto_groups is not None:
+        missing = [g for g in SE.GROUPS if g not in auto_groups]
+        if missing:
+            _log(f"the auto-detected group cells hold no walker time of {missing}: the joint ranking scores {sorted(auto_groups)}")
+        return auto_groups
     if occupancy is not None:
         _log("no --group-occupancy: the joint ranking scores all walkers as one group (the flow cells' occupancy)")
         return {"all": occupancy}
@@ -425,20 +430,20 @@ def _groups(args: argparse.Namespace, space: _Space, occupancy: SE.Occupancy | N
 
 
 def _cmd_layouts(args: argparse.Namespace) -> int:
+    from . import movable as MV
+
     space = _Space(args)
     search = space.search
     if args.occupancy is None and not args.group_occupancy and not args.dry_run:
         raise ValueError("--group-occupancy (the reference runs' group cells, `evaluation infra occupancy`) or --occupancy is needed for the joint ranking; --dry-run searches without them")
-    occupancy = None if args.occupancy is None else SE.Occupancy.from_flow_cells(args.occupancy, space.site.key, args.duration)
-    groups = _groups(args, space, occupancy)
+    auto_groups, occupancy = (None, None) if args.occupancy is None else MV.load_occupancy_auto(args.occupancy, space.site.key, args.duration)
+    groups = _groups(args, space, occupancy, auto_groups)
     seeds: list[int] = args.seeds or list(IN.SELECTION_SEEDS)
     state: dict[str, Any] = {}
     search_mode = getattr(args, "search_mode", "stations_only")
     joint_plans: dict[str, Any] = {}
 
     def pick() -> list[Any]:
-        from . import movable as MV
-
         robot = SE.robot_only(search)
         cap = SE.travel_cap(robot, args.travel_slack)
         within = search.within_travel(cap)
@@ -446,11 +451,11 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         joint_plans.clear()
         if groups is None:
             joint: list[SE.Scored] = []
-        elif search_mode == MV.SearchMode.JOINT:
+        else:
             j_scored = MV.joint_movable_search(
                 space.site,
                 groups,
-                mode=MV.SearchMode.JOINT,
+                mode=search_mode,
                 rate_per_h=rate,
                 top=args.top,
                 band_m=args.band,
@@ -470,8 +475,6 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
             joint = [js.scored for js in j_scored]
             for js in j_scored:
                 joint_plans[js.scored.layout_id] = js
-        else:
-            joint = SE.joint_exposure(search, groups, rate_per_h=rate, top=args.top, band_m=args.band, distinct_m=args.distinct, max_travel_m=cap, speed_mps=args.speed)
         chosen = {robot.layout_id, *(s.layout_id for s in joint)}
         random = SE.random_valid(search, args.random, seed=args.seed, exclude=chosen, occupancy=occupancy)
         state.update(cap=cap, within=len(within))
@@ -528,7 +531,7 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         "travel_prefilter": {"slack": args.travel_slack, "max_travel_m": round(state["cap"], 3), "candidates_within": state["within"], "candidates": len(search.candidates)},
         "runs": [{**r, **predicted(r["layout_id"])} for r in IN.picks_record({"robot_only": robot, "joint": joint, "random": random}, ranking)],
         "joint_top": IN.picks_record({"joint": joint}, ranking),
-        **({"relocations": {lid: [rel.record() for rel in jplan.relocations] for lid, jplan in joint_plans.items() if jplan.relocations}} if search_mode == "joint" else {}),
+        **({"relocations": {lid: [rel.record() for rel in jplan.relocations] for lid, jplan in joint_plans.items() if jplan.relocations}} if search_mode in ("sequential", "joint") else {}),
     }
     kept = {"guideline": (guide, {k: v for k, v in record(guide).items() if k != "role"} | {"role": "guideline"})} if guide is not None else None
     return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept, joint_plans=joint_plans)
@@ -586,6 +589,7 @@ def _costs(args: argparse.Namespace, space: Any, groups: dict[str, SE.Occupancy]
 
 def _cmd_search(args: argparse.Namespace) -> int:
     from . import demand as DE
+    from . import movable as MV
 
     if args.out is not None and args.out.exists() and not args.force:
         raise ValueError(f"{args.out} exists: pick another name, or pass --force")
@@ -596,14 +600,39 @@ def _cmd_search(args: argparse.Namespace) -> int:
     entrances = DE.recipient_entrances(space.config.facts, args.recipient_types, search.loading.level)
     groups: dict[str, SE.Occupancy] = dict(SE.Occupancy.from_group_cells(args.group_occupancy, space.site.key, args.duration)) if args.group_occupancy else {}
     if args.occupancy is not None:
-        groups["all"] = SE.Occupancy.from_flow_cells(args.occupancy, space.site.key, args.duration)
+        auto_grp, occ_all = MV.load_occupancy_auto(args.occupancy, space.site.key, args.duration)
+        if auto_grp is not None:
+            for gname, gocc in auto_grp.items():
+                groups.setdefault(gname, gocc)
+        elif occ_all is not None:
+            groups["all"] = occ_all
     demand = DE.Demand(rate_per_h=space.mix.rate_per_h, pickup_share=args.pickup_share, bay_share=args.bay_share, charging_trips_per_job=args.charging_trips)
-    found = DE.EntranceSearch(search, entrances, links=space.config.links, reach_max_m=max(args.reach), demand=demand, groups=groups, bands=(args.band,), speed_mps=args.speed, walk_speeds={**DE.WALK_SPEED_MPS, **(args.walk_speed or {})})
+    walk_speeds = {**DE.WALK_SPEED_MPS, **(args.walk_speed or {})}
+    found = DE.EntranceSearch(search, entrances, links=space.config.links, reach_max_m=max(args.reach), demand=demand, groups=groups, bands=(args.band,), speed_mps=args.speed, walk_speeds=walk_speeds)
     _log(f"recipient entrances ({', '.join(args.recipient_types)}): {', '.join(e.name for e in entrances)}")
     _log(f"search space: {json.dumps(found.counts())}")
     costs, ranking = _costs(args, found, groups)
     step_free = args.rank == "step-free"
-    _log(f"pedestrian-aware ranking: {ranking}")
+    search_mode = getattr(args, "search_mode", "stations_only")
+    max_relocations = getattr(args, "max_relocations", MV.DEFAULT_MAX_RELOCATIONS)
+    _log(f"pedestrian-aware ranking ({search_mode}): {ranking}")
+    found_final, reaches_out, joint_meta = MV.joint_entrance_search(
+        search,
+        entrances,
+        costs=costs,
+        reaches=args.reach,
+        margins=args.margins,
+        demand=demand,
+        groups=groups,
+        links=space.config.links,
+        bands=(args.band,),
+        speed_mps=args.speed,
+        walk_speeds=walk_speeds,
+        step_free=step_free,
+        mode=search_mode,
+        max_relocations=max_relocations,
+        exclude_zones=space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES,
+    )
     report: dict[str, Any] = {
         "site": space.site.key,
         "site_config": space.config.record(),
@@ -616,53 +645,31 @@ def _cmd_search(args: argparse.Namespace) -> int:
         "locker_rules": [str(rule) for rule in search.elements[SE.SEARCHED[2]].rules],
         "rank": args.rank,
         "ranking": ranking,
+        "search_mode": joint_meta["search_mode"],
+        "shoreline_before_s_h": joint_meta["shoreline_before_s_h"],
         "margins": list(args.margins),
         "band_m": args.band,
         "group_occupancy": [str(p) for p in args.group_occupancy or []],
-        "search": found.counts(),
-        "reaches": [],
+        "search": found_final.counts(),
+        "reaches": reaches_out,
     }
-
-    def line(role: str, placed: Any, base: float) -> str:  # noqa: ANN401 - a demand.Placed
-        record = found.record(placed, costs[0])
-        walk = "; ".join(f"{g} {v['mean_m']:.0f} / {v['longest_m']:.0f} m" for g, v in record["walk"].items() if v["mean_m"] is not None)
-        exposure = "" if "exposure" not in record else ", exposure s/h " + " ".join(f"{g} {v:.2f}" for g, v in record["exposure"][f"{args.band:g}"].items())
-        worst = record["cost"][record["worst_group"]]
-        set_ = "" if placed.step_free_set is None else (", step-free set" if placed.step_free_set else ", no step-free layout within the cap")
-        return f"  {role:22s} {placed.layout_id}: {placed.travel_m:7.1f} m per job ({placed.travel_m / base:.3f} x), walk mean / longest {walk}{exposure}, worst-off {record['worst_group']} {'unreachable' if worst is None else f'{worst:.3f}'}{set_}, lockers {' / '.join(found.lockers[k].zone for k in placed.lockers)}"
-
-    for reach in args.reach:
-        entry: dict[str, Any] = {"reach_m": reach}
-        report["reaches"].append(entry)
-        try:
-            cover = found.cover(reach)
-            optimal = DE.travel_optimal(found, reach)
-        except ValueError as e:
-            _log(f"reach {reach:g} m: no valid layout: {e}")
-            entry.update(valid=False, reason=str(e))
+    for entry in reaches_out:
+        reach = entry["reach_m"]
+        if not entry.get("valid"):
+            _log(f"reach {reach:g} m: no valid layout: {entry.get('reason')}")
             continue
-        layouts = [{"role": "travel_optimal", **found.record(optimal, costs[0])}]
-        _log(f"reach {reach:g} m: {cover.count} lockers, {len(cover.lockers)} locker spots within the reach, {len(cover.partitions)} ways to split the entrances")
-        _log(line("travel-optimal", optimal, optimal.travel_m))
-        for margin in args.margins:
-            cap = margin * optimal.travel_m
-            try:
-                pick = DE.pedestrian_aware(found, reach, costs, cap, start=[optimal], step_free=step_free)
-            except ValueError as e:
-                _log(f"  pedestrian-aware {margin:g}: {e}")
-                layouts.append({"role": "pedestrian_aware", "margin": margin, "max_travel_m": round(cap, 3), "pick": None, "reason": str(e)})
+        _log(f"reach {reach:g} m: {entry['lockers']} lockers, {entry['locker_spots']} locker spots within the reach, {len(entry['partitions'])} ways to split the entrances")
+        opt_rec = entry["layouts"][0]
+        base_t = float(opt_rec["travel_m"])
+        for lay in entry["layouts"]:
+            if lay.get("pick") is None and "layout_id" not in lay:
+                _log(f"  {lay['role']}: {lay.get('reason')}")
                 continue
-            _log(line(f"pedestrian-aware {margin:g}", pick, optimal.travel_m))
-            layouts.append({"role": "pedestrian_aware", "margin": margin, "max_travel_m": round(cap, 3), **found.record(pick, costs[0])})
-        try:
-            practice = DE.practice_based(found, reach)
-        except ValueError as e:
-            _log(f"  practice-based: {e}")
-            layouts.append({"role": "practice_based", "pick": None, "reason": str(e)})
-        else:
-            _log(line("practice-based", practice, optimal.travel_m))
-            layouts.append({"role": "practice_based", **found.record(practice, costs[0])})
-        entry.update(valid=True, lockers=cover.count, locker_spots=len(cover.lockers), partitions=[[[entrances[e].name for e in group] for group in parts] for parts in cover.partitions], layouts=layouts)
+            role_label = f"pedestrian-aware {lay['margin']:g}" if lay["role"] == "pedestrian_aware" else lay["role"].replace("_", "-")
+            worst_g = lay.get("worst_group", "-")
+            worst_v = (lay.get("cost") or {}).get(worst_g)
+            rels_n = len(lay.get("relocations") or ())
+            _log(f"  {role_label:22s} {lay['layout_id']}: {lay['travel_m']:7.1f} m per job ({lay['travel_m'] / base_t:.3f} x), worst-off {worst_g} {'unreachable' if worst_v is None else f'{worst_v:.3f}'}, relocations {rels_n}")
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=1, allow_nan=False) + "\n")
@@ -1298,8 +1305,8 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     q.add_argument("--top", type=int, default=SE.JOINT_TOP, help=f"joint layouts that run in full (default {SE.JOINT_TOP})")
     q.add_argument("--random", type=int, default=SE.RANDOM_LAYOUTS, help=f"random valid layouts (default {SE.RANDOM_LAYOUTS})")
     q.add_argument("--travel-slack", type=float, default=SE.TRAVEL_SLACK, help=f"the travel pre-filter: robot travel per job at most this times the robot-only pick's (default {SE.TRAVEL_SLACK:g})")
-    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="layout search mode: stations_only (default) or joint (jointly optimize robot stations and movable-object relocations)")
-    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated per joint layout when --search-mode joint is active (default 3)")
+    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="layout search mode: stations_only (default), sequential, or joint (jointly optimize robot stations and movable-object relocations)")
+    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated per layout when --search-mode sequential or joint is active (default 3)")
     q.add_argument("--seed", type=int, default=0, help="seed of the random draw (default 0)")
     q.set_defaults(fn=_cmd_layouts)
     from . import demand as DE
@@ -1342,6 +1349,8 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     )
     q.add_argument("--delay-per-element", type=_pairs, default=None, help=f"seconds of delay per second on an element's floor per walker group (default {','.join(f'{g}={v:g}' for g, v in DE.DELAY_PER_ELEMENT.items())}, the calibration, the same in every band)")
     q.add_argument("--walk-speed", type=_pairs, default=None, help=f"walking speed per walker group, m/s (default {','.join(f'{g}={v:g}' for g, v in DE.WALK_SPEED_MPS.items())})")
+    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="multi-locker search mode: stations_only (default), sequential, or joint (jointly optimize multi-locker stations and movable-object relocations)")
+    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated when --search-mode sequential or joint is active (default 3)")
     q.add_argument("--out", type=Path, default=None, help="the report file (JSON); an existing file is kept unless --force")
     q.add_argument("--force", action="store_true", help="replace an existing report file")
     q.set_defaults(fn=_cmd_search)

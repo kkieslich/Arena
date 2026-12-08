@@ -21,6 +21,7 @@ from .edit import DEMAND_SUFFIX, Edit, EditType, LayoutOp, Site, apply, world_ob
 
 if TYPE_CHECKING:
     import shapely
+    from shapely.geometry.base import BaseGeometry
 
     from arena_simulation_setup.kg import Fact
     from arena_simulation_setup.metrics.use_points import Finding
@@ -864,15 +865,27 @@ def queue_refusal(site: Site, name: str) -> str | None:
             dist = float(shapely.distance(qline, dline))
             return f"{name}: queue line crosses {dist:.2f} m from door:{door.name} throat (< {DOOR_THROAT_M:g} m)"
 
-    others = [(placed[1], other_model) for other_obj in objects(site) if other_obj != f"obj:{name}" and (placed := _at(site, other_obj)) is not None and placed[0] == thing.floor and (other_model := _model(site, other_obj)) is not None]
+    px, py = pts[0]
+    pt_geom = shapely.Point(px, py)
+    reach = 2.0
+    lo_x, hi_x, lo_y, hi_y = px - reach - 1e-6, px + reach + 1e-6, py - reach - 1e-6, py + reach + 1e-6
+    others = [(other_obj.partition(":")[2], placed[1], other_model) for other_obj in objects(site) if other_obj != f"obj:{name}" and (placed := _at(site, other_obj)) is not None and placed[0] == thing.floor and (other_model := _model(site, other_obj)) is not None]
     if others:
-        resolve_footprints(site, [m for _, m in others])
-    obs_parts: list[shapely.Geometry] = [shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in level.all_walls]
-    obs_parts.extend(footprint(site.root, m, float(p["x"]), float(p["y"]), float(p["yaw"])) for p, m in others if _FOOTPRINTS.get((site.root, m)) is not None)
+        resolve_footprints(site, [m for _, _, m in others])
+    obs_parts: list[shapely.Geometry] = [shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in level.all_walls if max(w.start.x, w.end.x) >= lo_x and min(w.start.x, w.end.x) <= hi_x and max(w.start.y, w.end.y) >= lo_y and min(w.start.y, w.end.y) <= hi_y]
+    for other_name, p, m in others:
+        if _FOOTPRINTS.get((site.root, m)) is None:
+            continue
+        fp = footprint(site.root, m, float(p["x"]), float(p["y"]), float(p["yaw"]))
+        if fp.covers(pt_geom):
+            return f"{name}: use point at ({px:.2f}, {py:.2f}) lies inside the box of {other_name}"
+        bx0, by0, bx1, by1 = fp.bounds
+        if bx1 >= lo_x and bx0 <= hi_x and by1 >= lo_y and by0 <= hi_y:
+            obs_parts.append(fp)
     obs_geom = shapely.union_all(obs_parts) if obs_parts else shapely.GeometryCollection()
     nx, ny = -math.sin(facing), math.cos(facing)
-    pt = pts[0]
-    width = _ray_clearance(pt, (nx, ny), obs_geom) + _ray_clearance(pt, (-nx, -ny), obs_geom)
+    pt = (px, py)
+    width = _ray_clearance(pt, (nx, ny), obs_geom, reach) + _ray_clearance(pt, (-nx, -ny), obs_geom, reach)
     if width < QUEUE_POCKET_MIN_M - 1e-6:
         return f"{name}: use point at ({pt[0]:.2f}, {pt[1]:.2f}) lies in a {width:.2f} m pocket (< {QUEUE_POCKET_MIN_M:g} m)"
     return None
@@ -900,24 +913,84 @@ def endpoint_refusal(site: Site, name: str, endpoints: Sequence[tuple[float, flo
     return None
 
 
-def refusal(site: Site, edited: Site, touched: Collection[str], *, endpoints: Sequence[tuple[float, float]] | None = None) -> str | None:
-    """Why `edited` is refused against `site`, its parent: a point finding of an object the edit `touched` (by name), or
-    one `site` did not have, a touched object's dock a wall runs into (`dock_in_wall`), a robot start/goal endpoint
-    overlap (`endpoint_refusal`), or a doorway-throat / narrow-pocket queue block (`queue_refusal`). Unresolved models
-    are `resolve_footprints`' to refuse."""
-    before = {(f.object, f.point) for f in site_findings(site)}
-    for finding in site_findings(edited):
-        if finding.point != "model" and (finding.object in touched or (finding.object, finding.point) not in before):
-            return str(finding)
+def _fast_refusal(site: Site, touched: Collection[str], endpoints: Sequence[tuple[float, float]] | None = None) -> str | None:
+    """Millisecond geometric refusal checks (`dock_in_wall`, `endpoint_refusal`, `queue_refusal`) evaluated before `site_findings`."""
     for name in sorted(touched):
         for check_fn in (
-            lambda n: dock_in_wall(edited, n),
-            lambda n: endpoint_refusal(edited, n, endpoints),
-            lambda n: queue_refusal(edited, n),
+            lambda n: dock_in_wall(site, n),
+            lambda n: endpoint_refusal(site, n, endpoints),
+            lambda n: queue_refusal(site, n),
         ):
             if (why := check_fn(name)) is not None:
                 return why
     return None
+
+
+def _fast_line_obstruction(site: Site, touched: Collection[str]) -> str | None:
+    """Fast `<0.2 ms` line-queue wall-crossing and obstacle-box containment pre-check matching `metrics.use_points.check`."""
+    import shapely
+
+    from arena_simulation_setup.metrics.use_points import line_slots
+
+    from .read import read_graph
+
+    things = read_graph(site.graph).objects
+    for name in sorted(touched):
+        thing = things.get(name)
+        if thing is None or not thing.satisfies or (thing.formation or {}).get("type") != "line":
+            continue
+        level = site.world.levels.get(thing.floor)
+        if level is None:
+            continue
+        if thing.model:
+            resolve_footprints(site, [thing.model])
+            facing = thing.yaw + front_angle(site.root, thing.model)
+            own_fp = footprint(site.root, thing.model, thing.x, thing.y, thing.yaw) if _FOOTPRINTS.get((site.root, thing.model)) is not None else None
+            anchor = (float(own_fp.centroid.x), float(own_fp.centroid.y)) if own_fp is not None else (thing.x, thing.y)
+        else:
+            facing = thing.yaw + math.pi
+            anchor = (thing.x, thing.y)
+        fparams = {str(k): float(v) for k, v in ((thing.formation or {}).get("params") or {}).items()}
+        slots = line_slots(thing.x, thing.y, facing - math.pi, fparams)
+        chain = [anchor, *slots]
+        qline = shapely.LineString(chain)
+        bx0, by0, bx1, by1 = qline.bounds
+        wall_hits = [w for w in level.all_walls if max(w.start.x, w.end.x) >= bx0 - 1e-6 and min(w.start.x, w.end.x) <= bx1 + 1e-6 and max(w.start.y, w.end.y) >= by0 - 1e-6 and min(w.start.y, w.end.y) <= by1 + 1e-6 and shapely.intersects(qline, shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]))]
+        if wall_hits:
+            return f"{name}: line queue crosses a wall on level {thing.floor}"
+        others = [(other_obj.partition(":")[2], placed[1], other_model) for other_obj in objects(site) if other_obj != f"obj:{name}" and (placed := _at(site, other_obj)) is not None and placed[0] == thing.floor and (other_model := _model(site, other_obj)) is not None]
+        if others:
+            resolve_footprints(site, [m for _, _, m in others])
+        other_boxes = [(oname, fp) for oname, p, m in others if _FOOTPRINTS.get((site.root, m)) is not None and (fp := footprint(site.root, m, float(p["x"]), float(p["y"]), float(p["yaw"]))).bounds[2] >= bx0 - 0.3 and fp.bounds[0] <= bx1 + 0.3 and fp.bounds[3] >= by0 - 0.3 and fp.bounds[1] <= by1 + 0.3]
+        zones = [z.shape().buffer(0.55) for z in level.zones if len(z.polygon) >= 3]
+        shrunk_boxes = [(oname, fp.buffer(-0.15)) for oname, fp in other_boxes]
+        for k, (sx, sy) in enumerate(slots):
+            pt = shapely.Point(sx, sy)
+            label = "use point" if k == 0 else f"queue slot {k}"
+            if zones and not any(z.covers(pt) for z in zones):
+                return f"{name}: {label} at ({sx:.2f}, {sy:.2f}) lies off the floor on level {thing.floor}"
+            for oname, inner in shrunk_boxes:
+                if not inner.is_empty and inner.covers(pt):
+                    return f"{name}: {label} at ({sx:.2f}, {sy:.2f}) lies inside the box of {oname}"
+    return None
+
+
+def _findings_refusal(site: Site, edited: Site, touched: Collection[str]) -> str | None:
+    before = {(f.object, f.point) for f in site_findings(site)}
+    for finding in site_findings(edited):
+        if finding.point != "model" and (finding.object in touched or (finding.object, finding.point) not in before):
+            return str(finding)
+    return None
+
+
+def refusal(site: Site, edited: Site, touched: Collection[str], *, endpoints: Sequence[tuple[float, float]] | None = None) -> str | None:
+    """Why `edited` is refused against `site`, its parent: a touched object's dock a wall runs into (`dock_in_wall`), a
+    robot start/goal endpoint overlap (`endpoint_refusal`), a doorway-throat / narrow-pocket queue block
+    (`queue_refusal`), or a point finding of an object the edit `touched` (by name) or one `site` did not have.
+    Unresolved models are `resolve_footprints`' to refuse."""
+    if (why := _fast_refusal(edited, touched, endpoints)) is not None:
+        return why
+    return _findings_refusal(site, edited, touched)
 
 
 def dock_in_wall(site: Site, name: str) -> str | None:
@@ -956,12 +1029,182 @@ def _edit_refusal(
 ) -> tuple[Site, str | None]:
     """`site` with the edit and why it is refused (`refusal`), its geometry-only controls checked too on a chain's first step (ValueError when `apply` refuses it)."""
     edited = apply(site, edit_type, target, params)
-    why = refusal(site, edited, _touched(edit_type, target, params), endpoints=endpoints)
-    if why is None and step == 0 and function_carrying(site, Sampled(edit_type, target, params)):
-        for control, variant, touched in _control_sites(site, edited.edits[-1]):
-            if (why := refusal(site, variant, touched, endpoints=endpoints)) is not None:
-                return edited, f"{control.value} control: {why}"
-    return edited, why
+    touched = _touched(edit_type, target, params)
+    if (why := _fast_refusal(edited, touched, endpoints)) is not None:
+        return edited, why
+    if (why := _fast_line_obstruction(edited, touched)) is not None:
+        return edited, why
+    ctrl_list = list(_control_sites(site, edited.edits[-1])) if (step == 0 and function_carrying(site, Sampled(edit_type, target, params))) else []
+    for control, variant, ctrl_touched in ctrl_list:
+        if (why := _fast_refusal(variant, ctrl_touched, endpoints)) is not None:
+            return edited, f"{control.value} control: {why}"
+        if (why := _fast_line_obstruction(variant, ctrl_touched)) is not None:
+            return edited, f"{control.value} control: {why}"
+    if (why := _findings_refusal(site, edited, touched)) is not None:
+        return edited, why
+    for control, variant, ctrl_touched in ctrl_list:
+        if (why := _findings_refusal(site, variant, ctrl_touched)) is not None:
+            return edited, f"{control.value} control: {why}"
+    return edited, None
+
+
+class _PreScreen:
+    """Cached per-`site` geometric structures for `<0.05 ms` pre-`apply` pose screening across `sample_step` retries."""
+
+    def __init__(self, site: Site, endpoints: Sequence[tuple[float, float]] | None = None) -> None:
+        import shapely
+
+        from .read import read_graph
+
+        self.site = site
+        self.extra_ep = tuple((float(ex), float(ey)) for ex, ey in (endpoints or ()))
+        self.things = read_graph(site.graph).objects
+        self.throat_fail: dict[str, str | None] = {}
+        self.endpoints_by_level: dict[str, list[tuple[float, float]]] = {}
+        self.doors_by_level: dict[str, list[tuple[str, shapely.LineString, BaseGeometry]]] = {}
+        self.walls_by_level: dict[str, list[tuple[float, float, float, float, shapely.LineString]]] = {}
+        self.zones_by_level: dict[str, list[BaseGeometry]] = {}
+        self.fps_by_level: dict[str, list[tuple[str, tuple[float, float, float, float], shapely.Polygon, BaseGeometry]]] = {}
+
+        all_objs = objects(site)
+        by_lvl_models: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+        all_models: set[str] = set()
+        for obj_ref in all_objs:
+            placed = _at(site, obj_ref)
+            m = _model(site, obj_ref)
+            if placed is not None and m is not None:
+                by_lvl_models.setdefault(placed[0], []).append((obj_ref.partition(":")[2], placed[1], m))
+                all_models.add(m)
+        if all_models:
+            resolve_footprints(site, sorted(all_models))
+
+        for level_id, level in site.world.levels.items():
+            self.endpoints_by_level[level_id] = [*robot_endpoints(site, level_id), *self.extra_ep]
+            self.doors_by_level[level_id] = [(door.name, dline := shapely.LineString([(door.start.x, door.start.y), (door.end.x, door.end.y)]), dline.buffer(DOOR_THROAT_M - 1e-6, cap_style="flat")) for door in level.doors]
+            self.walls_by_level[level_id] = [(min(w.start.x, w.end.x), min(w.start.y, w.end.y), max(w.start.x, w.end.x), max(w.start.y, w.end.y), shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)])) for w in level.all_walls]
+            self.zones_by_level[level_id] = [z.shape().buffer(0.55) for z in level.zones if len(z.polygon) >= 3]
+            lvl_fps: list[tuple[str, tuple[float, float, float, float], shapely.Polygon, BaseGeometry]] = []
+            for oname, p, m in by_lvl_models.get(level_id, ()):
+                if _FOOTPRINTS.get((site.root, m)) is None:
+                    continue
+                fp = footprint(site.root, m, float(p["x"]), float(p["y"]), float(p["yaw"]))
+                lvl_fps.append((oname, fp.bounds, fp, fp.buffer(-0.15)))
+            self.fps_by_level[level_id] = lvl_fps
+
+    def check(self, edit_type: EditType, target: str, params: Mapping[str, Any], step: int) -> str | None:
+        import shapely
+
+        from arena_simulation_setup.metrics.use_points import line_slots
+
+        if edit_type not in (EditType.MOVE, EditType.INSERT) or not all(k in params for k in ("x", "y", "yaw")):
+            return None
+        site = self.site
+        name = target.partition(":")[2]
+        x, y, yaw = float(params["x"]), float(params["y"]), float(params["yaw"])
+        if edit_type is EditType.MOVE:
+            placed = _at(site, target)
+            if placed is None:
+                return None
+            level_id = str(params.get("level", placed[0]))
+            model = _model(site, target) or ""
+            thing = self.things.get(name)
+            formation = thing.formation if thing is not None else None
+            satisfies = bool(thing.satisfies) if thing is not None else False
+            irad = thing.interaction_radius if thing is not None else None
+            if step == 0 and satisfies:
+                if name not in self.throat_fail:
+                    old_q = queue_refusal(site, name)
+                    self.throat_fail[name] = old_q if (old_q is not None and " throat (< " in old_q) else None
+                if (old_q := self.throat_fail[name]) is not None:
+                    return f"moved_without_demand control: {name}{DEMAND_SUFFIX}:{old_q.partition(':')[2]}"
+        else:
+            level_id = str(params.get("level") or next(iter(site.world.levels)))
+            model = str(params.get("model") or "")
+            formation = params.get("formation")
+            satisfies = bool(params.get("satisfies"))
+            irad = float(params["interaction_radius"]) if params.get("interaction_radius") is not None else None
+
+        if level_id not in site.world.levels:
+            return None
+        if model:
+            resolve_footprints(site, [model])
+            pts_ep = self.endpoints_by_level.get(level_id) or []
+            if pts_ep:
+                shape = footprint(site.root, model, x, y, yaw)
+                for ex, ey in pts_ep:
+                    dist = float(shape.distance(shapely.Point(ex, ey)))
+                    if dist < ROBOT_ENDPOINT_CLEARANCE_M - 1e-6:
+                        return f"{name}: footprint lies {dist:.2f} m from robot endpoint ({ex:.2f}, {ey:.2f}) (< {ROBOT_ENDPOINT_CLEARANCE_M:g} m)"
+
+        is_line = (formation or {}).get("type") == "line"
+        if not satisfies and not is_line:
+            return None
+        if model:
+            facing = yaw + front_angle(site.root, model)
+            own_fp = footprint(site.root, model, x, y, yaw) if _FOOTPRINTS.get((site.root, model)) is not None else None
+            anchor = (float(own_fp.centroid.x), float(own_fp.centroid.y)) if own_fp is not None else (x, y)
+        else:
+            facing = yaw + math.pi
+            anchor = (x, y)
+        fparams = (formation or {}).get("params") or {}
+        front = float(fparams.get("front_offset", irad or 0.8))
+        qstep = float(fparams.get("base_step", 1.0))
+        slots_n = 3 if is_line else 1
+        pts = [(x + (front + k * qstep) * math.cos(facing), y + (front + k * qstep) * math.sin(facing)) for k in range(slots_n)]
+        qline3 = shapely.LineString([(x, y), *pts])
+        for dname, dline, throat in self.doors_by_level.get(level_id, ()):
+            if shapely.intersects(qline3, throat):
+                dist = float(shapely.distance(qline3, dline))
+                return f"{name}: queue line crosses {dist:.2f} m from door:{dname} throat (< {DOOR_THROAT_M:g} m)"
+
+        px, py = pts[0]
+        reach = 2.0
+        lo_x, hi_x, lo_y, hi_y = px - reach - 1e-6, px + reach + 1e-6, py - reach - 1e-6, py + reach + 1e-6
+        walls_lvl = self.walls_by_level.get(level_id, ())
+        fps_lvl = self.fps_by_level.get(level_id, ())
+        obs_parts: list[shapely.Geometry] = [wline for wx0, wy0, wx1, wy1, wline in walls_lvl if wx1 >= lo_x and wx0 <= hi_x and wy1 >= lo_y and wy0 <= hi_y]
+        for oname, (bx0, by0, bx1, by1), fp, _ in fps_lvl:
+            if oname != name and bx1 >= lo_x and bx0 <= hi_x and by1 >= lo_y and by0 <= hi_y:
+                obs_parts.append(fp)
+        obs_geom = shapely.union_all(obs_parts) if obs_parts else shapely.GeometryCollection()
+        nx, ny = -math.sin(facing), math.cos(facing)
+        width = _ray_clearance((px, py), (nx, ny), obs_geom, reach) + _ray_clearance((px, py), (-nx, -ny), obs_geom, reach)
+        if width < QUEUE_POCKET_MIN_M - 1e-6:
+            return f"{name}: use point at ({px:.2f}, {py:.2f}) lies in a {width:.2f} m pocket (< {QUEUE_POCKET_MIN_M:g} m)"
+
+        if satisfies and is_line:
+            fparams_f = {str(k): float(v) for k, v in fparams.items()}
+            lslots = line_slots(x, y, facing - math.pi, fparams_f)
+            qline4 = shapely.LineString([anchor, *lslots])
+            qbx0, qby0, qbx1, qby1 = qline4.bounds
+            for wx0, wy0, wx1, wy1, wline in walls_lvl:
+                if wx1 >= qbx0 - 1e-6 and wx0 <= qbx1 + 1e-6 and wy1 >= qby0 - 1e-6 and wy0 <= qby1 + 1e-6 and shapely.intersects(qline4, wline):
+                    return f"{name}: line queue crosses a wall on level {level_id}"
+            zones = self.zones_by_level.get(level_id, ())
+            near_boxes = [(oname, inner) for oname, (bx0, by0, bx1, by1), _, inner in fps_lvl if oname != name and not inner.is_empty and bx1 >= qbx0 - 0.3 and bx0 <= qbx1 + 0.3 and by1 >= qby0 - 0.3 and by0 <= qby1 + 0.3]
+            for k, (sx, sy) in enumerate(lslots):
+                pt = shapely.Point(sx, sy)
+                label = "use point" if k == 0 else f"queue slot {k}"
+                if zones and not any(z.covers(pt) for z in zones):
+                    return f"{name}: {label} at ({sx:.2f}, {sy:.2f}) lies off the floor on level {level_id}"
+                for oname, inner in near_boxes:
+                    if inner.covers(pt):
+                        return f"{name}: {label} at ({sx:.2f}, {sy:.2f}) lies inside the box of {oname}"
+        return None
+
+
+_PRE_SCREENS: list[_PreScreen] = []
+
+
+def _pre_screen_for(site: Site, endpoints: Sequence[tuple[float, float]] | None = None) -> _PreScreen:
+    extra = tuple((float(ex), float(ey)) for ex, ey in (endpoints or ()))
+    if any(p.site is not site for p in _PRE_SCREENS):
+        _PRE_SCREENS.clear()
+    hit = next((p for p in _PRE_SCREENS if p.extra_ep == extra), None)
+    if hit is None:
+        hit = _PreScreen(site, extra)
+        _PRE_SCREENS.append(hit)
+    return hit
 
 
 def sample_step(
@@ -985,16 +1228,25 @@ def sample_step(
     rng = rng_for(site, seed, step, edit_type, index)
     wide = False
     refused = "no draw gave a proposal"
+    pre = _pre_screen_for(site, endpoints) if edit_type in (EditType.MOVE, EditType.INSERT) else None
+
+    last_ok: tuple[EditType, str, Mapping[str, Any], Site] | None = None
 
     def fits(kind: EditType, target: str, params: Mapping[str, Any]) -> bool:
-        nonlocal refused
+        nonlocal refused, last_ok
+        if pre is not None and (fast_why := pre.check(kind, target, params, step)) is not None:
+            refused = f"last refusal: {fast_why}"
+            return False
         try:
-            why = _edit_refusal(site, kind, target, params, step, endpoints=endpoints)[1]
+            cand, why = _edit_refusal(site, kind, target, params, step, endpoints=endpoints)
         except ValueError as exc:
-            why = str(exc)
+            cand, why = None, str(exc)
         if why is not None:
             refused = f"last refusal: {why}"
-        return why is None
+            return False
+        if cand is not None:
+            last_ok = (kind, target, params, cand)
+        return True
 
     for _ in range(MAX_TRIES):
         try:
@@ -1004,11 +1256,14 @@ def sample_step(
             return None
         except Redraw:
             continue
-        try:
-            edited, why = _edit_refusal(site, sampled.type, sampled.target, sampled.params, step, endpoints=endpoints)
-        except ValueError as exc:
-            refused = f"last refusal: {exc}"
-            continue
+        if last_ok is not None and (sampled.type, sampled.target, sampled.params) == last_ok[:3]:
+            edited, why = last_ok[3], None
+        else:
+            try:
+                edited, why = _edit_refusal(site, sampled.type, sampled.target, sampled.params, step, endpoints=endpoints)
+            except ValueError as exc:
+                refused = f"last refusal: {exc}"
+                continue
         if why is not None:
             refused = f"last refusal: {why}"
             continue

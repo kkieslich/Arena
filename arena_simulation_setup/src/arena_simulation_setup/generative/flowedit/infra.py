@@ -199,8 +199,10 @@ class SiteConfig:
     #: walls the site's world lacks (`site_walls`), short walls closing a gap the scan left where the site has none: they
     #: must be in the site's world before a suite or a layout copy is written from it (`flowedit infra site-walls`)
     added_walls: tuple[site_walls.AddedWall, ...] = ()
+    #: optional directional tactile guide polylines supplementing or overriding `level.tactile_paths`
+    tactile_paths: tuple[Any, ...] = ()
 
-    KEYS = ("site", "scenario", "exclude", "entrances", "courier_access", "outlets", "flow_split", "crowd_side", "crowd_density", "links", "removed_walls", "added_walls")
+    KEYS = ("site", "scenario", "exclude", "entrances", "courier_access", "outlets", "tactile_paths", "flow_split", "crowd_side", "crowd_density", "links", "removed_walls", "added_walls")
 
     @property
     def placements(self) -> dict[str, Placement]:
@@ -282,8 +284,28 @@ class SiteConfig:
         added = tuple(site_walls.AddedWall.parse(entry, where) for entry in doc.get("added_walls") or [])
         if len({w.name for w in (*removed, *added)}) != len(removed) + len(added):
             raise ValueError(f"{where}removed_walls, added_walls: names repeat")
-        facts = place.SiteFacts(tuple(entrances), courier, outlets)
-        return cls(str(doc["site"]), str(doc.get("scenario") or SCENARIO), tuple(doc.get("exclude", place.EXCLUDED_ZONES)), facts, tuple(split), side, density, path, links, removed, added)
+        tactile_list = []
+        if doc.get("tactile_paths"):
+            import shapely
+
+            from arena_simulation_setup.tree.World.model import TactilePath
+
+            for i, item in enumerate(doc.get("tactile_paths") or []):
+                if not isinstance(item, Mapping) or "path" not in item:
+                    raise ValueError(f"{where}tactile_paths[{i}]: expected a mapping with `path`")
+                bad_tp = sorted(set(item) - {"name", "path", "width"})
+                if bad_tp:
+                    raise ValueError(f"{where}tactile_paths[{i}]: unknown keys {bad_tp} (name, path, width)")
+                pts = [point(q, f"tactile_paths[{i}].path") for q in (item.get("path") or [])]
+                try:
+                    tactile_list.append(TactilePath(path=pts, name=str(item.get("name") or ""), width=float(item.get("width", 0.30))))
+                except ValueError as e:
+                    raise ValueError(f"{where}tactile_paths[{i}]: {e}") from None
+            tactile_geom = shapely.union_all([tp.shape() for tp in tactile_list]) if tactile_list else None
+        else:
+            tactile_geom = None
+        facts = place.SiteFacts(tuple(entrances), courier, outlets, tactile_paths=tactile_geom)
+        return cls(str(doc["site"]), str(doc.get("scenario") or SCENARIO), tuple(doc.get("exclude", place.EXCLUDED_ZONES)), facts, tuple(split), side, density, path, links, removed, added, tuple(tactile_list))
 
     @classmethod
     def load(cls, path: Path) -> SiteConfig:
@@ -309,6 +331,7 @@ class SiteConfig:
             "pins": {name: list(p.pin) for name, p in self.placements.items() if p.pin is not None},
             **({"removed_walls": [w.record() for w in self.removed_walls]} if self.removed_walls else {}),
             **({"added_walls": [w.record() for w in self.added_walls]} if self.added_walls else {}),
+            **({"tactile_paths": [{"name": tp.name, "width": tp.width, "path": [[p.x, p.y] for p in tp.path]} for tp in self.tactile_paths]} if self.tactile_paths else {}),
         }
 
     def check_site(self, root: Path) -> None:

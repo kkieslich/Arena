@@ -25,7 +25,9 @@ from .search import (
     CONFLICT_BAND_M,
     DISTINCT_M,
     JOINT_TOP,
+    LOADING,
     ROBOT_SPEED_MPS,
+    SEARCHED,
     TRAVEL_SLACK,
     Occupancy,
     Scored,
@@ -42,8 +44,9 @@ if TYPE_CHECKING:
     import shapely
     from shapely.geometry.base import BaseGeometry
 
+    from . import demand as DE
     from .clearance import BaseFlow, Gap
-    from .place import Layout
+    from .place import Layout, Spot
     from .walkway import Narrowing
 
 Point = tuple[float, float]
@@ -52,12 +55,21 @@ SHORELINE_BAND_M = 1.2
 SHORELINE_BUFFER_M = 0.35
 MAX_FLOOR_Z_M = 0.25
 MIN_FLOOR_Z_M = -0.15
+MAX_SUPPORT_Z_M = 2.10
 MAX_MOVABLE_SPAN_M = 4.5
 MAX_MOVABLE_AREA_M2 = 6.0
 MAX_MOVABLE_HEIGHT_M = 2.8
-MAX_RELOCATION_M = 15.0
+MAX_MOVABLE_DESK_SPAN_M = 2.6
+MAX_MOVABLE_DESK_AREA_M2 = 2.0
+MAX_RIGID_CHILDREN = 4
+MAX_RELOCATION_M = 8.0
+MAX_DEMAND_WALK_DETOUR_M = 8.0
+DEMAND_WALK_DETOUR_WEIGHT = 0.6
+DEMAND_ACCESS_WALK_WEIGHT = 0.15
+STRICT_IMPROVEMENT_EPS = 1e-4
 DEFAULT_MAX_RELOCATIONS = 3
 PIXEL_CLEAR_REACH = 1.5
+_AFFECTED_ZONE_REACH_M = 4.5
 
 
 class MovableCategory(enum.StrEnum):
@@ -81,17 +93,33 @@ MOVABLE_CATEGORIES = (
 
 
 class SearchMode(enum.StrEnum):
-    """INFRA layout search mode: stations only (default) or joint station + movable-object relocation."""
+    """INFRA layout search mode: stations only, two-stage sequential, or joint station + movable-object relocation."""
 
     STATIONS_ONLY = "stations_only"
+    SEQUENTIAL = "sequential"
     JOINT = "joint"
 
 
 _FIXED_MOUNTS = frozenset({"ceiling", "wall"})
-_FIXED_KINDS = frozenset({"structure", "sanitary", "counter", "curtain", "lamp", "mirror", "bed"})
+_FIXED_KINDS = frozenset({"structure", "sanitary", "curtain", "lamp", "mirror", "bed"})
 _SIGNAGE_KINDS = frozenset({"sign"})
 _AMENITY_KINDS = frozenset({"bin", "dispenser", "plant", "barrier", "box", "container"})
-_FURNITURE_KINDS = frozenset({"bench", "chair", "sofa", "stool", "table", "desk", "cart"})
+_FURNITURE_KINDS = frozenset({"bench", "chair", "sofa", "stool", "table", "desk", "counter", "cart"})
+_DESK_TOKENS = frozenset({"table", "desk", "workstation", "counter", "receptiondesk"})
+_POWERED_KINDS = frozenset({"dispenser", "appliance"})
+_POWERED_WORDS = frozenset(
+    {
+        "dispenser",
+        "watercooler",
+        "waterdispenser",
+        "vending",
+        "vendingmachine",
+        "drinksmachine",
+        "fountain",
+        "coffeemachine",
+    }
+)
+_WALL_BACKED_DEMAND_CLASSES = frozenset({"fountain", "counter", "gathering_area"})
 
 _FIXED_WORDS = frozenset(
     {
@@ -119,8 +147,6 @@ _FIXED_WORDS = frozenset(
         "toilet",
         "washbasin",
         "urinal",
-        "receptiondesk",
-        "counter",
         "partition",
         "scan",
         "linkscan",
@@ -131,6 +157,8 @@ _FIXED_WORDS = frozenset(
         "balustrade",
         "operatingtable",
         "surgicaltable",
+        "examtable",
+        "examinationtable",
         "patientbed",
     }
 )
@@ -144,7 +172,6 @@ _SIGNAGE_WORDS = frozenset(
         "posterstand",
         "infoboard",
         "displayboard",
-        "kiosk",
         "aframe",
         "placard",
         "banner",
@@ -178,6 +205,20 @@ _AMENITY_WORDS = frozenset(
         "flowerpot",
         "sanitizer",
         "stanchion",
+        "ivstand",
+        "ivpole",
+        "vitalsignal",
+        "vitalmonitor",
+        "vitalstation",
+        "biohazard",
+        "mop",
+        "mopset",
+        "scale",
+        "weighingscale",
+        "extinguisher",
+        "fireextinguisher",
+        "umbrella",
+        "ashtray",
     }
 )
 _FURNITURE_WORDS = frozenset(
@@ -195,10 +236,44 @@ _FURNITURE_WORDS = frozenset(
         "coffeetable",
         "desk",
         "workstation",
+        "counter",
+        "kiosk",
+        "receptiondesk",
         "cart",
         "trolley",
+        "filecabinet",
+        "pedestal",
+        "drawer",
+        "stand",
+        "rack",
+        "lectern",
+        "podium",
     }
 )
+
+
+@attrs.frozen
+class ChildRelocation:
+    """Co-translated and co-rotated elevated prop bound rigidly to a supporting floor object."""
+
+    name: str
+    model: str
+    from_x: float
+    from_y: float
+    from_yaw: float
+    to_x: float
+    to_y: float
+    to_yaw: float
+    z: float
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "model": self.model,
+            "from_pose": [round(self.from_x, 4), round(self.from_y, 4), round(self.from_yaw, 4)],
+            "to_pose": [round(self.to_x, 4), round(self.to_y, 4), round(self.to_yaw, 4)],
+            "z": round(self.z, 4),
+        }
 
 
 @attrs.frozen(eq=False)
@@ -220,6 +295,16 @@ class ClassifiedObject:
     front_angle: float = 0.0
     tags: tuple[str, ...] = ()
     label: str = ""
+    support_parent: str | None = None
+    rigid_children: tuple[str, ...] = ()
+    demand_class: str = "inert"
+    humansim_block: Mapping[str, Any] | None = None
+    powered: bool = False
+    z_rel: float = 0.0
+
+    @property
+    def has_demand(self) -> bool:
+        return self.humansim_block is not None
 
     @property
     def is_movable(self) -> bool:
@@ -257,6 +342,10 @@ class MovableCandidateSpot:
     yaw: float
     footprint: shapely.Polygon
     shoreline: ShorelineScore
+    ped_floor_s_h: float = 0.0
+    access_walk_m: float = 0.0
+    cable_run_m: float | None = None
+    service_zone: BaseGeometry | None = None
     clearance_gaps: tuple[Gap, ...] = ()
     narrowings: tuple[Narrowing, ...] = ()
     problems: tuple[str, ...] = ()
@@ -286,6 +375,10 @@ class ObjectRelocation:
     new_footprint: shapely.Polygon
     shoreline_before_s_h: float
     shoreline_after_s_h: float
+    child_relocations: tuple[ChildRelocation, ...] = ()
+    demand_class: str = "inert"
+    access_walk_before_m: float = 0.0
+    access_walk_after_m: float = 0.0
 
     @property
     def distance_m(self) -> float:
@@ -296,10 +389,11 @@ class ObjectRelocation:
         return self.shoreline_after_s_h - self.shoreline_before_s_h
 
     def record(self) -> dict[str, Any]:
-        return {
+        rec: dict[str, Any] = {
             "name": self.name,
             "model": self.model,
             "category": self.category.value,
+            "demand_class": self.demand_class,
             "level": self.level,
             "zone": self.zone,
             "from_pose": [round(self.from_x, 4), round(self.from_y, 4), round(self.from_yaw, 4)],
@@ -310,6 +404,12 @@ class ObjectRelocation:
             "shoreline_after_s_h": round(self.shoreline_after_s_h, 4),
             "delta_shoreline_s_h": round(self.delta_shoreline_s_h, 4),
         }
+        if self.demand_class != "inert":
+            rec["access_walk_before_m"] = round(self.access_walk_before_m, 3) if math.isfinite(self.access_walk_before_m) else None
+            rec["access_walk_after_m"] = round(self.access_walk_after_m, 3) if math.isfinite(self.access_walk_after_m) else None
+        if self.child_relocations:
+            rec["child_relocations"] = [c.record() for c in self.child_relocations]
+        return rec
 
 
 @attrs.frozen(eq=False)
@@ -354,6 +454,28 @@ class JointScored:
 SurrogateFn = Callable[[Site, "Layout", tuple[ObjectRelocation, ...]], Any]
 
 
+def load_occupancy_auto(paths: Path | Sequence[Path], world: str, episode_s: float) -> tuple[dict[str, Occupancy] | None, Occupancy | None]:
+    """Auto-detect `infra_occupancy.parquet` (`group` + `world`) vs `flow_cells.parquet` (`flow_world`) from schema."""
+    import pandas as pd
+
+    items = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+    if not items:
+        return None, None
+    first = items[0]
+    pq_file = first
+    if first.is_dir():
+        if (first / "infra_occupancy.parquet").is_file():
+            pq_file = first / "infra_occupancy.parquet"
+        elif (first / "flow_cells.parquet").is_file():
+            pq_file = first / "flow_cells.parquet"
+    cols = set(pd.read_parquet(pq_file).columns) if pq_file.is_file() else set()
+    if {"group", "world"} <= cols:
+        groups = Occupancy.from_group_cells(items if len(items) > 1 else items[0], world, episode_s)
+        return groups, None
+    occ = Occupancy.from_flow_cells(items[0], world, episode_s)
+    return None, occ
+
+
 def tokenize_open_vocab(*texts: str) -> list[str]:
     """Extract lowercase whole words and adjacent bigrams from CamelCase, paths, and free-text 3DGS labels."""
     out: list[str] = []
@@ -367,6 +489,72 @@ def tokenize_open_vocab(*texts: str) -> list[str]:
     return out
 
 
+def _parse_asa_tags(tags: Sequence[str] | None) -> dict[str, list[str]]:
+    items = [str(t) for t in (tags or ())]
+    try:
+        from arena_assets.semantic import parse_tags
+
+        return parse_tags(items)
+    except ImportError:
+        out: dict[str, list[str]] = {}
+        for t in items:
+            if "::" in t:
+                k, v = t.split("::", 1)
+                out.setdefault(k, []).append(v)
+        return out
+
+
+def resolve_demand_class(
+    model: str,
+    *,
+    name: str = "",
+    tags: Sequence[str] | None = None,
+    label: str = "",
+    desc: str = "",
+    classes: Mapping[str, Any] | None = None,
+    proposals: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[str, Mapping[str, Any] | None, bool]:
+    """Resolve `(demand_class, humansim_block, powered)` via `flowedit/prefill.py` + `demand_classes.yaml` + ASA tags."""
+    from . import prefill
+
+    cls_table = classes if classes is not None else prefill.load_classes()
+    prop_table = proposals if proposals is not None else prefill.load_proposals()
+    parsed = _parse_asa_tags(tags)
+    kinds = parsed.get("kind", [])
+    tokens = set(tokenize_open_vocab(label, desc, model, name))
+
+    chosen: str | None = None
+    entry = prop_table.get(model)
+    if entry is None and "/" in model:
+        entry = prop_table.get(model.rsplit("/", 1)[-1])
+    if entry is not None and not prefill.proposed(entry) and str(entry.get("class")) in cls_table:
+        chosen = str(entry["class"])
+    if chosen is None:
+        for kv in kinds:
+            for cname, cdef in cls_table.items():
+                if kv in cdef.kinds:
+                    chosen = cname
+                    break
+            if chosen is not None:
+                break
+    if chosen is None:
+        by_m = prefill.by_name(model, cls_table) or (prefill.by_name(model.rsplit("/", 1)[-1], cls_table) if "/" in model else None)
+        if by_m is not None:
+            chosen = by_m[0]
+    if chosen is None:
+        word_hits = [(len(w), w, cname) for cname, cdef in cls_table.items() for w in cdef.words if w in tokens]
+        if word_hits:
+            chosen = max(word_hits)[2]
+    if chosen is None and entry is not None and prefill.proposed(entry) and str(entry.get("class")) in cls_table:
+        chosen = str(entry["class"])
+
+    cls_name = chosen if (chosen is not None and chosen in cls_table) else "inert"
+    c_obj = cls_table.get(cls_name)
+    block = dict(c_obj.block) if (c_obj is not None and c_obj.block is not None) else None
+    powered = cls_name == "fountain" or bool(set(kinds) & _POWERED_KINDS) or bool(tokens & _POWERED_WORDS)
+    return cls_name, block, powered
+
+
 def classify_by_semantics(
     model: str,
     *,
@@ -376,16 +564,13 @@ def classify_by_semantics(
     desc: str = "",
 ) -> tuple[MovableCategory, str]:
     """Classify an asset/3DGS entity from ASA semantic tags (`kind::`, `mount::`) and open-vocabulary text."""
-    from arena_assets.semantic import parse_tags
-
-    parsed = parse_tags([str(t) for t in (tags or ())])
+    parsed = _parse_asa_tags(tags)
     for mount_val in parsed.get("mount", ()):
         if mount_val in _FIXED_MOUNTS:
             return MovableCategory.FIXED_ARCHITECTURE, f"mount::{mount_val}"
 
     tokens = set(tokenize_open_vocab(label, desc, model, name))
-    # Explicit architectural tokens in open-vocabulary labels or names take priority over generic tags
-    label_tokens = set(tokenize_open_vocab(label, name))
+    label_tokens = set(tokenize_open_vocab(label, name, model))
     if arch_hit := sorted(label_tokens & _FIXED_WORDS):
         return MovableCategory.FIXED_ARCHITECTURE, f"vocab:{arch_hit[0]}"
 
@@ -440,7 +625,7 @@ def _resolve_asset_metadata(site: Site, models: Sequence[str]) -> dict[str, tupl
                 else:
                     height = None
                 out[model] = (tags, desc, height)
-            except Exception:  # noqa: BLE001 - offline/3DGS models fall back to open-vocabulary + footprint checks
+            except Exception:  # noqa: BLE001
                 out[model] = ((), "", None)
     return out
 
@@ -471,12 +656,25 @@ def classify_site(
     heights_by_model: Mapping[str, float] | None = None,
     exclude_zones: Sequence[str] = (),
 ) -> list[ClassifiedObject]:
-    """Classify all world/3DGS objects on `site` (or one `level_id`) into `fixed_architecture` vs movable categories."""
+    """Classify all world/3DGS objects on `site` (or one `level_id`) and bind elevated tabletop props rigidly to floor parents."""
+    import shapely
+
     from arena_simulation_setup.tree.World.write import short_identifier
     from arena_simulation_setup.utils.face import front_angle as annotated_front
 
+    from . import prefill
+    from .edit import DEMAND_VERBS, INERT
+    from .read import read_graph
+
     levels = [level_id] if level_id is not None else list(site.world.levels)
     station_members = _station_names()
+    demand_classes = prefill.load_classes()
+    demand_proposals = dict(prefill.load_proposals())
+    local_proposals = site.root / "demand_proposals.yaml"
+    if local_proposals.is_file():
+        demand_proposals.update(prefill.load_proposals(local_proposals))
+    graph_things = read_graph(site.graph).objects
+    authored_demand_ids = {f.subject for f in site.graph.facts if f.verb in DEMAND_VERBS} - {f.subject for f in site.graph.facts if f.verb == INERT}
     all_models: list[str] = []
     for lid in levels:
         for o in site.world.levels[lid].objects:
@@ -491,12 +689,14 @@ def classify_site(
     for lid in levels:
         lv = site.world.levels[lid]
         shapes = {z.name: z.shape() for z in lv.zones if len(z.polygon) >= 3}
+        level_items: list[ClassifiedObject] = []
         for o in lv.objects:
             raw_m = short_identifier(o.model)
             model = str(raw_m[0] if isinstance(raw_m, list) else raw_m)
             x = float(o.pose.position.x)
             y = float(o.pose.position.y)
             z = float(o.pose.position.z)
+            z_rel = z - lv.floor_z_at(x, y)
             _, _, yaw = o.pose.orientation.to_euler()
             yaw = float(yaw)
             tags = tuple(str(t) for t in tags_by_model[model]) if (tags_by_model is not None and model in tags_by_model) else meta.get(model, ((), "", None))[0]
@@ -521,14 +721,30 @@ def classify_site(
             if zone is not None and any(fnmatch.fnmatchcase(zone, pat) for pat in exclude_zones):
                 zone = None
 
+            d_cls, hs_block, is_powered = resolve_demand_class(
+                model,
+                name=o.name,
+                tags=tags,
+                label=label,
+                desc=desc,
+                classes=demand_classes,
+                proposals=demand_proposals,
+            )
+            if f"obj:{o.name}" in authored_demand_ids and (g_thing := graph_things.get(o.name)) is not None:
+                authored_block = g_thing.block()
+                if authored_block:
+                    hs_block = authored_block
+                    if d_cls == "inert":
+                        d_cls = str(g_thing.service or "authored")
+
             face_str = gen._FACES.get((site.root, model))
             front = annotated_front(face_str)
-            front_rad = float(front) if front is not None else 0.0
+            front_rad = float(front) if front is not None else (math.pi if hs_block is not None else 0.0)
 
             if o.name in station_members or fnmatch.fnmatchcase(o.name, "locker_*") or o.charge_power_w is not None or o.dock is not None:
                 cat, why = MovableCategory.FIXED_ARCHITECTURE, "station_element"
-            elif z > MAX_FLOOR_Z_M or z < MIN_FLOOR_Z_M:
-                cat, why = MovableCategory.FIXED_ARCHITECTURE, f"elevation_z:{z:.2f}"
+            elif z_rel > MAX_FLOOR_Z_M or z_rel < MIN_FLOOR_Z_M:
+                cat, why = MovableCategory.FIXED_ARCHITECTURE, f"elevation_z:{z_rel:.2f}"
             elif local_fp is None or world_fp is None:
                 cat, why = MovableCategory.FIXED_ARCHITECTURE, "no_footprint"
             else:
@@ -538,8 +754,13 @@ def classify_site(
                     cat, why = MovableCategory.FIXED_ARCHITECTURE, f"oversized_bbox:{span:.2f}m"
                 else:
                     cat, why = classify_by_semantics(model, name=o.name, tags=tags, label=label, desc=desc)
+                    if cat is MovableCategory.MOVABLE_FURNITURE:
+                        tok = set(tokenize_open_vocab(label, desc, model, o.name))
+                        is_desk = bool(tok & _DESK_TOKENS) or any(t in ("kind::table", "kind::desk", "kind::counter") for t in tags)
+                        if is_desk and (span > MAX_MOVABLE_DESK_SPAN_M or local_fp.area > MAX_MOVABLE_DESK_AREA_M2):
+                            cat, why = MovableCategory.FIXED_ARCHITECTURE, f"oversized_desk:{span:.2f}m"
 
-            out.append(
+            level_items.append(
                 ClassifiedObject(
                     name=o.name,
                     model=model,
@@ -556,25 +777,104 @@ def classify_site(
                     front_angle=front_rad,
                     tags=tags,
                     label=label,
+                    demand_class=d_cls,
+                    humansim_block=hs_block,
+                    powered=is_powered,
+                    z_rel=z_rel,
                 )
             )
+
+        floor_parents = [c for c in level_items if MIN_FLOOR_Z_M <= c.z_rel <= MAX_FLOOR_Z_M and c.footprint is not None]
+        children_by_parent: dict[str, list[str]] = {}
+        parent_of_child: dict[str, str] = {}
+        for item in level_items:
+            if not (MAX_FLOOR_Z_M < item.z_rel <= MAX_SUPPORT_Z_M):
+                continue
+            pt = shapely.Point(item.x, item.y)
+            best_parent: ClassifiedObject | None = None
+            best_dist = math.inf
+            for p in floor_parents:
+                assert p.footprint is not None
+                if p.footprint.buffer(0.08).covers(pt) or (item.footprint is not None and p.footprint.intersection(item.footprint).area > 0.5 * max(item.footprint.area, 1e-6)):
+                    d = math.hypot(item.x - p.x, item.y - p.y)
+                    if d < best_dist:
+                        best_dist = d
+                        best_parent = p
+            if best_parent is not None:
+                parent_of_child[item.name] = best_parent.name
+                children_by_parent.setdefault(best_parent.name, []).append(item.name)
+
+        for item in level_items:
+            if item.name in parent_of_child:
+                pname = parent_of_child[item.name]
+                out.append(attrs.evolve(item, support_parent=pname, why=f"elevated_on:{pname}:z={item.z_rel:.2f}"))
+            elif item.name in children_by_parent:
+                kids = tuple(sorted(children_by_parent[item.name]))
+                if len(kids) > MAX_RIGID_CHILDREN and item.category is not MovableCategory.FIXED_ARCHITECTURE:
+                    out.append(
+                        attrs.evolve(
+                            item,
+                            category=MovableCategory.FIXED_ARCHITECTURE,
+                            why=f"multi_equipment_station:{len(kids)}_children",
+                            rigid_children=kids,
+                        )
+                    )
+                else:
+                    out.append(attrs.evolve(item, rigid_children=kids))
+            else:
+                out.append(item)
     return out
 
 
-def shoreline_band(site: Site, level_id: str, band_m: float = SHORELINE_BAND_M) -> BaseGeometry:
-    """The continuous wall-shoreline guidance band (`0` to `band_m` off level walls on walkable floor)."""
+_LEVEL_SHORE_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any, Any, Any]] = {}
+
+
+def _level_shore_data(
+    site: Site,
+    level_id: str,
+    band_m: float = SHORELINE_BAND_M,
+    facts: place.SiteFacts | None = None,
+) -> tuple[tuple[shapely.LineString, ...], shapely.STRtree | None, BaseGeometry, BaseGeometry | None]:
     import shapely
 
     lv = site.world.levels[level_id]
-    shapes = [z.shape().buffer(0) for z in lv.zones if len(z.polygon) >= 3]
-    if not shapes:
-        return shapely.Polygon()
-    floor = shapely.union_all(shapes)
-    lines = [shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in lv.all_walls]
-    if not lines:
-        return shapely.Polygon()
-    walls = shapely.union_all(lines)
-    return walls.buffer(band_m).difference(walls.buffer(gen.WALL_GAP_M * 0.5)).intersection(floor)
+    walls = lv.all_walls
+    zones = lv.zones
+    tactile = place.level_tactile_paths(lv, facts)
+    first_w = (round(walls[0].start.x, 3), round(walls[0].start.y, 3)) if walls else ()
+    last_w = (round(walls[-1].end.x, 3), round(walls[-1].end.y, 3)) if walls else ()
+    tactile_key = (len(lv.tactile_paths), round(float(tactile.area), 4), tuple(round(v, 3) for v in tactile.bounds)) if tactile is not None else ()
+    key = (level_id, round(float(band_m), 4), len(walls), len(zones), first_w, last_w, tactile_key)
+    cached = _LEVEL_SHORE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    shapes = [z.shape().buffer(0) for z in zones if len(z.polygon) >= 3]
+    floor = shapely.union_all(shapes) if shapes else None
+    lines = tuple(shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in walls)
+    tree = shapely.STRtree(lines) if lines else None
+    band_parts: list[BaseGeometry] = []
+    if floor is not None and lines:
+        wall_union = shapely.union_all(lines)
+        wall_band = wall_union.buffer(band_m).difference(wall_union.buffer(gen.WALL_GAP_M * 0.5)).intersection(floor)
+        if not wall_band.is_empty:
+            band_parts.append(wall_band)
+    if tactile is not None:
+        tactile_band = tactile.buffer(place.TACTILE_MARGIN_M)
+        if floor is not None:
+            tactile_band = tactile_band.intersection(floor)
+        if not tactile_band.is_empty:
+            band_parts.append(tactile_band)
+    band: BaseGeometry = shapely.union_all(band_parts) if band_parts else shapely.Polygon()
+    if len(_LEVEL_SHORE_CACHE) >= 32:
+        _LEVEL_SHORE_CACHE.pop(next(iter(_LEVEL_SHORE_CACHE)))
+    _LEVEL_SHORE_CACHE[key] = (lines, tree, band, tactile)
+    return lines, tree, band, tactile
+
+
+def shoreline_band(site: Site, level_id: str, band_m: float = SHORELINE_BAND_M, *, facts: place.SiteFacts | None = None) -> BaseGeometry:
+    """The continuous wall-shoreline (`0` to `band_m`) and tactile-guide (`TACTILE_MARGIN_M`) sweep band on walkable floor."""
+    return _level_shore_data(site, level_id, band_m, facts)[2]
 
 
 def shoreline_exposure(
@@ -586,23 +886,30 @@ def shoreline_exposure(
     base_flow: BaseFlow | None = None,
     band_m: float = SHORELINE_BAND_M,
     shore_geom: BaseGeometry | None = None,
+    facts: place.SiteFacts | None = None,
 ) -> ShorelineScore:
-    """Measure white-cane wall-shoreline protrusion and `long_cane` deflection exposure (s/h per member) for `footprint`."""
+    """Measure white-cane wall-shoreline + tactile-guide protrusion and `long_cane` deflection exposure (s/h per member) for `footprint`."""
     import numpy as np
     import shapely
 
-    band = shore_geom if shore_geom is not None else shoreline_band(site, level_id, band_m)
+    lines, tree, cached_band, tactile = _level_shore_data(site, level_id, band_m, facts)
+    band = shore_geom if shore_geom is not None else cached_band
     overlap = shapely.intersection(footprint, band)
     band_area = float(shapely.area(overlap))
-    lv = site.world.levels[level_id]
-    lines = [shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in lv.all_walls]
     protrusion = 0.0
-    if lines and band_area > 0.0:
-        nearest_wall = min(lines, key=lambda ln: float(shapely.distance(ln, footprint)))
+    if tree is not None and lines and band_area > 0.0:
+        nearest_idx = int(tree.nearest(footprint))
+        nearest_wall = lines[nearest_idx]
         coords = shapely.get_coordinates(footprint)
         dists = [float(shapely.distance(nearest_wall, shapely.Point(float(px), float(py)))) for px, py in coords]
         if min(dists) <= band_m:
             protrusion = min(band_m, max(dists))
+    tactile_overlap_area = 0.0
+    if tactile is not None:
+        t_dist = float(tactile.distance(footprint))
+        if t_dist < place.TACTILE_MARGIN_M:
+            protrusion = max(protrusion, place.TACTILE_MARGIN_M - t_dist)
+            tactile_overlap_area = float(shapely.area(shapely.intersection(footprint, tactile.buffer(place.TACTILE_MARGIN_M))))
 
     sweep_zone = shapely.intersection(footprint.buffer(SHORELINE_BUFFER_M), band)
     if shapely.is_empty(sweep_zone):
@@ -611,6 +918,8 @@ def shoreline_exposure(
     if long_cane is not None and long_cane.present > 0.0:
         people = long_cane.people(sweep_zone)
         exposure_s_h = 3600.0 * people / long_cane.present
+        if tactile_overlap_area > 1e-6 and exposure_s_h < tactile_overlap_area * 10.0:
+            exposure_s_h = tactile_overlap_area * 10.0
         return ShorelineScore(band_area_m2=band_area, protrusion_m=protrusion, cane_people=people, cane_exposure_s_h=exposure_s_h)
 
     if base_flow is not None:
@@ -619,16 +928,142 @@ def shoreline_exposure(
             occ = Occupancy(base_flow.x0, base_flow.y0, base_flow.cell, np.sum(base_flow.time, axis=2) / (base_flow.seconds * base_flow.cell * base_flow.cell))
             people = occ.people(sweep_zone)
             exposure_s_h = 3600.0 * people / max(occ.present, 1e-9)
+            if tactile_overlap_area > 1e-6 and exposure_s_h < tactile_overlap_area * 10.0:
+                exposure_s_h = tactile_overlap_area * 10.0
             return ShorelineScore(band_area_m2=band_area, protrusion_m=protrusion, cane_people=people, cane_exposure_s_h=exposure_s_h)
 
     return ShorelineScore(band_area_m2=band_area, protrusion_m=protrusion, cane_people=band_area, cane_exposure_s_h=band_area * 10.0)
 
 
-def _site_without_object(site: Site, obj_name: str) -> Site:
-    target = f"obj:{obj_name}"
-    if target in site.graph.entities:
-        return apply(site, EditType.REMOVE, target)
-    return site
+def _site_without_object(site: Site, obj_name: str, extra_names: Sequence[str] = ()) -> Site:
+    out = site
+    for nm in (obj_name, *extra_names):
+        target = f"obj:{nm}"
+        if target in out.graph.entities:
+            out = apply(out, EditType.REMOVE, target)
+    return out
+
+
+def _build_child_relocations(site: Site, obj: ClassifiedObject, to_x: float, to_y: float, to_yaw: float) -> tuple[ChildRelocation, ...]:
+    if not obj.rigid_children:
+        return ()
+    from arena_simulation_setup.tree.World.write import short_identifier
+
+    d_yaw = to_yaw - obj.yaw
+    cos_a, sin_a = math.cos(d_yaw), math.sin(d_yaw)
+    lv = site.world.levels.get(obj.level)
+    dz = (lv.floor_z_at(to_x, to_y) + obj.z_rel - obj.z) if lv is not None else 0.0
+    out: list[ChildRelocation] = []
+    for cname in obj.rigid_children:
+        found = world_object(site.world, cname)
+        if found is None:
+            continue
+        w_obj = found[0].objects[found[1]]
+        raw_m = short_identifier(w_obj.model)
+        cmodel = str(raw_m[0] if isinstance(raw_m, list) else raw_m)
+        cx = float(w_obj.pose.position.x)
+        cy = float(w_obj.pose.position.y)
+        cz = float(w_obj.pose.position.z) + dz
+        _, _, cyaw = w_obj.pose.orientation.to_euler()
+        cyaw = float(cyaw)
+        dx, dy = cx - obj.x, cy - obj.y
+        nx = to_x + dx * cos_a - dy * sin_a
+        ny = to_y + dx * sin_a + dy * cos_a
+        nyaw = math.atan2(math.sin(cyaw + d_yaw), math.cos(cyaw + d_yaw))
+        out.append(ChildRelocation(name=cname, model=cmodel, from_x=cx, from_y=cy, from_yaw=cyaw, to_x=nx, to_y=ny, to_yaw=nyaw, z=cz))
+    return tuple(out)
+
+
+def _demand_service_geometry(
+    obj: ClassifiedObject,
+    fp: shapely.Polygon,
+    x: float,
+    y: float,
+    yaw: float,
+    *,
+    floor: BaseGeometry | None = None,
+    walls: BaseGeometry | None = None,
+    obstacles: BaseGeometry | None = None,
+    tactile: BaseGeometry | None = None,
+) -> tuple[Point, shapely.LineString, BaseGeometry, BaseGeometry, bool]:
+    """Compute `(use_pt, queue_line, floor_body_zone, tactile_interaction_zone, is_line)` with `90°` wall-folded queue."""
+    import shapely
+
+    facing = yaw + obj.front_angle
+    fx, fy = math.cos(facing), math.sin(facing)
+    ax, ay = -fy, fx
+    coords = list(fp.exterior.coords)[:-1]
+    fp_front = max(((vx - x) * fx + (vy - y) * fy for vx, vy in coords), default=0.30)
+    lat_vals = [(vx - x) * ax + (vy - y) * ay for vx, vy in coords]
+    lat_lo = min(lat_vals, default=-0.25)
+    lat_hi = max(lat_vals, default=0.25)
+
+    block = obj.humansim_block or {}
+    formation = block.get("formation") or {}
+    ftype = str(formation.get("type") or "")
+    fparams = {str(k): float(v) for k, v in (formation.get("params") or {}).items() if isinstance(v, (int, float))}
+    is_line = ftype == "line"
+    cx, cy = float(fp.centroid.x), float(fp.centroid.y)
+    front_edge = (x + (fp_front + 0.03) * fx, y + (fp_front + 0.03) * fy)
+
+    apron_d = fp_front + 0.45
+    apron = shapely.Polygon(
+        [
+            (x + fp_front * fx + lat_lo * ax, y + fp_front * fy + lat_lo * ay),
+            (x + fp_front * fx + lat_hi * ax, y + fp_front * fy + lat_hi * ay),
+            (x + apron_d * fx + lat_hi * ax, y + apron_d * fy + lat_hi * ay),
+            (x + apron_d * fx + lat_lo * ax, y + apron_d * fy + lat_lo * ay),
+        ]
+    )
+
+    if is_line:
+        front_off = max(fp_front + 0.35, float(fparams.get("front_offset", block.get("interaction_radius") or 0.8)))
+        step_off = float(fparams.get("base_step", 1.0))
+        p0 = (cx + front_off * fx, cy + front_off * fy)
+        fold_candidates = [[p0, *((p0[0] + sgn * k * step_off * ax, p0[1] + sgn * k * step_off * ay) for k in range(1, 4))] for sgn in (1.0, -1.0)]
+        chosen_slots = fold_candidates[0]
+        if floor is not None:
+            for cand_slots in fold_candidates:
+                ql = shapely.LineString([front_edge, *cand_slots])
+                bz = shapely.union_all([shapely.Point(pt).buffer(0.24) for pt in cand_slots])
+                iz = shapely.union_all([apron, ql])
+                ok_fl = bool(floor.covers(bz)) and (walls is None or not walls.intersects(ql)) and (obstacles is None or not place._overlaps(bz, obstacles))
+                ok_tp = tactile is None or float(tactile.distance(iz)) >= place.TACTILE_MARGIN_M - 1e-6
+                if ok_fl and ok_tp:
+                    chosen_slots = cand_slots
+                    break
+        use_pt = (float(chosen_slots[0][0]), float(chosen_slots[0][1]))
+        qline = shapely.LineString([front_edge, *chosen_slots])
+    else:
+        irad = float(fparams.get("base_radius", block.get("interaction_radius") or 0.8))
+        front_off = max(fp_front + 0.40, min(irad, fp_front + 0.70))
+        use_pt = (x + front_off * fx, y + front_off * fy)
+        qline = shapely.LineString([front_edge, use_pt])
+
+    body_zone = shapely.union_all([shapely.Point(pt).buffer(0.24) for pt in list(qline.coords)[1:]])
+    interaction_zone = shapely.union_all([apron, qline])
+    return use_pt, qline, body_zone, interaction_zone, is_line
+
+
+def _pedestrian_access_anchors(site: Site, level_id: str, facts: place.SiteFacts | None, fallback_xy: Point) -> list[Point]:
+    """Pedestrian origin/destination anchors on `level_id` for measuring human service reach to demand-bearing objects."""
+    import shapely
+
+    anchors: list[Point] = []
+    if facts is not None:
+        for ent in facts.entrances:
+            if ent.level in (None, level_id):
+                anchors.append(ent.anchor)
+        if facts.walkers is not None:
+            for _, rpts in facts.walkers.regions:
+                if len(rpts) >= 3:
+                    c = shapely.Polygon(rpts).representative_point()
+                    anchors.append((float(c.x), float(c.y)))
+    if not anchors:
+        lv = site.world.levels[level_id]
+        for d in lv.doors:
+            anchors.append(((d.start.x + d.end.x) / 2.0, (d.start.y + d.end.y) / 2.0))
+    return anchors or [fallback_xy]
 
 
 def candidate_relocations(
@@ -638,32 +1073,128 @@ def candidate_relocations(
     facts: place.SiteFacts | None = None,
     keep_out: Sequence[BaseGeometry] = (),
     long_cane: Occupancy | None = None,
+    groups: Mapping[str, Occupancy] | None = None,
     step_m: float = place.STEP_M,
     max_relocation_m: float = MAX_RELOCATION_M,
     band_m: float = SHORELINE_BAND_M,
+    include_pockets: bool = True,
+    walker_cache: tuple[Any, Any] | None = None,
 ) -> list[MovableCandidateSpot]:
-    """Generate room-retained, wall-backed candidate relocations for `obj` checked against `#147` (`1.8 m` / `0.9 m`) and shoreline clearance."""
+    """Generate room-retained wall-backed and non-shoreline alcove/pocket candidate relocations checked against `#147` (`1.8 m` / `0.9 m`)."""
+    import numpy as np
     import shapely
 
     if not obj.is_movable or obj.home_zone is None or obj.local_footprint is None or obj.footprint is None:
         return []
-    reduced = _site_without_object(site, obj.name)
+    reduced = _site_without_object(site, obj.name, obj.rigid_children)
     ctx = place._context(reduced, obj.level, place._layout_objects(reduced))
     if obj.home_zone not in ctx.shapes:
         return []
     zone_poly = ctx.shapes[obj.home_zone]
-    shore = shoreline_band(reduced, obj.level, band_m)
+    shore = shoreline_band(reduced, obj.level, band_m, facts=facts)
+    tactile = place.level_tactile_paths(reduced.world.levels[obj.level], facts)
     blocked = shapely.union_all(keep_out) if keep_out else None
 
-    local_turned = place._turned(list(obj.local_footprint.exterior.coords), obj.front_angle)
+    local_turned = place._turned(list(obj.local_footprint.exterior.coords), -obj.front_angle)
     ys = shapely.get_coordinates(local_turned)[:, 1]
     span = max(0.2, float(ys.max() - ys.min()))
 
     base_flow = facts.base_flow if facts is not None else None
     walkers = facts.walkers if facts is not None else None
     obs = place.clearance_obstacles(reduced, obj.level)
-    w_floor = place.walker_floor(reduced, obj.level) if walkers is not None and walkers.flows else None
-    w_routes = place.crowd_routes(reduced, obj.level, walkers) if (w_floor is not None and walkers is not None and walkers.flows) else None
+    if walker_cache is not None:
+        w_floor, w_routes = walker_cache
+    else:
+        w_floor = place.walker_floor(reduced, obj.level) if walkers is not None and walkers.flows else None
+        w_routes = place.crowd_routes(reduced, obj.level, walkers) if (w_floor is not None and walkers is not None and walkers.flows) else None
+    local_obs_union = shapely.union_all([g for g in (ctx.walls, ctx.obstacle_union) if not g.is_empty]) if (not ctx.walls.is_empty or not ctx.obstacle_union.is_empty) else shapely.GeometryCollection()
+
+    cand_use_pts: list[Point] = []
+
+    def _eval_pose(piece_idx: int, step_idx: int, x: float, y: float, yaw: float, backed: bool, require_wall: bool) -> MovableCandidateSpot:
+        fp = place._placed(obj.local_footprint, x, y, yaw)  # type: ignore[arg-type]
+        problems: list[str] = []
+        if require_wall and not backed:
+            problems.append("against_wall")
+        if not zone_poly.buffer(1e-2).covers(fp) or not ctx.floor_inner.buffer(1e-2).covers(fp):
+            problems.append("zone_retention")
+        if place._overlaps(fp, ctx.walls) or place._overlaps(fp, ctx.doors) or place._overlaps(fp, ctx.lifts):
+            problems.append("door_or_wall_overlap")
+        if place._overlaps(fp.buffer(gen.MARGIN_M), ctx.obstacle_union):
+            problems.append("obstacle_overlap")
+        if blocked is not None and place._overlaps(fp.buffer(0.1), blocked):
+            problems.append("keep_out")
+        if tactile is not None and float(tactile.distance(fp)) < place.TACTILE_MARGIN_M - 1e-6:
+            problems.append("tactile_path")
+
+        use_pt: Point = (x, y)
+        svc_zone: BaseGeometry | None = None
+        if obj.has_demand:
+            use_pt, qline, body_zone, interaction_zone, is_line = _demand_service_geometry(
+                obj,
+                fp,
+                x,
+                y,
+                yaw,
+                floor=ctx.floor,
+                walls=ctx.walls,
+                obstacles=ctx.obstacle_union,
+                tactile=tactile,
+            )
+            svc_zone = interaction_zone
+            if not ctx.floor.covers(body_zone) or ctx.walls.intersects(qline) or place._overlaps(body_zone, ctx.obstacle_union) or place._overlaps(body_zone, ctx.doors):
+                problems.append("queue_obstructed" if is_line else "front_obstructed")
+            if is_line:
+                if not ctx.door_spans.is_empty and float(qline.distance(ctx.door_spans)) < gen.DOOR_THROAT_M - 1e-6:
+                    problems.append("queue_door_throat")
+                facing = yaw + obj.front_angle
+                nx_, ny_ = -math.sin(facing), math.cos(facing)
+                lat_w = gen._ray_clearance(use_pt, (nx_, ny_), local_obs_union, 2.0) + gen._ray_clearance(use_pt, (-nx_, -ny_), local_obs_union, 2.0)
+                if lat_w < gen.QUEUE_POCKET_MIN_M - 1e-6:
+                    problems.append("queue_pocket")
+            if tactile is not None and "tactile_path" not in problems and float(tactile.distance(interaction_zone)) < place.TACTILE_MARGIN_M - 1e-6:
+                problems.append("tactile_path")
+        cand_use_pts.append(use_pt)
+
+        gaps: tuple[Gap, ...] = ()
+        narrowings: tuple[Narrowing, ...] = ()
+        if not problems:
+            found_gaps = clearance.gaps([clearance.Piece(obj.name, fp, intermittent=False)], obs, base_flow, only={obj.name})
+            gaps = tuple(found_gaps)
+            if gaps:
+                problems.append("clearance_147")
+            if w_floor is not None and w_routes is not None:
+                found_narrow = walkway.narrowings(w_floor, w_routes, [walkway.Occupied(obj.name, fp)], [])
+                narrowings = tuple(found_narrow)
+                if narrowings:
+                    problems.append("walkway_width_147")
+
+        s_score = shoreline_exposure(reduced, obj.level, fp, long_cane=long_cane, base_flow=base_flow, band_m=band_m, shore_geom=shore, facts=facts)
+        ped_floor = 0.0
+        if groups:
+            probe_geom = shapely.union_all([fp.buffer(SHORELINE_BUFFER_M), svc_zone]) if svc_zone is not None else fp.buffer(SHORELINE_BUFFER_M)
+            ped_floor = max((3600.0 * gocc.people(probe_geom) / gocc.present for gocc in groups.values() if gocc.present > 0.0), default=0.0)
+        spot_z = reduced.world.levels[obj.level].floor_z_at(x, y) + obj.z_rel
+        return MovableCandidateSpot(
+            object_name=obj.name,
+            model=obj.model,
+            category=obj.category,
+            level=obj.level,
+            zone=obj.home_zone or "",
+            piece=piece_idx,
+            step=step_idx,
+            x=x,
+            y=y,
+            z=spot_z,
+            yaw=yaw,
+            footprint=fp,
+            shoreline=s_score,
+            ped_floor_s_h=ped_floor,
+            service_zone=svc_zone,
+            clearance_gaps=gaps,
+            narrowings=narrowings,
+            problems=tuple(problems),
+        )
 
     candidates: list[MovableCandidateSpot] = []
     for piece_idx, piece in enumerate(gen.wall_pieces(zone_poly, ctx.wall_segments)):
@@ -681,61 +1212,104 @@ def candidate_relocations(
             dist = math.hypot(x - obj.x, y - obj.y)
             if dist > max_relocation_m + 1e-6 or dist < 0.25:
                 continue
-            fp = place._placed(obj.local_footprint, x, y, yaw)
-            problems: list[str] = []
-            if not backed:
-                problems.append("against_wall")
-            if not zone_poly.buffer(1e-2).covers(fp) or not ctx.floor_inner.buffer(1e-2).covers(fp):
-                problems.append("zone_retention")
-            if place._overlaps(fp, ctx.walls) or place._overlaps(fp, ctx.doors) or place._overlaps(fp, ctx.lifts):
-                problems.append("door_or_wall_overlap")
-            if place._overlaps(fp.buffer(gen.MARGIN_M), ctx.obstacle_union):
-                problems.append("obstacle_overlap")
-            if blocked is not None and place._overlaps(fp.buffer(0.1), blocked):
-                problems.append("keep_out")
+            candidates.append(_eval_pose(piece_idx, step_idx, x, y, yaw, backed, True))
 
-            gaps: tuple[Gap, ...] = ()
-            narrowings: tuple[Narrowing, ...] = ()
-            if not problems:
-                found_gaps = clearance.gaps([clearance.Piece(obj.name, fp, intermittent=False)], obs, base_flow, only={obj.name})
-                gaps = tuple(found_gaps)
-                if gaps:
-                    problems.append("clearance_147")
-                if w_floor is not None and w_routes is not None:
-                    found_narrow = walkway.narrowings(w_floor, w_routes, [walkway.Occupied(obj.name, fp)], [])
-                    narrowings = tuple(found_narrow)
-                    if narrowings:
-                        problems.append("walkway_width_147")
+    effective_pockets = include_pockets and obj.demand_class not in _WALL_BACKED_DEMAND_CLASSES
+    if effective_pockets:
+        reach_disk = shapely.Point(obj.x, obj.y).buffer(max_relocation_m)
+        pocket = zone_poly.buffer(-0.25).difference(shore.buffer(0.05)).intersection(reach_disk)
+        if not pocket.is_empty and pocket.area > 0.2:
+            px0, py0, px1, py1 = pocket.bounds
+            pstep = max(float(step_m), 1.0)
+            nx = max(1, int(math.floor((px1 - px0) / pstep)) + 1)
+            ny = max(1, int(math.floor((py1 - py0) / pstep)) + 1)
+            p_idx = 0
+            for ix in range(nx):
+                gx = px0 + (ix + 0.5) * (px1 - px0) / nx
+                for iy in range(ny):
+                    gy = py0 + (iy + 0.5) * (py1 - py0) / ny
+                    dist = math.hypot(gx - obj.x, gy - obj.y)
+                    if dist > max_relocation_m + 1e-6 or dist < 0.35:
+                        continue
+                    if not pocket.covers(shapely.Point(gx, gy)):
+                        continue
+                    fp_probe = place._placed(obj.local_footprint, gx, gy, obj.yaw)
+                    if fp_probe.intersects(shore):
+                        continue
+                    candidates.append(_eval_pose(-1, p_idx, gx, gy, obj.yaw, True, False))
+                    p_idx += 1
 
-            s_score = shoreline_exposure(reduced, obj.level, fp, long_cane=long_cane, base_flow=base_flow, band_m=band_m, shore_geom=shore)
-            candidates.append(
-                MovableCandidateSpot(
-                    object_name=obj.name,
-                    model=obj.model,
-                    category=obj.category,
-                    level=obj.level,
-                    zone=obj.home_zone,
-                    piece=piece_idx,
-                    step=step_idx,
-                    x=x,
-                    y=y,
-                    z=obj.z,
-                    yaw=yaw,
-                    footprint=fp,
-                    shoreline=s_score,
-                    clearance_gaps=gaps,
-                    narrowings=narrowings,
-                    problems=tuple(problems),
-                )
-            )
+    if not candidates:
+        return candidates
+
+    need_cable = obj.powered and facts is not None and bool(facts.outlets)
+    need_access = obj.has_demand
+    if need_cable or need_access:
+        walk = place.walking_paths(reduced, obj.level)
+        cable_runs: list[float | None] = [None] * len(candidates)
+        if need_cable and facts is not None:
+            centres = [(float(sp.footprint.centroid.x), float(sp.footprint.centroid.y)) for sp in candidates]
+            runs = np.asarray(walk.lengths(list(facts.outlets), centres).min(axis=0), dtype=float).tolist()
+            cable_runs = [float(d) for d in runs]
+
+        access_walks: list[float] = [0.0] * len(candidates)
+        base_access_m = math.inf
+        if need_access:
+            base_use_pt, _, _, _, _ = _demand_service_geometry(obj, obj.footprint, obj.x, obj.y, obj.yaw)
+            raw_anchors = _pedestrian_access_anchors(reduced, obj.level, facts, base_use_pt)
+            snap_d = np.atleast_1d(walk.tree.query(np.asarray(raw_anchors, dtype=float).reshape(-1, 2))[0])
+            valid_anchors = [pt for pt, sd in zip(raw_anchors, snap_d.tolist(), strict=False) if float(sd) <= 2.5] or [base_use_pt]
+            mat = np.asarray(walk.lengths(valid_anchors, [base_use_pt, *cand_use_pts]), dtype=float)
+            base_col = mat[:, 0]
+            finite_base = base_col[np.isfinite(base_col)]
+            base_access_m = float(np.mean(finite_base)) if len(finite_base) else math.inf
+            for idx_c in range(len(candidates)):
+                col = mat[:, idx_c + 1]
+                fin = col[np.isfinite(col)]
+                access_walks[idx_c] = float(np.mean(fin)) if len(fin) else math.inf
+
+        updated: list[MovableCandidateSpot] = []
+        for idx_c, sp in enumerate(candidates):
+            extra_probs = list(sp.problems)
+            c_run = cable_runs[idx_c]
+            a_walk = access_walks[idx_c]
+            if c_run is not None and c_run > place.OUTLET_CABLE_M + 1e-6:
+                extra_probs.append("outlet_cable")
+            if need_access and (not math.isfinite(a_walk) or (math.isfinite(base_access_m) and a_walk > base_access_m + MAX_DEMAND_WALK_DETOUR_M)):
+                extra_probs.append("service_reach")
+            updated.append(attrs.evolve(sp, access_walk_m=a_walk, cable_run_m=c_run, problems=tuple(extra_probs)))
+        candidates = updated
+
     return candidates
 
 
 def apply_relocations(site: Site, relocations: Sequence[ObjectRelocation]) -> Site:
-    """Return a new in-memory `Site` with every movable object in `relocations` moved to its target pose."""
+    """Return a new in-memory `Site` with every movable object and its rigid elevated children moved to target poses."""
+    from arena_simulation_setup.utils.geometry import Orientation, Pose, Position
+
     out = site
     for rel in relocations:
         out = apply(out, EditType.MOVE, f"obj:{rel.name}", {"x": rel.to_x, "y": rel.to_y, "yaw": rel.to_yaw, "level": rel.level})
+        mfound = world_object(out.world, rel.name)
+        if mfound is not None and not math.isclose(mfound[0].objects[mfound[1]].pose.position.z, rel.z, abs_tol=1e-6):
+            mlv, midx = mfound
+            mw_obj = mlv.objects[midx]
+            mlv.objects[midx] = attrs.evolve(
+                mw_obj,
+                pose=Pose(Position(x=rel.to_x, y=rel.to_y, z=rel.z), Orientation.from_yaw(rel.to_yaw)),
+            )
+        for child in rel.child_relocations:
+            ctarget = f"obj:{child.name}"
+            if ctarget in out.graph.entities:
+                out = apply(out, EditType.MOVE, ctarget, {"x": child.to_x, "y": child.to_y, "yaw": child.to_yaw, "level": rel.level})
+            found = world_object(out.world, child.name)
+            if found is not None:
+                lv, idx = found
+                w_obj = lv.objects[idx]
+                lv.objects[idx] = attrs.evolve(
+                    w_obj,
+                    pose=Pose(Position(x=child.to_x, y=child.to_y, z=child.z), Orientation.from_yaw(child.to_yaw)),
+                )
     return out
 
 
@@ -751,6 +1325,7 @@ def _evaluate_step_b(
     band_m: float,
     speed_mps: float,
     shore_geom: BaseGeometry,
+    unmoved_footprints: Sequence[tuple[str, shapely.Polygon]] = (),
 ) -> tuple[float, dict[str, float] | None]:
     """Evaluate the Step B `FlowNet v3` surrogate hook (accepting a `(H, W, 9)` flow tensor, mapping, or scalar delta)."""
     import numpy as np
@@ -801,9 +1376,296 @@ def _evaluate_step_b(
         return extra_penalty, None
     exp_map, _ = exposure_of(search_space, sur_groups, candidate_index, rate_per_h=rate_per_h, band_m=band_m, speed_mps=speed_mps)
     if "long_cane" in sur_groups:
-        cane_s = sum(shoreline_exposure(site_after, r.level, r.new_footprint, long_cane=sur_groups["long_cane"], shore_geom=shore_geom).cane_exposure_s_h for r in relocations)
+        cane_s = sum(shoreline_exposure(site_after, r.level, r.new_footprint, long_cane=sur_groups["long_cane"], shore_geom=shore_geom).cane_exposure_s_h for r in relocations) + sum(
+            shoreline_exposure(site_after, lvl, fp, long_cane=sur_groups["long_cane"], shore_geom=shore_geom).cane_exposure_s_h for lvl, fp in unmoved_footprints
+        )
         exp_map["long_cane"] = exp_map.get("long_cane", 0.0) + cane_s
     return max(exp_map.values()) + extra_penalty, exp_map
+
+
+def _with_shoreline_score(sc_item: Scored, after_shore: float) -> tuple[Scored, dict[str, float]]:
+    exp_dict = dict(sc_item.exposure) if sc_item.exposure is not None else {}
+    if "long_cane" in exp_dict:
+        exp_dict["long_cane"] = exp_dict["long_cane"] + after_shore
+    elif "all" in exp_dict:
+        exp_dict["all"] = exp_dict["all"] + after_shore
+    step_a = max(exp_dict.values()) if exp_dict else (sc_item.score + after_shore)
+    return attrs.evolve(sc_item, score=step_a, exposure=exp_dict or sc_item.exposure), exp_dict
+
+
+def _build_incremental_search(base_search: Search, site_r: Site, rel_plan: tuple[ObjectRelocation, ...], search_kwargs: Mapping[str, Any]) -> Search:
+    import shapely
+
+    kw = dict(search_kwargs)
+    if "base" in kw:
+        kw.pop("base")
+    raw_base = getattr(base_search, "_raw_spots", None)
+    if not rel_plan or raw_base is None:
+        return Search(site_r, **kw)
+
+    lvl = base_search.loading.level
+    affected_geom = shapely.union_all([*(r.old_footprint for r in rel_plan), *(r.new_footprint for r in rel_plan)]).buffer(_AFFECTED_ZONE_REACH_M)
+    lv = site_r.world.levels[lvl]
+    affected_zones = {z.name for z in lv.zones if len(z.polygon) >= 3 and z.shape().intersects(affected_geom)} | {r.zone for r in rel_plan}
+
+    default_zones: Sequence[str] | None = kw.get("zones")
+    exclude: Sequence[str] = kw.get("exclude", place.EXCLUDED_ZONES)
+    facts: place.SiteFacts | None = kw.get("facts")
+    precomputed: dict[str, list[Spot]] = {}
+    for name in (*SEARCHED, LOADING):
+        elem_zones = base_search._zones(name, default_zones)
+        if elem_zones is not None:
+            re_zones = [z for z in elem_zones if z in affected_zones]
+        else:
+            re_zones = sorted(z.name for z in lv.zones if z.name in affected_zones and not any(fnmatch.fnmatchcase(z.name, pat) for pat in exclude))
+        kept_untouched = [s for s in raw_base[name] if s.zone not in affected_zones]
+        recomputed = place.candidate_spots(site_r, base_search.elements.get(name, name), zones=re_zones, exclude=exclude, facts=facts) if re_zones else []
+        precomputed[name] = [*kept_untouched, *recomputed]
+    return Search(site_r, precomputed_spots=precomputed, **kw)
+
+
+def _propose_relocation_plans(
+    site: Site,
+    *,
+    search_mode: SearchMode,
+    effective_groups: Mapping[str, Occupancy] | None,
+    facts: place.SiteFacts | None,
+    keep_out_geoms: Sequence[BaseGeometry],
+    exclude_zones: Sequence[str],
+    max_relocations: int,
+    max_plans: int,
+    step_m: float,
+    max_relocation_m: float,
+    shoreline_band_m: float,
+    tags_by_model: Mapping[str, Sequence[str]] | None,
+    labels_by_object: Mapping[str, str] | None,
+    local_footprints: Mapping[str, shapely.Polygon] | None,
+) -> tuple[list[ClassifiedObject], dict[str, ShorelineScore], float, dict[str, BaseGeometry], list[tuple[ObjectRelocation, ...]]]:
+    long_cane_occ = effective_groups.get("long_cane") if effective_groups is not None else None
+    base_flow = facts.base_flow if facts is not None else None
+    walkers = facts.walkers if facts is not None else None
+
+    classified = classify_site(
+        site,
+        tags_by_model=tags_by_model,
+        labels_by_object=labels_by_object,
+        local_footprints=local_footprints,
+        exclude_zones=exclude_zones,
+    )
+    movables = [c for c in classified if c.is_movable]
+    shore_by_level = {lid: shoreline_band(site, lid, shoreline_band_m, facts=facts) for lid in site.world.levels}
+    before_scores: dict[str, ShorelineScore] = {}
+    for c in movables:
+        assert c.footprint is not None
+        before_scores[c.name] = shoreline_exposure(
+            site,
+            c.level,
+            c.footprint,
+            long_cane=long_cane_occ,
+            base_flow=base_flow,
+            band_m=shoreline_band_m,
+            shore_geom=shore_by_level[c.level],
+            facts=facts,
+        )
+    total_shoreline_before = sum(sc.cane_exposure_s_h for sc in before_scores.values())
+    if search_mode is SearchMode.STATIONS_ONLY or max_relocations <= 0 or not movables:
+        return movables, before_scores, total_shoreline_before, shore_by_level, [()]
+
+    walker_by_level: dict[str, tuple[Any, Any]] = {}
+    if walkers is not None and walkers.flows:
+        for lid in {c.level for c in movables}:
+            wf = place.walker_floor(site, lid)
+            wr = place.crowd_routes(site, lid, walkers)
+            walker_by_level[lid] = (wf, wr)
+
+    primary_improving: list[ObjectRelocation] = []
+    alternate_improving: list[ObjectRelocation] = []
+    unlock_shifts: list[ObjectRelocation] = []
+
+    ordered_movables = sorted(movables, key=lambda item: (-before_scores[item.name].cane_exposure_s_h, -before_scores[item.name].band_area_m2, item.name))
+    unlock_budget = 3 if search_mode is SearchMode.JOINT else 0
+    for c in ordered_movables:
+        assert c.footprint is not None
+        b_sc = before_scores[c.name]
+        is_exposed = b_sc.cane_exposure_s_h > STRICT_IMPROVEMENT_EPS
+        can_unlock = search_mode is SearchMode.JOINT and unlock_budget > 0 and b_sc.obstructs_shoreline
+        if not is_exposed and not can_unlock:
+            continue
+        valid_spots = [
+            sp
+            for sp in candidate_relocations(
+                site,
+                c,
+                facts=facts,
+                keep_out=keep_out_geoms,
+                long_cane=long_cane_occ,
+                groups=effective_groups,
+                step_m=step_m,
+                max_relocation_m=max_relocation_m,
+                band_m=shoreline_band_m,
+                walker_cache=walker_by_level.get(c.level),
+            )
+            if sp.valid
+        ]
+        if not valid_spots:
+            continue
+        base_walk_m = 0.0
+        if c.has_demand:
+            import numpy as np
+
+            reduced_c = _site_without_object(site, c.name, c.rigid_children)
+            walk_c = place.walking_paths(reduced_c, c.level)
+            base_use_c, _, _, _, _ = _demand_service_geometry(c, c.footprint, c.x, c.y, c.yaw)
+            raw_anc_c = _pedestrian_access_anchors(reduced_c, c.level, facts, base_use_c)
+            sd_c = np.atleast_1d(walk_c.tree.query(np.asarray(raw_anc_c, dtype=float).reshape(-1, 2))[0])
+            val_anc_c = [pt for pt, sd in zip(raw_anc_c, sd_c.tolist(), strict=False) if float(sd) <= 2.5] or [base_use_c]
+            b_arr = np.asarray(walk_c.lengths(val_anc_c, [base_use_c]), dtype=float)[:, 0]
+            fin_b = b_arr[np.isfinite(b_arr)]
+            base_walk_m = float(np.mean(fin_b)) if len(fin_b) else 0.0
+
+        def _spot_rank_key(sp: MovableCandidateSpot, _c: ClassifiedObject = c, _bw: float = base_walk_m) -> tuple[float, int, float, float]:
+            if _c.has_demand:
+                detour = max(0.0, sp.access_walk_m - _bw) if math.isfinite(sp.access_walk_m) else 100.0
+                walk_term = DEMAND_WALK_DETOUR_WEIGHT * detour + DEMAND_ACCESS_WALK_WEIGHT * (sp.access_walk_m if math.isfinite(sp.access_walk_m) else 100.0)
+                primary = sp.shoreline.cane_exposure_s_h + walk_term + 0.08 * sp.ped_floor_s_h
+            else:
+                primary = sp.shoreline.cane_exposure_s_h + (0.5 * sp.ped_floor_s_h if sp.piece < 0 else 0.1 * sp.ped_floor_s_h)
+            return (
+                round(primary, 4),
+                0 if sp.piece >= 0 else 1,
+                round(sp.shoreline.band_area_m2, 6),
+                math.hypot(sp.x - _c.x, sp.y - _c.y),
+            )
+
+        valid_spots.sort(key=_spot_rank_key)
+        chosen = valid_spots[0]
+        if is_exposed and chosen.shoreline.cane_exposure_s_h < b_sc.cane_exposure_s_h - STRICT_IMPROVEMENT_EPS:
+            kids = _build_child_relocations(site, c, chosen.x, chosen.y, chosen.yaw)
+            rel_main = ObjectRelocation(
+                name=c.name,
+                model=c.model,
+                category=c.category,
+                level=c.level,
+                zone=chosen.zone,
+                from_x=c.x,
+                from_y=c.y,
+                from_yaw=c.yaw,
+                to_x=chosen.x,
+                to_y=chosen.y,
+                to_yaw=chosen.yaw,
+                z=chosen.z,
+                old_footprint=c.footprint,
+                new_footprint=chosen.footprint,
+                shoreline_before_s_h=b_sc.cane_exposure_s_h,
+                shoreline_after_s_h=chosen.shoreline.cane_exposure_s_h,
+                child_relocations=kids,
+                demand_class=c.demand_class,
+                access_walk_before_m=base_walk_m,
+                access_walk_after_m=chosen.access_walk_m,
+            )
+            primary_improving.append(rel_main)
+            if search_mode is SearchMode.JOINT:
+                alt = next(
+                    (sp for sp in valid_spots[1:] if sp.shoreline.cane_exposure_s_h < b_sc.cane_exposure_s_h - STRICT_IMPROVEMENT_EPS and math.hypot(sp.x - chosen.x, sp.y - chosen.y) >= 2.0),
+                    None,
+                )
+                if alt is not None:
+                    alt_kids = _build_child_relocations(site, c, alt.x, alt.y, alt.yaw)
+                    alternate_improving.append(
+                        ObjectRelocation(
+                            name=c.name,
+                            model=c.model,
+                            category=c.category,
+                            level=c.level,
+                            zone=alt.zone,
+                            from_x=c.x,
+                            from_y=c.y,
+                            from_yaw=c.yaw,
+                            to_x=alt.x,
+                            to_y=alt.y,
+                            to_yaw=alt.yaw,
+                            z=alt.z,
+                            old_footprint=c.footprint,
+                            new_footprint=alt.footprint,
+                            shoreline_before_s_h=b_sc.cane_exposure_s_h,
+                            shoreline_after_s_h=alt.shoreline.cane_exposure_s_h,
+                            child_relocations=alt_kids,
+                            demand_class=c.demand_class,
+                            access_walk_before_m=base_walk_m,
+                            access_walk_after_m=alt.access_walk_m,
+                        )
+                    )
+        elif can_unlock:
+            shift_sp = next(
+                (sp for sp in valid_spots if sp.shoreline.cane_exposure_s_h <= b_sc.cane_exposure_s_h + 1e-6 and math.hypot(sp.x - c.x, sp.y - c.y) >= 1.5),
+                None,
+            )
+            if shift_sp is not None:
+                unlock_budget -= 1
+                skids = _build_child_relocations(site, c, shift_sp.x, shift_sp.y, shift_sp.yaw)
+                unlock_shifts.append(
+                    ObjectRelocation(
+                        name=c.name,
+                        model=c.model,
+                        category=c.category,
+                        level=c.level,
+                        zone=shift_sp.zone,
+                        from_x=c.x,
+                        from_y=c.y,
+                        from_yaw=c.yaw,
+                        to_x=shift_sp.x,
+                        to_y=shift_sp.y,
+                        to_yaw=shift_sp.yaw,
+                        z=shift_sp.z,
+                        old_footprint=c.footprint,
+                        new_footprint=shift_sp.footprint,
+                        shoreline_before_s_h=b_sc.cane_exposure_s_h,
+                        shoreline_after_s_h=shift_sp.shoreline.cane_exposure_s_h,
+                        child_relocations=skids,
+                        demand_class=c.demand_class,
+                        access_walk_before_m=base_walk_m,
+                        access_walk_after_m=shift_sp.access_walk_m,
+                    )
+                )
+
+    primary_improving.sort(key=lambda r: (r.delta_shoreline_s_h, r.name))
+    greedy_combo: list[ObjectRelocation] = []
+    for r in primary_improving:
+        if len(greedy_combo) >= max_relocations:
+            break
+        if all(not place._overlaps(r.new_footprint.buffer(gen.MARGIN_M), prev.new_footprint) for prev in greedy_combo):
+            greedy_combo.append(r)
+
+    if search_mode is SearchMode.SEQUENTIAL:
+        return movables, before_scores, total_shoreline_before, shore_by_level, [tuple(greedy_combo)]
+
+    plans: list[tuple[ObjectRelocation, ...]] = [()]
+    if greedy_combo:
+        plans.append(tuple(greedy_combo))
+    for r in primary_improving:
+        if (r,) not in plans and len(plans) < max_plans:
+            plans.append((r,))
+    for alt_r in alternate_improving:
+        if len(plans) >= max_plans:
+            break
+        alt_combo = [alt_r]
+        for r in primary_improving:
+            if len(alt_combo) >= max_relocations:
+                break
+            if r.name != alt_r.name and all(not place._overlaps(r.new_footprint.buffer(gen.MARGIN_M), prev.new_footprint) for prev in alt_combo):
+                alt_combo.append(r)
+        cand_t = tuple(alt_combo)
+        if cand_t not in plans:
+            plans.append(cand_t)
+    for u_r in unlock_shifts:
+        if len(plans) >= max_plans:
+            break
+        base_set = list(greedy_combo[: max(0, max_relocations - 1)])
+        if all(r.name != u_r.name and not place._overlaps(u_r.new_footprint.buffer(gen.MARGIN_M), r.new_footprint) for r in base_set):
+            cand_u = (*base_set, u_r)
+            if cand_u not in plans:
+                plans.append(cand_u)
+    return movables, before_scores, total_shoreline_before, shore_by_level, plans[:max_plans]
 
 
 def joint_movable_search(
@@ -827,14 +1689,36 @@ def joint_movable_search(
     labels_by_object: Mapping[str, str] | None = None,
     local_footprints: Mapping[str, shapely.Polygon] | None = None,
     surrogate: SurrogateFn | None = None,
+    base_search: Search | None = None,
     **search_kwargs: Any,
 ) -> list[JointScored]:
-    """Search robot-station placements alone (`mode='stations_only'`) or jointly with movable-object relocations (`mode='joint'`)."""
+    """Search robot-station placements (`stations_only`), sequentially after shoreline cleanup (`sequential`), or jointly (`joint`)."""
     search_mode = SearchMode(mode)
     effective_groups = dict(groups) if groups is not None else ({"all": occupancy} if occupancy is not None else None)
+    exclude_zones = tuple(search_kwargs.get("exclude", place.EXCLUDED_ZONES))
+    facts: place.SiteFacts | None = search_kwargs.get("facts")
+    keep_out_geoms = tuple(search_kwargs.get("keep_out", ()))
 
-    if search_mode is SearchMode.STATIONS_ONLY:
+    movables, before_scores, total_shoreline_before, shore_by_level, plans = _propose_relocation_plans(
+        site,
+        search_mode=search_mode,
+        effective_groups=effective_groups,
+        facts=facts,
+        keep_out_geoms=keep_out_geoms,
+        exclude_zones=exclude_zones,
+        max_relocations=max_relocations,
+        max_plans=max_plans,
+        step_m=step_m,
+        max_relocation_m=max_relocation_m,
+        shoreline_band_m=shoreline_band_m,
+        tags_by_model=tags_by_model,
+        labels_by_object=labels_by_object,
+        local_footprints=local_footprints,
+    )
+
+    if base_search is None:
         base_search = Search(site, **search_kwargs)
+    if search_mode is SearchMode.STATIONS_ONLY:
         rob = robot_only(base_search)
         cap = travel_cap(rob, travel_slack)
         if effective_groups is not None:
@@ -852,105 +1736,27 @@ def joint_movable_search(
             picks = joint(base_search, occupancy, top=top, max_travel_m=cap)
         else:
             picks = [rob]
-        return [JointScored(scored=s, relocations=(), mode=search_mode, site_after=site) for s in picks]
-
-    exclude_zones = tuple(search_kwargs.get("exclude", place.EXCLUDED_ZONES))
-    facts: place.SiteFacts | None = search_kwargs.get("facts")
-    keep_out_geoms = tuple(search_kwargs.get("keep_out", ()))
-    long_cane_occ = effective_groups.get("long_cane") if effective_groups is not None else None
-    base_flow = facts.base_flow if facts is not None else None
-
-    classified = classify_site(
-        site,
-        tags_by_model=tags_by_model,
-        labels_by_object=labels_by_object,
-        local_footprints=local_footprints,
-        exclude_zones=exclude_zones,
-    )
-    movables = [c for c in classified if c.is_movable]
-    shore_by_level = {lid: shoreline_band(site, lid, shoreline_band_m) for lid in site.world.levels}
-    before_scores: dict[str, ShorelineScore] = {}
-    for c in movables:
-        assert c.footprint is not None
-        before_scores[c.name] = shoreline_exposure(
-            site,
-            c.level,
-            c.footprint,
-            long_cane=long_cane_occ,
-            base_flow=base_flow,
-            band_m=shoreline_band_m,
-            shore_geom=shore_by_level[c.level],
-        )
-    total_shoreline_before = sum(sc.cane_exposure_s_h for sc in before_scores.values())
-
-    best_per_obj: list[ObjectRelocation] = []
-    for c in sorted(movables, key=lambda item: (-before_scores[item.name].cane_exposure_s_h, item.name)):
-        assert c.footprint is not None
-        valid_spots = [
-            sp
-            for sp in candidate_relocations(
-                site,
-                c,
-                facts=facts,
-                keep_out=keep_out_geoms,
-                long_cane=long_cane_occ,
-                step_m=step_m,
-                max_relocation_m=max_relocation_m,
-                band_m=shoreline_band_m,
-            )
-            if sp.valid
-        ]
-        if not valid_spots:
-            continue
-        valid_spots.sort(key=lambda sp: (round(sp.shoreline.cane_exposure_s_h, 6), round(sp.shoreline.band_area_m2, 6), math.hypot(sp.x - c.x, sp.y - c.y)))
-        chosen_spot = valid_spots[0]
-        if chosen_spot.shoreline.cane_exposure_s_h <= before_scores[c.name].cane_exposure_s_h + 1e-6:
-            best_per_obj.append(
-                ObjectRelocation(
-                    name=c.name,
-                    model=c.model,
-                    category=c.category,
-                    level=c.level,
-                    zone=chosen_spot.zone,
-                    from_x=c.x,
-                    from_y=c.y,
-                    from_yaw=c.yaw,
-                    to_x=chosen_spot.x,
-                    to_y=chosen_spot.y,
-                    to_yaw=chosen_spot.yaw,
-                    z=c.z,
-                    old_footprint=c.footprint,
-                    new_footprint=chosen_spot.footprint,
-                    shoreline_before_s_h=before_scores[c.name].cane_exposure_s_h,
-                    shoreline_after_s_h=chosen_spot.shoreline.cane_exposure_s_h,
+        out_st: list[JointScored] = []
+        for s in picks:
+            evolved, _ = _with_shoreline_score(s, total_shoreline_before)
+            out_st.append(
+                JointScored(
+                    scored=evolved,
+                    relocations=(),
+                    mode=search_mode,
+                    site_after=site,
+                    shoreline_before_s_h=total_shoreline_before,
+                    shoreline_after_s_h=total_shoreline_before,
                 )
             )
+        return out_st
 
-    best_per_obj.sort(key=lambda r: (r.delta_shoreline_s_h, r.name))
-    improving = [r for r in best_per_obj if r.delta_shoreline_s_h < -1e-6] or best_per_obj[:1]
-    plans: list[tuple[ObjectRelocation, ...]] = [()]
-    for r in improving[: max(1, max_plans - 2)]:
-        plans.append((r,))
-    if max_relocations >= 2 and len(improving) >= 2:
-        combo: list[ObjectRelocation] = []
-        for r in improving:
-            if len(combo) >= max_relocations:
-                break
-            if all(not place._overlaps(r.new_footprint.buffer(gen.MARGIN_M), prev.new_footprint) for prev in combo):
-                combo.append(r)
-        if len(combo) >= 2:
-            plans.append(tuple(combo))
-    plans = plans[:max_plans]
-
-    plan_spaces: list[tuple[tuple[ObjectRelocation, ...], Site, Search, float]] = []
+    plan_spaces: list[tuple[tuple[ObjectRelocation, ...], Site, Search, float, float]] = []
     min_robot_travel = math.inf
     for rel_plan in plans:
         site_r = apply_relocations(site, rel_plan) if rel_plan else site
-        kw = dict(search_kwargs)
-        if rel_plan and "base" in kw:
-            kw.pop("base")
         try:
-            sp = Search(site_r, **kw)
+            sp = base_search if not rel_plan else _build_incremental_search(base_search, site_r, rel_plan, search_kwargs)
             rob = robot_only(sp)
         except ValueError:
             continue
@@ -958,14 +1764,17 @@ def joint_movable_search(
             min_robot_travel = rob.travel_m
         moved_names = {r.name for r in rel_plan}
         after_shore = sum(r.shoreline_after_s_h for r in rel_plan) + sum(sc.cane_exposure_s_h for nm, sc in before_scores.items() if nm not in moved_names)
-        plan_spaces.append((rel_plan, site_r, sp, after_shore))
+        plan_spaces.append((rel_plan, site_r, sp, after_shore, rob.travel_m))
 
     if not plan_spaces:
         raise ValueError("no valid joint station + movable-object layout found")
 
     global_cap = min_robot_travel * travel_slack
     all_candidates: list[JointScored] = []
-    for rel_plan, site_r, sp, after_shore in plan_spaces:
+    best_without_unlock_score = math.inf
+    for rel_plan, site_r, sp, after_shore, plan_rob_travel in plan_spaces:
+        plan_cap = max(global_cap, plan_rob_travel * travel_slack)
+        has_zero_delta_unlock = any(r.delta_shoreline_s_h >= -STRICT_IMPROVEMENT_EPS for r in rel_plan)
         if effective_groups is not None:
             raw_picks = joint_exposure(
                 sp,
@@ -974,7 +1783,7 @@ def joint_movable_search(
                 top=top,
                 band_m=band_m,
                 distinct_m=distinct_m,
-                max_travel_m=global_cap,
+                max_travel_m=plan_cap,
                 speed_mps=speed_mps,
             )
             if not raw_picks:
@@ -992,16 +1801,14 @@ def joint_movable_search(
             raw_picks = [robot_only(sp)]
 
         for sc_item in raw_picks:
-            exp_dict = dict(sc_item.exposure) if sc_item.exposure is not None else {}
-            if "long_cane" in exp_dict:
-                exp_dict["long_cane"] = exp_dict["long_cane"] + after_shore
-            elif "all" in exp_dict:
-                exp_dict["all"] = exp_dict["all"] + after_shore
-            step_a = max(exp_dict.values()) if exp_dict else (sc_item.score + after_shore)
+            evolved_a, exp_dict = _with_shoreline_score(sc_item, after_shore)
+            step_a = evolved_a.score
             step_b_val: float | None = None
             final_score = step_a
             if surrogate is not None:
                 lvl = sp.loading.level
+                rel_moved = {r.name for r in rel_plan}
+                unmoved_fps = [(m.level, m.footprint) for m in movables if m.name not in rel_moved and m.footprint is not None]
                 sb_val, sb_exp = _evaluate_step_b(
                     surrogate,
                     site_r,
@@ -1013,6 +1820,7 @@ def joint_movable_search(
                     band_m=band_m,
                     speed_mps=speed_mps,
                     shore_geom=shore_by_level[lvl],
+                    unmoved_footprints=unmoved_fps,
                 )
                 step_b_val = sb_val
                 if sb_exp is not None:
@@ -1020,7 +1828,11 @@ def joint_movable_search(
                     final_score = sb_val
                 else:
                     final_score = step_a + sb_val
-            evolved = attrs.evolve(sc_item, score=final_score, exposure=exp_dict or sc_item.exposure)
+            if not has_zero_delta_unlock and final_score < best_without_unlock_score:
+                best_without_unlock_score = final_score
+            if has_zero_delta_unlock and final_score >= best_without_unlock_score - STRICT_IMPROVEMENT_EPS:
+                continue
+            evolved = attrs.evolve(evolved_a, score=final_score, exposure=exp_dict or evolved_a.exposure)
             all_candidates.append(
                 JointScored(
                     scored=evolved,
@@ -1046,8 +1858,249 @@ def joint_movable_search(
     return unique_out
 
 
+def _augment_entrance_record(
+    record: dict[str, Any],
+    cost: DE.Cost | None,
+    *,
+    mode: SearchMode,
+    relocations: Sequence[ObjectRelocation],
+    shoreline_before: float,
+    shoreline_after: float,
+) -> dict[str, Any]:
+    out = copy.deepcopy(record)
+    out["search_mode"] = mode.value
+    out["shoreline_before_s_h"] = round(shoreline_before, 4)
+    out["shoreline_after_s_h"] = round(shoreline_after, 4)
+    out["delta_shoreline_s_h"] = round(shoreline_after - shoreline_before, 4)
+    out["relocations"] = [r.record() for r in relocations]
+    if "exposure" in out:
+        for bmap in out["exposure"].values():
+            if "long_cane" in bmap and bmap["long_cane"] is not None:
+                bmap["long_cane"] = round(float(bmap["long_cane"]) + shoreline_after, 3)
+            elif "all" in bmap and bmap["all"] is not None:
+                bmap["all"] = round(float(bmap["all"]) + shoreline_after, 3)
+    if cost is not None and "cost" in out:
+        cmap = out["cost"]
+        if "long_cane" in cmap and cmap["long_cane"] is not None:
+            w_e = cost.element_weight("long_cane")
+            if w_e:
+                cmap["long_cane"] = round(float(cmap["long_cane"]) + w_e * shoreline_after, 6)
+        elif "all" in cmap and cmap["all"] is not None:
+            w_e = cost.element_weight("all")
+            if w_e:
+                cmap["all"] = round(float(cmap["all"]) + w_e * shoreline_after, 6)
+        finite = {g: v for g, v in cmap.items() if v is not None}
+        if finite:
+            worst_g = max(finite, key=lambda g: finite[g])
+            out["worst_group"] = worst_g
+            out["value"] = round(float(finite[worst_g]), 3)
+    return out
+
+
+def joint_entrance_search(
+    base_search: Search,
+    entrances: Sequence[place.Entrance],
+    *,
+    costs: Sequence[DE.Cost],
+    reaches: Sequence[float],
+    margins: Sequence[float],
+    demand: DE.Demand,
+    groups: Mapping[str, Occupancy],
+    links: Sequence[Mapping[str, Any]] = (),
+    bands: Sequence[float] = (CONFLICT_BAND_M,),
+    speed_mps: float = ROBOT_SPEED_MPS,
+    walk_speeds: Mapping[str, float] | None = None,
+    step_free: bool = False,
+    mode: SearchMode | str = SearchMode.STATIONS_ONLY,
+    max_relocations: int = DEFAULT_MAX_RELOCATIONS,
+    max_plans: int = 5,
+    step_m: float = place.STEP_M,
+    max_relocation_m: float = MAX_RELOCATION_M,
+    shoreline_band_m: float = SHORELINE_BAND_M,
+    exclude_zones: Sequence[str] = place.EXCLUDED_ZONES,
+) -> tuple[DE.EntranceSearch, list[dict[str, Any]], dict[str, Any]]:
+    """Run multi-locker `DE.EntranceSearch` across `stations_only`, `sequential`, or `joint` movable-object relocation modes."""
+    from . import demand as DE_mod
+
+    search_mode = SearchMode(mode)
+    site = base_search.site
+    _, before_scores, total_shoreline_before, _, plans = _propose_relocation_plans(
+        site,
+        search_mode=search_mode,
+        effective_groups=groups or None,
+        facts=base_search.facts,
+        keep_out_geoms=base_search.keep_out,
+        exclude_zones=exclude_zones,
+        max_relocations=max_relocations,
+        max_plans=max_plans,
+        step_m=step_m,
+        max_relocation_m=max_relocation_m,
+        shoreline_band_m=shoreline_band_m,
+        tags_by_model=None,
+        labels_by_object=None,
+        local_footprints=None,
+    )
+
+    search_kw: dict[str, Any] = {
+        "loading": base_search.loading,
+        "pins": dict(base_search.pins),
+        "exclude": exclude_zones,
+        "placements": base_search.placements,
+        "keep_out": base_search.keep_out,
+        "mix": base_search.mix,
+        "path_resolution": base_search.path_resolution,
+        "facts": base_search.facts,
+        "elements": base_search.elements,
+    }
+    reach_max = max(reaches)
+    plan_entrances: list[tuple[tuple[ObjectRelocation, ...], DE.EntranceSearch, float]] = []
+    for rel_plan in plans:
+        site_r = apply_relocations(site, rel_plan) if rel_plan else site
+        try:
+            sp_r = base_search if not rel_plan else _build_incremental_search(base_search, site_r, rel_plan, search_kw)
+            es_r = DE_mod.EntranceSearch(
+                sp_r,
+                entrances,
+                links=links,
+                reach_max_m=reach_max,
+                demand=demand,
+                groups=groups,
+                bands=bands,
+                speed_mps=speed_mps,
+                walk_speeds=walk_speeds,
+            )
+        except ValueError:
+            continue
+        moved_names = {r.name for r in rel_plan}
+        after_shore = sum(r.shoreline_after_s_h for r in rel_plan) + sum(sc.cane_exposure_s_h for nm, sc in before_scores.items() if nm not in moved_names)
+        plan_entrances.append((rel_plan, es_r, after_shore))
+
+    if not plan_entrances:
+        es_base = DE_mod.EntranceSearch(base_search, entrances, links=links, reach_max_m=reach_max, demand=demand, groups=groups, bands=bands, speed_mps=speed_mps, walk_speeds=walk_speeds)
+        plan_entrances.append(((), es_base, total_shoreline_before))
+
+    primary_es = plan_entrances[0][1]
+    reaches_out: list[dict[str, Any]] = []
+    primary_cost = costs[0] if costs else None
+
+    for reach in reaches:
+        entry: dict[str, Any] = {"reach_m": reach}
+        reaches_out.append(entry)
+        opt_candidates: list[tuple[float, tuple[ObjectRelocation, ...], DE.EntranceSearch, DE.Placed, float]] = []
+        plan_opts: dict[int, DE.Placed] = {}
+        for p_idx, (rel_plan, es_r, after_shore) in enumerate(plan_entrances):
+            try:
+                es_r.cover(reach)
+                opt_p = DE_mod.travel_optimal(es_r, reach)
+                plan_opts[p_idx] = opt_p
+                opt_candidates.append((opt_p.travel_m, rel_plan, es_r, opt_p, after_shore))
+            except ValueError:
+                continue
+        if not opt_candidates:
+            try:
+                primary_es.cover(reach)
+                DE_mod.travel_optimal(primary_es, reach)
+            except ValueError as e:
+                entry.update(valid=False, reason=str(e))
+            continue
+
+        opt_candidates.sort(key=lambda t: (round(t[0], 4), round(t[4], 6), len(t[1])))
+        best_travel_m, opt_rels, opt_es, opt_placed, opt_shore = opt_candidates[0]
+        cover = opt_es.cover(reach)
+        layouts: list[dict[str, Any]] = [
+            {
+                "role": "travel_optimal",
+                **_augment_entrance_record(
+                    opt_es.record(opt_placed, primary_cost),
+                    primary_cost,
+                    mode=search_mode,
+                    relocations=opt_rels,
+                    shoreline_before=total_shoreline_before,
+                    shoreline_after=opt_shore,
+                ),
+            }
+        ]
+
+        for margin in margins:
+            cap = margin * best_travel_m
+            best_pick_rec: dict[str, Any] | None = None
+            best_pick_key: tuple[float, float, float, int] | None = None
+            last_err = f"no valid layout within {cap:.1f} m"
+            base_no_unlock_val = math.inf
+            for p_idx, (rel_plan, es_r, after_shore) in enumerate(plan_entrances):
+                has_zero_delta_unlock = any(r.delta_shoreline_s_h >= -STRICT_IMPROVEMENT_EPS for r in rel_plan)
+                plan_opt_p = plan_opts.get(p_idx)
+                plan_cap = max(cap, margin * plan_opt_p.travel_m) if plan_opt_p is not None else cap
+                try:
+                    start_list = [plan_opt_p] if plan_opt_p is not None else ()
+                    pick_p = DE_mod.pedestrian_aware(es_r, reach, costs, plan_cap, start=start_list, step_free=step_free)
+                except ValueError as e:
+                    last_err = str(e)
+                    continue
+                aug = _augment_entrance_record(
+                    es_r.record(pick_p, primary_cost),
+                    primary_cost,
+                    mode=search_mode,
+                    relocations=rel_plan,
+                    shoreline_before=total_shoreline_before,
+                    shoreline_after=after_shore,
+                )
+                worst_val = float(aug["cost"][aug["worst_group"]]) if ("cost" in aug and aug.get("worst_group") in aug["cost"] and aug["cost"][aug["worst_group"]] is not None) else float(pick_p.value)
+                if not has_zero_delta_unlock and worst_val < base_no_unlock_val:
+                    base_no_unlock_val = worst_val
+                if has_zero_delta_unlock and worst_val >= base_no_unlock_val - STRICT_IMPROVEMENT_EPS:
+                    continue
+                cand_key = (round(worst_val, 6), round(after_shore - total_shoreline_before, 6), round(pick_p.travel_m, 4), len(rel_plan))
+                if best_pick_key is None or cand_key < best_pick_key:
+                    best_pick_key = cand_key
+                    best_pick_rec = {"role": "pedestrian_aware", "margin": margin, "max_travel_m": round(cap, 3), **aug}
+            if best_pick_rec is None:
+                layouts.append({"role": "pedestrian_aware", "margin": margin, "max_travel_m": round(cap, 3), "pick": None, "reason": last_err})
+            else:
+                layouts.append(best_pick_rec)
+
+        prac_rec: dict[str, Any] | None = None
+        last_prac_err = "no valid practice-based layout"
+        for rel_plan, es_r, after_shore in plan_entrances:
+            try:
+                prac_p = DE_mod.practice_based(es_r, reach)
+                prac_rec = {
+                    "role": "practice_based",
+                    **_augment_entrance_record(
+                        es_r.record(prac_p, primary_cost),
+                        primary_cost,
+                        mode=search_mode,
+                        relocations=rel_plan,
+                        shoreline_before=total_shoreline_before,
+                        shoreline_after=after_shore,
+                    ),
+                }
+                break
+            except ValueError as e:
+                last_prac_err = str(e)
+        if prac_rec is None:
+            layouts.append({"role": "practice_based", "pick": None, "reason": last_prac_err})
+        else:
+            layouts.append(prac_rec)
+
+        entry.update(
+            valid=True,
+            lockers=cover.count,
+            locker_spots=len(cover.lockers),
+            partitions=[[[entrances[e].name for e in grp] for grp in parts] for parts in cover.partitions],
+            layouts=layouts,
+        )
+
+    meta = {
+        "search_mode": search_mode.value,
+        "shoreline_before_s_h": round(total_shoreline_before, 4),
+        "plans_evaluated": len(plan_entrances),
+    }
+    return primary_es, reaches_out, meta
+
+
 def relocation_takeover_objects(site: Site, relocations: Sequence[ObjectRelocation]) -> list[dict[str, Any]]:
-    """Build `0d90ce6e` same-name scenario-object takeover entries that move relocated world objects in place."""
+    """Build `0d90ce6e` same-name scenario-object takeover entries for relocated world objects and their rigid children."""
     out: list[dict[str, Any]] = []
     for rel in relocations:
         found = world_object(site.world, rel.name)
@@ -1063,6 +2116,20 @@ def relocation_takeover_objects(site: Site, relocations: Sequence[ObjectRelocati
             if w_obj.humansim:
                 entry["humansim"] = copy.deepcopy(dict(w_obj.humansim))
         out.append(entry)
+        for child in rel.child_relocations:
+            cfound = world_object(site.world, child.name)
+            centry: dict[str, Any] = {
+                "name": child.name,
+                "model": child.model,
+                "pose": [round(child.to_x, 4), round(child.to_y, 4), round(child.z, 4), 0.0, 0.0, round(child.to_yaw, 4)],
+            }
+            if cfound is not None:
+                cw_obj = cfound[0].objects[cfound[1]]
+                if cw_obj.scale is not None and (cw_obj.scale.x, cw_obj.scale.y, cw_obj.scale.z) != (1.0, 1.0, 1.0):
+                    centry["scale"] = [float(cw_obj.scale.x), float(cw_obj.scale.y), float(cw_obj.scale.z)]
+                if cw_obj.humansim:
+                    centry["humansim"] = copy.deepcopy(dict(cw_obj.humansim))
+            out.append(centry)
     return out
 
 
@@ -1135,43 +2202,48 @@ def update_relocation_costmap(
         wall_lines = [shapely.LineString([(seg.start.x, seg.start.y), (seg.end.x, seg.end.y)]) for seg in lv.all_walls]
         ctx = place._context(edited_site, lid, frozenset())
         active_obstacles = list(ctx.obstacles.values())
-        kept_geoms: list[BaseGeometry] = [*wall_lines, *active_obstacles, *(r.new_footprint for r in rels)]
-        kept_union = shapely.union_all(kept_geoms) if kept_geoms else None
+        kept_geoms: list[BaseGeometry] = [*wall_lines, *active_obstacles, *(r.new_footprint for r in rels if not r.new_footprint.is_empty)]
+        kept_tree = shapely.STRtree(kept_geoms) if kept_geoms else None
         updated = img.copy()
 
         if rels:
-            removed_union = shapely.union_all([r.old_footprint for r in rels])
             reach = PIXEL_CLEAR_REACH * res
-            x0, y0, x1, y1 = removed_union.bounds
             pad = 0.5
-            c0 = min(max(int(math.floor((x0 - pad - ox) / res)), 0), w - 1)
-            c1 = min(max(int(math.floor((x1 + pad - ox) / res)), 0), w - 1)
-            r0 = min(max(h - 1 - int(math.floor((y1 + pad - oy) / res)), 0), h - 1)
-            r1 = min(max(h - 1 - int(math.floor((y0 - pad - oy) / res)), 0), h - 1)
-            rows, cols = slice(r0, r1 + 1), slice(c0, c1 + 1)
-            rr, cc = np.mgrid[rows, cols]
-            xs = ox + (cc + 0.5) * res
-            ys = oy + (h - 1 - rr + 0.5) * res
-            pts = shapely.points(xs.ravel(), ys.ravel())
-            near_old = shapely.dwithin(pts, removed_union, reach).reshape(rr.shape)
-            if kept_union is not None:
-                near_old &= ~shapely.dwithin(pts, kept_union, reach).reshape(rr.shape)
-            win = occ[rows, cols]
-            to_clear = near_old & (win > occ_thresh)
-            free_mask = ~near_old & (win < free_thresh)
-            if to_clear.any():
-                patch = updated[rows, cols]
-                if free_mask.any():
-                    vals, counts = np.unique(patch[free_mask].reshape(-1, *patch.shape[2:]), axis=0, return_counts=True)
-                    free_val = vals[int(np.argmax(counts))]
-                else:
-                    free_val = np.array(0 if negate else 254, dtype=updated.dtype)
-                patch[to_clear] = free_val
+            for rel in rels:
+                if rel.old_footprint.is_empty:
+                    continue
+                x0, y0, x1, y1 = rel.old_footprint.bounds
+                c0 = min(max(int(math.floor((x0 - pad - ox) / res)), 0), w - 1)
+                c1 = min(max(int(math.floor((x1 + pad - ox) / res)), 0), w - 1)
+                r0 = min(max(h - 1 - int(math.floor((y1 + pad - oy) / res)), 0), h - 1)
+                r1 = min(max(h - 1 - int(math.floor((y0 - pad - oy) / res)), 0), h - 1)
+                rows, cols = slice(r0, r1 + 1), slice(c0, c1 + 1)
+                rr, cc = np.mgrid[rows, cols]
+                xs = ox + (cc + 0.5) * res
+                ys = oy + (h - 1 - rr + 0.5) * res
+                pts = shapely.points(xs.ravel(), ys.ravel())
+                near_old = shapely.dwithin(pts, rel.old_footprint, reach).reshape(rr.shape)
+                if kept_tree is not None:
+                    local_hits = [kept_geoms[int(idx)] for idx in kept_tree.query(shapely.box(x0 - pad - reach, y0 - pad - reach, x1 + pad + reach, y1 + pad + reach))]
+                    if local_hits:
+                        near_old &= ~shapely.dwithin(pts, shapely.union_all(local_hits), reach).reshape(rr.shape)
+                win = occ[rows, cols]
+                to_clear = near_old & (win > occ_thresh)
+                free_mask = ~near_old & (win < free_thresh)
+                if to_clear.any():
+                    patch = updated[rows, cols]
+                    if free_mask.any():
+                        vals, counts = np.unique(patch[free_mask].reshape(-1, *patch.shape[2:]), axis=0, return_counts=True)
+                        free_val = vals[int(np.argmax(counts))]
+                    else:
+                        free_val = np.array(0 if negate else 254, dtype=updated.dtype)
+                    patch[to_clear] = free_val
 
-        stamp_polys = [*active_obstacles, *(r.new_footprint for r in rels)]
-        if stamp_polys:
-            stamp_union = shapely.union_all(stamp_polys)
-            sx0, sy0, sx1, sy1 = stamp_union.bounds
+        occ_val = 255 if negate else 0
+        for spoly in [*active_obstacles, *(r.new_footprint for r in rels)]:
+            if spoly.is_empty:
+                continue
+            sx0, sy0, sx1, sy1 = spoly.bounds
             sc0 = min(max(int(math.floor((sx0 - ox) / res)), 0), w - 1)
             sc1 = min(max(int(math.ceil((sx1 - ox) / res)), 0), w - 1)
             sr0 = min(max(h - 1 - int(math.ceil((sy1 - oy) / res)), 0), h - 1)
@@ -1181,8 +2253,7 @@ def update_relocation_costmap(
             sxs = ox + (scc + 0.5) * res
             sys = oy + (h - 1 - srr + 0.5) * res
             spts = shapely.points(sxs.ravel(), sys.ravel())
-            inside = shapely.covers(stamp_union, spts).reshape(srr.shape)
-            occ_val = 255 if negate else 0
+            inside = shapely.covers(spoly, spts).reshape(srr.shape)
             updated[srows, scols][inside] = occ_val
 
         cv2.imwrite(str(png), updated)
@@ -1251,11 +2322,16 @@ __all__ = [
     "DEFAULT_MAX_RELOCATIONS",
     "MAX_FLOOR_Z_M",
     "MAX_MOVABLE_AREA_M2",
+    "MAX_MOVABLE_DESK_AREA_M2",
+    "MAX_MOVABLE_DESK_SPAN_M",
     "MAX_MOVABLE_HEIGHT_M",
     "MAX_MOVABLE_SPAN_M",
     "MAX_RELOCATION_M",
+    "MAX_RIGID_CHILDREN",
     "MOVABLE_CATEGORIES",
     "SHORELINE_BAND_M",
+    "STRICT_IMPROVEMENT_EPS",
+    "ChildRelocation",
     "ClassifiedObject",
     "JointScored",
     "MovableCandidateSpot",
@@ -1269,9 +2345,12 @@ __all__ = [
     "classify_by_semantics",
     "classify_site",
     "inject_relocations_into_scenario",
+    "joint_entrance_search",
     "joint_layout_name",
     "joint_movable_search",
+    "load_occupancy_auto",
     "relocation_takeover_objects",
+    "resolve_demand_class",
     "save_joint_layout",
     "shoreline_band",
     "shoreline_exposure",
