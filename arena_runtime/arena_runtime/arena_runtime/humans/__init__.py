@@ -252,6 +252,7 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         self._wall_counter = itertools.count()
         self._known_regions: dict[str, Region] = {}
         self._known_elevators: tuple[Elevator, ...] = ()
+        self._known_tactile_paths: tuple[tuple[str, Segment], ...] = ()
         #: the scenario's own teleport zones (stair and escalator halves of one level), realized, sent with the elevators
         self._scenario_zones: tuple[TeleportZone, ...] = ()
         self._known_stairs: tuple[Stairs, ...] = ()
@@ -1191,6 +1192,11 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         self._known_elevators = tuple(elevators)
         return await self._set_elevators_impl(self._known_elevators)
 
+    async def spawn_tactile_paths(self, segments: Sequence[tuple[str, Segment]]) -> bool:
+        """Hand the realized tactile guide segments of the world to the human simulator, replacing those of the world before."""
+        self._known_tactile_paths = tuple(segments)
+        return await self._set_tactile_paths_impl(self._known_tactile_paths)
+
     async def setup_teleport_zones(self, zones: Sequence[TeleportZone]) -> bool:
         """Hand the scenario's realized teleport zones to the human simulator, replacing the scenario's before, sent along with
         the world's elevators and stairs. False, and nothing sent, when one is named like a zone of the world (the human
@@ -1445,6 +1451,9 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
                 self._scenario_zones = ()
                 self._stair_running = {}
                 futures.append(self._set_elevators_impl(()))
+            if self._known_tactile_paths:
+                self._known_tactile_paths = ()
+                futures.append(self._set_tactile_paths_impl(()))
 
         if stale_walls:
             futures.append(self._remove_walls_impl(stale_walls))
@@ -1626,6 +1635,10 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         return True
 
     async def _set_elevator_doors_impl(self, doors: Mapping[str, bool]) -> bool:
+        return True
+
+    async def _set_tactile_paths_impl(self, segments: Sequence[tuple[str, Segment]]) -> bool:
+        del segments
         return True
 
     async def configure_contact(self, mode: str, standing_distance: float) -> None:

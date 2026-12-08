@@ -25,7 +25,7 @@ from arena_runtime.env.collision_grid import CollisionGrid
 from arena_runtime.env.realizer import Realizer
 from arena_runtime.env.world_manager.utils import WorldMap
 from arena_runtime.flags import ObstaclesOptim, obstacles_optim_level
-from arena_runtime.humans import BaseHumanSimulator
+from arena_runtime.humans import BaseHumanSimulator, Segment
 from arena_runtime.humans.utils import ObstacleLayer
 from arena_runtime.shared import (
     WORLD_ENTITY_PREFIX,
@@ -523,6 +523,22 @@ class EnvironmentManager(NodeInterface):
         if lintels:
             futures.append(self._simulator.spawn_walls(lintels, clear_existing=False))
         futures.append(self._human_simulator.spawn_obstacles(statics, layer=ObstacleLayer.WORLD))
+        tactile_segments: list[tuple[str, Segment]] = []
+        for fid, level in _world.levels.items():
+            if not _match_level_id(fid):
+                continue
+            tactile_list: Sequence[Any] = getattr(level, "tactile_paths", ()) or ()
+            for tp in tactile_list:
+                raw_segs: list[tuple[Any, Any]] = list(tp.segments()) if callable(getattr(tp, "segments", None)) else list(zip(tp.path, tp.path[1:], strict=False))
+                if not raw_segs:
+                    continue
+                base_name = str(self._realizer.prefix(tp.name, fid))
+                seg_names = [base_name] if len(raw_segs) == 1 else [f"{base_name}/{idx}" for idx in range(len(raw_segs))]
+                for seg_name, (p0, p1) in zip(seg_names, raw_segs, strict=True):
+                    r0 = self._realizer.realize(Position(float(p0.x), float(p0.y), 0.0), fid)
+                    r1 = self._realizer.realize(Position(float(p1.x), float(p1.y), 0.0), fid)
+                    tactile_segments.append((seg_name, ((r0.x, r0.y), (r1.x, r1.y))))
+        futures.append(self._human_simulator.spawn_tactile_paths(tactile_segments))
         futures.append(self._spawn_elevators(elevators))
         if stairs:
             futures.append(self._simulator.spawn_stairs(stairs))
