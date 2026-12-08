@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import yaml
 from std_msgs.msg import Float32MultiArray
 
 HEADINGS = 8
@@ -16,7 +17,9 @@ STANDING = 8
 BINS = 9
 CAP_PER_M = 3.25
 WIRE_MAGIC = 202703.0
+WIRE_MAGIC_V2 = 202704.0
 WIRE_HEADER_FLOATS = 8
+WIRE_HEADER_FLOATS_V2 = 11
 
 PRIOR_KEY_ALIASES: dict[str, str] = {
     "anchored": "p_hat",
@@ -28,6 +31,21 @@ PRIOR_KEY_ALIASES: dict[str, str] = {
     "queuing": "p_queuing",
     "oracle": "p_oracle",
 }
+
+
+def normalize_flow_topic(topic: str, env_namespace: str = "") -> str:
+    """Resolve `topic` against `env_namespace`, collapsing duplicate slashes cleanly."""
+    env_clean = env_namespace.strip().rstrip("/")
+    raw = topic.strip() or "flow_grid"
+    if env_clean and not raw.startswith(env_clean + "/") and raw in ("flow_grid", "/flow_grid"):
+        combined = f"{env_clean}/flow_grid"
+    else:
+        combined = raw
+    parts = [seg for seg in combined.split("/") if seg]
+    if not parts:
+        return "flow_grid"
+    prefix = "/" if combined.startswith("/") else ""
+    return prefix + "/".join(parts)
 
 
 def bin_centres() -> np.ndarray:
@@ -81,6 +99,8 @@ class FlowBundle:
     origin_y: float = 0.0
     resolution: float = 0.5
     room_cells: np.ndarray | None = None
+    authored_map_origin: tuple[float, float] | None = None
+    frame_is_global: bool = False
 
     @property
     def ny(self) -> int:
@@ -91,6 +111,22 @@ class FlowBundle:
         return int(self.pb.shape[1])
 
 
+def _discover_authored_map_origin(meta: dict[str, Any], fpath: Path) -> tuple[float, float] | None:
+    raw_amo = meta.get("authored_map_origin")
+    if isinstance(raw_amo, (list, tuple)) and len(raw_amo) >= 2:
+        return (float(raw_amo[0]), float(raw_amo[1]))
+    candidates: list[Path] = []
+    if isinstance(meta.get("root"), str) and meta["root"]:
+        candidates.append(Path(meta["root"]) / "map" / "0.yaml")
+    candidates.append(fpath.parent / "map" / "0.yaml")
+    for cand in candidates:
+        if cand.is_file():
+            doc = yaml.safe_load(cand.read_text(encoding="utf-8")) or {}
+            if isinstance(doc, dict) and isinstance(doc.get("origin"), (list, tuple)) and len(doc["origin"]) >= 2:
+                return (float(doc["origin"][0]), float(doc["origin"][1]))
+    return None
+
+
 def load_flow_bundle(
     path: str | Path,
     flow_key: str = "p_hat",
@@ -98,7 +134,7 @@ def load_flow_bundle(
     t_base: float | None = None,
     duration: float | None = None,
 ) -> FlowBundle:
-    """Load a FlowBundle from .npz, .npy, or .json (with optional <stem>.json metadata sidecar)."""
+    """Load a FlowBundle from .npz, .npy, or .json (with optional <stem>.json and map/0.yaml lookup)."""
     fpath = Path(path)
     resolved_key = PRIOR_KEY_ALIASES.get(flow_key.lower(), flow_key)
     meta: dict[str, Any] = {}
@@ -115,6 +151,8 @@ def load_flow_bundle(
     tb = float(t_base if t_base is not None else meta.get("T_base", meta.get("t_base", -1.0)))
     dur = float(duration if duration is not None else meta.get("duration", -1.0))
     already_pb = bool(meta.get("already_people_bins", False))
+    frame_is_global = bool(meta.get("frame_is_global", False))
+    authored_map_origin = _discover_authored_map_origin(meta, fpath)
 
     room: np.ndarray | None = None
     ext = fpath.suffix.lower()
@@ -162,7 +200,15 @@ def load_flow_bundle(
         raise ValueError(f"Expected 3D flow tensor (ny, nx, {BINS}), got {raw.shape}")
 
     pb = raw if (already_pb or tb <= 0.0 or dur <= 0.0) else people_bins(raw, tb, dur)
-    return FlowBundle(pb=pb, origin_x=ox, origin_y=oy, resolution=res, room_cells=room)
+    return FlowBundle(
+        pb=pb,
+        origin_x=ox,
+        origin_y=oy,
+        resolution=res,
+        room_cells=room,
+        authored_map_origin=authored_map_origin,
+        frame_is_global=frame_is_global,
+    )
 
 
 def write_flow_json(bundle: FlowBundle, out_path: str | Path) -> Path:
@@ -175,8 +221,11 @@ def write_flow_json(bundle: FlowBundle, out_path: str | Path) -> Path:
         "ny": bundle.ny,
         "nx": bundle.nx,
         "already_people_bins": True,
+        "frame_is_global": bool(bundle.frame_is_global),
         "data": np.asarray(bundle.pb, dtype=np.float64).ravel().tolist(),
     }
+    if bundle.authored_map_origin is not None:
+        doc["authored_map_origin"] = [float(bundle.authored_map_origin[0]), float(bundle.authored_map_origin[1])]
     if bundle.room_cells is not None:
         doc["room_cells"] = np.asarray(bundle.room_cells, dtype=bool).astype(int).ravel().tolist()
     dest.write_text(json.dumps(doc), encoding="utf-8")
@@ -189,10 +238,32 @@ def encode_flow_grid_message(bundle: FlowBundle) -> Float32MultiArray:
     if pb.ndim != 3 or pb.shape[2] != BINS:
         raise ValueError(f"Expected (ny, nx, {BINS}) pb array, got {pb.shape}")
     ny, nx, _ = pb.shape
-    header = np.array(
-        [WIRE_MAGIC, bundle.origin_x, bundle.origin_y, bundle.resolution, float(ny), float(nx), -1.0, -1.0],
-        dtype=np.float32,
-    )
+    use_v2 = bundle.frame_is_global or (bundle.authored_map_origin is not None)
+    if use_v2:
+        flags = (1 if bundle.frame_is_global else 0) | (2 if bundle.authored_map_origin is not None else 0)
+        amo_x = bundle.authored_map_origin[0] if bundle.authored_map_origin is not None else 0.0
+        amo_y = bundle.authored_map_origin[1] if bundle.authored_map_origin is not None else 0.0
+        header = np.array(
+            [
+                WIRE_MAGIC_V2,
+                bundle.origin_x,
+                bundle.origin_y,
+                bundle.resolution,
+                float(ny),
+                float(nx),
+                -1.0,
+                -1.0,
+                float(flags),
+                amo_x,
+                amo_y,
+            ],
+            dtype=np.float32,
+        )
+    else:
+        header = np.array(
+            [WIRE_MAGIC, bundle.origin_x, bundle.origin_y, bundle.resolution, float(ny), float(nx), -1.0, -1.0],
+            dtype=np.float32,
+        )
     parts = [header, pb.ravel()]
     if bundle.room_cells is not None:
         mask = np.asarray(bundle.room_cells, dtype=bool).reshape((ny, nx)).astype(np.float32).ravel()
@@ -204,10 +275,13 @@ def encode_flow_grid_message(bundle: FlowBundle) -> Float32MultiArray:
 
 
 def decode_flow_grid_message(msg: Float32MultiArray) -> FlowBundle:
-    """Decode a Float32MultiArray wire message back into a FlowBundle."""
+    """Decode a Float32MultiArray wire message (v1 or v2) back into a FlowBundle."""
     arr = np.asarray(msg.data, dtype=np.float64)
-    if arr.size < WIRE_HEADER_FLOATS or abs(float(arr[0]) - WIRE_MAGIC) >= 0.5:
+    is_v1 = arr.size >= WIRE_HEADER_FLOATS and abs(float(arr[0]) - WIRE_MAGIC) < 0.5
+    is_v2 = arr.size >= WIRE_HEADER_FLOATS_V2 and abs(float(arr[0]) - WIRE_MAGIC_V2) < 0.5
+    if not (is_v1 or is_v2):
         raise ValueError("Invalid Float32MultiArray FlowGrid header magic")
+    hdr_len = WIRE_HEADER_FLOATS_V2 if is_v2 else WIRE_HEADER_FLOATS
     ox = float(arr[1])
     oy = float(arr[2])
     res = float(arr[3])
@@ -215,11 +289,26 @@ def decode_flow_grid_message(msg: Float32MultiArray) -> FlowBundle:
     nx = int(round(float(arr[5])))
     tb = float(arr[6])
     dur = float(arr[7])
+    frame_is_global = False
+    amo: tuple[float, float] | None = None
+    if is_v2:
+        flags = int(round(float(arr[8])))
+        frame_is_global = (flags & 1) != 0
+        if (flags & 2) != 0:
+            amo = (float(arr[9]), float(arr[10]))
     n_cells = ny * nx
     bins_len = n_cells * BINS
-    raw = arr[WIRE_HEADER_FLOATS : WIRE_HEADER_FLOATS + bins_len].reshape((ny, nx, BINS))
+    raw = arr[hdr_len : hdr_len + bins_len].reshape((ny, nx, BINS))
     pb = people_bins(raw, tb, dur) if (tb > 0.0 and dur > 0.0) else raw
     room: np.ndarray | None = None
-    if arr.size == WIRE_HEADER_FLOATS + bins_len + n_cells:
-        room = (arr[WIRE_HEADER_FLOATS + bins_len :] > 0.5).reshape((ny, nx))
-    return FlowBundle(pb=pb, origin_x=ox, origin_y=oy, resolution=res, room_cells=room)
+    if arr.size == hdr_len + bins_len + n_cells:
+        room = (arr[hdr_len + bins_len :] > 0.5).reshape((ny, nx))
+    return FlowBundle(
+        pb=pb,
+        origin_x=ox,
+        origin_y=oy,
+        resolution=res,
+        room_cells=room,
+        authored_map_origin=amo,
+        frame_is_global=frame_is_global,
+    )

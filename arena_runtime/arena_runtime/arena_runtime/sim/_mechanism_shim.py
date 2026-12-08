@@ -909,11 +909,15 @@ async def _tick(mech: MechanismITF, dt: float, *, now: float | None = None, ped_
         if door_runtime is None:
             continue
         occupants = [named_positions[i] for i in elev_occupant_idx[elev_name]]
-        outside_trigger = _near_door_segment(door_runtime.door, outside_xys, CABIN_DOOR_THRESHOLD) if occupants else _is_triggered(door_runtime.door, outside_xys)
+        gate_allowed = mech._semantics.trigger_allowed(elev_name, now) and mech._semantics.trigger_allowed(runtime.door_name, now)
+        outside_trigger = gate_allowed and (_near_door_segment(door_runtime.door, outside_xys, CABIN_DOOR_THRESHOLD) if occupants else _is_triggered(door_runtime.door, outside_xys))
         callers: frozenset[str] | None = None
         if runtime.elevator.call_mode == 'edge':
-            radius = CABIN_DOOR_THRESHOLD if occupants else max(door_runtime.door.activation_distance)
-            callers = frozenset(name for i, (name, xy) in enumerate(named_positions) if i not in all_occupant_idx and radius > 0.0 and _near_door_segment(door_runtime.door, [xy], radius))
+            if not gate_allowed:
+                callers = frozenset()
+            else:
+                radius = CABIN_DOOR_THRESHOLD if occupants else max(door_runtime.door.activation_distance)
+                callers = frozenset(name for i, (name, xy) in enumerate(named_positions) if i not in all_occupant_idx and radius > 0.0 and _near_door_segment(door_runtime.door, [xy], radius))
         destination = runtime.current_destination()
         dest_runtime = mech._elevator_runtime.get(destination)
         group = {name: mech._elevator_runtime[name] for name in runtime.group if name != elev_name and name in mech._elevator_runtime}

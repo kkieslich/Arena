@@ -807,6 +807,41 @@ class RobotManager(TickInFlight, NodeInterface):
                 return attrs.evolve(phase, phases=[resolve(inner) for inner in phase.phases])
             return self.resolve_target(phase) if isinstance(phase, GoToPhase) else phase
 
+        from arena_runtime.env.world_manager import mechanism_map
+
+        unavailable_connectors: set[str] = set()
+        sim_path = getattr(getattr(self, "_robot", None), "sim_path", "") or ""
+        agents = (self.name, sim_path) if sim_path else (self.name,)
+        semantic_value = getattr(self.node, "_semantic_value", None)
+        for level in world_manager.world.levels.values():
+            for elevator in level.all_elevators:
+                if not elevator.accept_outside_calls:
+                    unavailable_connectors.add(elevator.name)
+                    continue
+                is_gate, authorized, initial_locked = False, frozenset(), False
+                for cfg in elevator.semantics:
+                    if cfg.name in ("locked", "blocked"):
+                        is_gate = True
+                        authorized |= frozenset(str(a) for a in cfg.params.get("authorized", []) or [])
+                        if cfg.name == "locked" and cfg.value is not None:
+                            initial_locked = bool(cfg.value)
+                        elif "locked" in cfg.params:
+                            initial_locked = bool(cfg.params["locked"])
+                live_locked = semantic_value(elevator.name, "locked") if callable(semantic_value) else None
+                locked = (live_locked is True or str(live_locked).lower() == "true") if live_locked is not None else initial_locked
+                if is_gate and locked and not mechanism_map.authorized_match(agents, authorized):
+                    unavailable_connectors.add(elevator.name)
+            for stair in level.stairs:
+                if stair.kind == "escalator":
+                    authored_running = stair.speed > 0.0
+                    for cfg in getattr(stair, "semantics", ()):
+                        if cfg.name == "running" and cfg.value is not None:
+                            authored_running = cfg.value is True or str(cfg.value).lower() == "true"
+                    live_running = semantic_value(stair.name, "running") if callable(semantic_value) else None
+                    running = (live_running is True or str(live_running).lower() == "true") if live_running is not None else authored_running
+                    if not running:
+                        unavailable_connectors.add(stair.name)
+
         mobile = self._adapters.get(TaskKind.GOTO_POSE)
         walks = self._climbs if mobile is not None and mobile.routes_levels else frozenset()
         routed_phases = route_phases(
@@ -817,6 +852,7 @@ class RobotManager(TickInFlight, NodeInterface):
             goal_tolerance=float(self.node.conf.Robot.GOAL_TOLERANCE_RADIUS.value),
             climbs=self._climbs - walks,
             walks=walks,
+            unavailable=unavailable_connectors,
         )
 
         self.node._known_subjects.update(pedestrians)

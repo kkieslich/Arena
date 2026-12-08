@@ -16,20 +16,6 @@ import rclpy
 import scipy.sparse as sp
 import yaml
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped, TransformStamped
-from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState
-from nav2_msgs.action import ComputePathToPose
-from nav_msgs.msg import OccupancyGrid
-from rcl_interfaces.msg import Parameter as RosParameter
-from rcl_interfaces.msg import ParameterType, ParameterValue
-from rcl_interfaces.srv import SetParameters
-from rclpy.action import ActionClient
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Float32MultiArray
-from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
-
 from arena_cflow_planner import (
     BINS,
     CAP_PER_M,
@@ -44,6 +30,19 @@ from arena_cflow_planner import (
     people_bins,
     write_flow_json,
 )
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState
+from nav2_msgs.action import ComputePathToPose
+from nav_msgs.msg import OccupancyGrid
+from rcl_interfaces.msg import Parameter as RosParameter
+from rcl_interfaces.msg import ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Float32MultiArray
+from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
 STEPS = ((0, 1), (1, 0), (1, 1), (1, -1), (0, -1), (-1, 0), (-1, -1), (-1, 1))
 
@@ -307,7 +306,8 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
     }
     params_yaml.write_text(yaml.safe_dump(params_doc), encoding="utf-8")
 
-    rclpy.init()
+    if not rclpy.ok():
+        rclpy.init()
     node = Node("test_cflow_harness")
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -477,5 +477,270 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
             except subprocess.TimeoutExpired:
                 proc.kill()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+
+
+def test_cflow_global_costmap_excludes_dynamic_obstacle_layer_while_local_retains_it() -> None:
+    """Deliverable 2: cflow & cflow_isotropic configure global_costmap as static+mask+inflation only,
+    while local_costmap retains live obstacle_layer + voxel_layer."""
+    import copy
+
+    from arena_rclpy_mixins.yaml_replace import YAMLReplacer
+
+    arena_root = Path(__file__).resolve().parents[3]
+    defaults_dir = arena_root / "arena_robots/arena_robots/config/nav2/defaults"
+    full_nav2 = yaml.safe_load((arena_root / "arena_robots/arena_robots/config/nav2/nav2.yaml").read_text())
+    nav2_template = {"global_costmap": full_nav2["global_costmap"], "local_costmap": full_nav2["local_costmap"]}
+    default_planner: dict = {}
+    for yf in sorted(defaults_dir.glob("*.yaml")):
+        default_planner.update(yaml.safe_load(yf.read_text()) or {})
+
+    base_vars = {
+        "namespace": "/arena/env_0/jackal",
+        "env_namespace": "/arena/env_0",
+        "frame": "env_0/jackal_",
+        "base_frame": "base_link",
+        "odom_frame": "odom",
+        "map_topic": "/arena/env_0/map",
+        "footprint": "[[-0.25, -0.21], [0.25, -0.21], [0.25, 0.21], [-0.25, 0.21]]",
+        "inflation_radius": 0.45,
+        "observation_sources_string": "scan",
+        "observation_sources_string_global": "scan",
+        "observation_sources_string_planar": "scan",
+        "observation_sources_dict": {},
+        "observation_sources_dict_global": {},
+        "observation_sources_dict_planar": {},
+    }
+
+    # Default non-cflow planners retain obstacle_layer in global_costmap.
+    default_rendered = YAMLReplacer({**base_vars, **default_planner}).replace(copy.deepcopy(nav2_template))
+    assert "obstacle_layer" in default_rendered["global_costmap"]["global_costmap"]["ros__parameters"]["plugins"]
+
+    from arena_bringup.substitutions import YAMLMergeSubstitution
+
+    for planner_name in ("cflow", "cflow_isotropic"):
+        p_cfg = dict(yaml.safe_load((arena_root / f"arena_bringup/configs/nav2/planners/{planner_name}/planner_config.yaml").read_text()))
+        costmap_overrides = p_cfg.pop("costmap_overrides", {})
+        merged_template = YAMLMergeSubstitution._recursive_merge(copy.deepcopy(nav2_template), costmap_overrides)
+        rendered = YAMLReplacer({**base_vars, **default_planner, **p_cfg}).replace(merged_template)
+        global_plugins = rendered["global_costmap"]["global_costmap"]["ros__parameters"]["plugins"]
+        local_plugins = rendered["local_costmap"]["local_costmap"]["ros__parameters"]["plugins"]
+        assert global_plugins == ["static_layer", "mask_overlay_layer", "inflation_layer"]
+        assert "obstacle_layer" not in global_plugins
+        assert "voxel_layer" not in global_plugins
+        assert local_plugins == ["obstacle_layer", "voxel_layer", "inflation_layer"]
+
+
+def test_multi_env_confirm_world_tf_and_namespaced_flow_grid_env0_and_env1(tmp_path: Path) -> None:
+    """Deliverable 1: Live Nav2 PlannerServer + static TF `map -> env_N/map` + namespaced `/arena/env_N/flow_grid`
+    aligns local authored FlowBundle (0.025, 0.025) accurately in BOTH env_0 (+5.225, +5.300) and env_1 (+65.0, +5.300)."""
+    import uuid
+
+    import geometry_msgs.msg
+    import tf2_ros
+    from arena_cflow_planner import normalize_flow_topic
+    from lifecycle_msgs.msg import Transition
+    from lifecycle_msgs.srv import ChangeState
+    from nav2_msgs.action import ComputePathToPose
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.action import ActionClient
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import Float32MultiArray
+
+    assert normalize_flow_topic("flow_grid", "/arena/env_0") == "/arena/env_0/flow_grid"
+    assert normalize_flow_topic("/flow_grid", "/arena/env_1/") == "/arena/env_1/flow_grid"
+    assert normalize_flow_topic("flow_grid", "") == "flow_grid"
+
+    ny, nx = 50, 80
+    res = 0.1
+    free = np.zeros((ny, nx), dtype=bool)
+    free[35:45, 5:75] = True
+    free[10:20, 5:75] = True
+    free[10:45, 5:15] = True
+    free[10:45, 65:75] = True
+    f_res = 0.5
+    f_ny = int(round((ny * res) / f_res))
+    f_nx = int(round((nx * res) / f_res))
+
+    # Authored FlowBundle in local world coordinates (0.025, 0.025) with heavy westbound counterflow in North corridor.
+    authored_flow_ox = 0.025
+    authored_flow_oy = 0.025
+    pb = np.zeros((f_ny, f_nx, BINS), dtype=np.float64)
+    pb[7:9, 2:14, 0] = 0.75
+    pb[7:9, 2:14, 7] = 0.75
+    bundle = FlowBundle(
+        pb=pb,
+        origin_x=authored_flow_ox,
+        origin_y=authored_flow_oy,
+        resolution=f_res,
+        authored_map_origin=(authored_flow_ox, authored_flow_oy),
+    )
+
+    if not rclpy.ok():
+        rclpy.init()
+
+    uid = uuid.uuid4().hex[:6]
+    node = rclpy.create_node(f"cflow_multienv_harness_{uid}")
+    static_tf = tf2_ros.StaticTransformBroadcaster(node)
+    latched_qos = QoSProfile(
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        reliability=ReliabilityPolicy.RELIABLE,
+    )
+
+    envs = [
+        ("env_0", 5.225, 5.300),
+        ("env_1", 65.0, 5.300),
+    ]
+    transforms = []
+    for env_name, ref_x, ref_y in envs:
+        t = geometry_msgs.msg.TransformStamped()
+        t.header.stamp = node.get_clock().now().to_msg()
+        t.header.frame_id = "map"
+        t.child_frame_id = f"{env_name}/map"
+        t.transform.translation.x = ref_x
+        t.transform.translation.y = ref_y
+        t.transform.rotation.w = 1.0
+        transforms.append(t)
+    static_tf.sendTransform(transforms)
+
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        for env_name, ref_x, ref_y in envs:
+            map_topic = f"/arena/{env_name}/map_{uid}"
+            flow_topic = normalize_flow_topic(f"flow_grid_{uid}", f"/arena/{env_name}")
+            server_name = f"planner_server_{env_name}_{uid}"
+
+            map_pub = node.create_publisher(OccupancyGrid, map_topic, latched_qos)
+            flow_pub = node.create_publisher(Float32MultiArray, flow_topic, latched_qos)
+
+            occ = OccupancyGrid()
+            occ.header.frame_id = "map"
+            occ.info.resolution = res
+            occ.info.width = nx
+            occ.info.height = ny
+            occ.info.origin.position.x = authored_flow_ox + ref_x
+            occ.info.origin.position.y = authored_flow_oy + ref_y
+            occ.info.origin.orientation.w = 1.0
+            grid_vals = np.where(free, 0, 100).astype(np.int8)
+            occ.data = grid_vals.ravel().tolist()
+            map_pub.publish(occ)
+            flow_pub.publish(encode_flow_grid_message(bundle))
+
+            params_yaml = tmp_path / f"{server_name}.yaml"
+            params_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        server_name: {
+                            "ros__parameters": {
+                                "expected_planner_frequency": 5.0,
+                                "planner_plugins": ["GridBased"],
+                                "GridBased": {
+                                    "plugin": "arena_cflow_planner::DirectionalFlowPlanner",
+                                    "flow_topic": flow_topic,
+                                    "env_map_frame": f"{env_name}/map",
+                                    "alpha_parallel": 2.0,
+                                    "alpha_opposing": 5.0,
+                                    "alpha_standing": 5.0,
+                                    "costmap_weight": 0.016,
+                                },
+                            }
+                        },
+                        "global_costmap": {
+                            "global_costmap": {
+                                "ros__parameters": {
+                                    "global_frame": "map",
+                                    "robot_base_frame": "map",
+                                    "footprint": "[[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]]",
+                                    "resolution": res,
+                                    "track_unknown_space": True,
+                                    "always_send_full_costmap": True,
+                                    "plugins": ["static_layer", "inflation_layer"],
+                                    "static_layer": {
+                                        "plugin": "nav2_costmap_2d::StaticLayer",
+                                        "map_subscribe_transient_local": True,
+                                        "map_topic": map_topic,
+                                    },
+                                    "inflation_layer": {
+                                        "plugin": "nav2_costmap_2d::InflationLayer",
+                                        "inflation_radius": 0.25,
+                                        "cost_scaling_factor": 5.0,
+                                    },
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proc = subprocess.Popen(
+                [
+                    "ros2",
+                    "run",
+                    "nav2_planner",
+                    "planner_server",
+                    "--ros-args",
+                    "-r",
+                    f"__node:={server_name}",
+                    "--params-file",
+                    str(params_yaml),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            procs.append(proc)
+
+            change_cli = node.create_client(ChangeState, f"/{server_name}/change_state")
+            assert change_cli.wait_for_service(timeout_sec=15.0)
+            for trans_id in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
+                req = ChangeState.Request()
+                req.transition.id = trans_id
+                fut = change_cli.call_async(req)
+                rclpy.spin_until_future_complete(node, fut, timeout_sec=15.0)
+                assert fut.result() is not None and fut.result().success
+
+            # Wait briefly for costmap + flow_grid latched delivery
+            for _ in range(15):
+                rclpy.spin_once(node, timeout_sec=0.05)
+
+            act_cli = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
+            assert act_cli.wait_for_server(timeout_sec=10.0)
+
+            goal_msg = ComputePathToPose.Goal()
+            goal_msg.planner_id = "GridBased"
+            goal_msg.use_start = True
+            goal_msg.start.header.frame_id = "map"
+            goal_msg.start.pose.position.x = authored_flow_ox + ref_x + 10.5 * res
+            goal_msg.start.pose.position.y = authored_flow_oy + ref_y + 27.5 * res
+            goal_msg.start.pose.orientation.w = 1.0
+            goal_msg.goal.header.frame_id = "map"
+            goal_msg.goal.pose.position.x = authored_flow_ox + ref_x + 70.5 * res
+            goal_msg.goal.pose.position.y = authored_flow_oy + ref_y + 27.5 * res
+            goal_msg.goal.pose.orientation.w = 1.0
+
+            send_fut = act_cli.send_goal_async(goal_msg)
+            rclpy.spin_until_future_complete(node, send_fut, timeout_sec=10.0)
+            gh = send_fut.result()
+            assert gh is not None and gh.accepted
+            res_fut = gh.get_result_async()
+            rclpy.spin_until_future_complete(node, res_fut, timeout_sec=10.0)
+            poses = res_fut.result().result.path.poses
+            assert len(poses) > 10
+
+            local_y = np.array([p.pose.position.y - (authored_flow_oy + ref_y) for p in poses])
+            # Eastbound leg meets opposing westbound crowd in North corridor (y > 2.75) -> detours via South (y < 2.75)!
+            assert (local_y < 2.75).sum() > (local_y > 2.75).sum(), f"{env_name} failed coordinate alignment: expected South detour, got y range [{local_y.min():.2f}, {local_y.max():.2f}]"
+
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            procs.remove(proc)
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        node.destroy_node()

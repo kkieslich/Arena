@@ -296,6 +296,10 @@ struct SidecarMeta
   double t_base{-1.0};
   double duration{-1.0};
   bool already_people_bins{false};
+  bool frame_is_global{false};
+  bool has_authored_map_origin{false};
+  double authored_map_origin_x{0.0};
+  double authored_map_origin_y{0.0};
 };
 
 SidecarMeta parseMetaNode(const YAML::Node & root)
@@ -342,6 +346,25 @@ SidecarMeta parseMetaNode(const YAML::Node & root)
   if (root["already_people_bins"]) {
     meta.already_people_bins = root["already_people_bins"].as<bool>();
   }
+  if (root["frame_is_global"]) {
+    meta.frame_is_global = root["frame_is_global"].as<bool>();
+  }
+  if (root["authored_map_origin"] && root["authored_map_origin"].IsSequence() && root["authored_map_origin"].size() >= 2) {
+    meta.has_authored_map_origin = true;
+    meta.authored_map_origin_x = root["authored_map_origin"][0].as<double>();
+    meta.authored_map_origin_y = root["authored_map_origin"][1].as<double>();
+  } else if (root["root"] && root["root"].IsScalar()) {
+    namespace fs = std::filesystem;
+    const fs::path map_yaml = fs::path(root["root"].as<std::string>()) / "map" / "0.yaml";
+    if (fs::exists(map_yaml)) {
+      const YAML::Node mdoc = YAML::LoadFile(map_yaml.string());
+      if (mdoc["origin"] && mdoc["origin"].IsSequence() && mdoc["origin"].size() >= 2) {
+        meta.has_authored_map_origin = true;
+        meta.authored_map_origin_x = mdoc["origin"][0].as<double>();
+        meta.authored_map_origin_y = mdoc["origin"][1].as<double>();
+      }
+    }
+  }
   return meta;
 }
 
@@ -384,12 +407,20 @@ bool snapToTraversable(
   double resolution,
   int & mx,
   int & my,
-  const FlowParams & params) noexcept
+  const FlowParams & params,
+  const std::vector<uint8_t> * allowed_mask = nullptr) noexcept
 {
-  const auto in_bounds = [&](int x, int y) {
-      return x >= 0 && x < size_x && y >= 0 && y < size_y;
+  const auto valid = [&](int x, int y) {
+      if (x < 0 || x >= size_x || y < 0 || y >= size_y) {
+        return false;
+      }
+      const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(size_x) + static_cast<std::size_t>(x);
+      if (allowed_mask != nullptr && (*allowed_mask)[idx] == 0U) {
+        return false;
+      }
+      return isTraversableCell(costmap[idx], params);
     };
-  if (in_bounds(mx, my) && isTraversableCell(costmap[my * size_x + mx], params)) {
+  if (valid(mx, my)) {
     return true;
   }
   if (params.tolerance <= 0.0 || resolution <= 0.0) {
@@ -408,7 +439,7 @@ bool snapToTraversable(
       }
       const int nx = mx + dx;
       const int ny = my + dy;
-      if (in_bounds(nx, ny) && isTraversableCell(costmap[ny * size_x + nx], params)) {
+      if (valid(nx, ny)) {
         best_d2 = d2;
         best_x = nx;
         best_y = ny;
@@ -530,13 +561,13 @@ double computeEdgeWeight(
   return length_m * 0.5 * (base_u + base_v) + length_m * 0.5 * (sur_u + sur_v);
 }
 
-const double * FlowGrid::sampleWorld(double wx, double wy) const noexcept
+const double * FlowGrid::sampleLocal(double lx, double ly) const noexcept
 {
   if (empty() || resolution <= 0.0) {
     return kZeroBins.data();
   }
-  const int fi = static_cast<int>(std::floor((wy - origin_y) / resolution));
-  const int fj = static_cast<int>(std::floor((wx - origin_x) / resolution));
+  const int fi = static_cast<int>(std::floor((ly - origin_y) / resolution));
+  const int fj = static_cast<int>(std::floor((lx - origin_x) / resolution));
   if (fi < 0 || fi >= ny || fj < 0 || fj >= nx) {
     return kZeroBins.data();
   }
@@ -550,9 +581,10 @@ const double * FlowGrid::sampleWorld(double wx, double wy) const noexcept
 FlowGrid FlowGrid::fromFloat32MultiArray(const std_msgs::msg::Float32MultiArray & msg)
 {
   FlowGrid grid;
-  if (msg.data.size() >= kWireHeaderFloats &&
-    std::abs(msg.data[0] - kWireMagic) < 0.5F)
-  {
+  const bool is_v1 = msg.data.size() >= kWireHeaderFloats && std::abs(msg.data[0] - kWireMagic) < 0.5F;
+  const bool is_v2 = msg.data.size() >= kWireHeaderFloatsV2 && std::abs(msg.data[0] - kWireMagicV2) < 0.5F;
+  if (is_v1 || is_v2) {
+    const std::size_t hdr_len = is_v2 ? kWireHeaderFloatsV2 : kWireHeaderFloats;
     grid.origin_x = static_cast<double>(msg.data[1]);
     grid.origin_y = static_cast<double>(msg.data[2]);
     grid.resolution = static_cast<double>(msg.data[3]);
@@ -560,21 +592,28 @@ FlowGrid FlowGrid::fromFloat32MultiArray(const std_msgs::msg::Float32MultiArray 
     grid.nx = static_cast<int>(std::lround(msg.data[5]));
     const double t_base = static_cast<double>(msg.data[6]);
     const double duration = static_cast<double>(msg.data[7]);
+    if (is_v2) {
+      const int flags = static_cast<int>(std::lround(msg.data[8]));
+      grid.frame_is_global = (flags & 1) != 0;
+      grid.has_authored_map_origin = (flags & 2) != 0;
+      grid.authored_map_origin_x = static_cast<double>(msg.data[9]);
+      grid.authored_map_origin_y = static_cast<double>(msg.data[10]);
+    }
 
     if (grid.ny <= 0 || grid.nx <= 0 || grid.resolution <= 0.0) {
       throw std::runtime_error("Invalid dimensions/resolution in FlowGrid message header");
     }
     const std::size_t n_cells = static_cast<std::size_t>(grid.ny) * static_cast<std::size_t>(grid.nx);
     const std::size_t bins_len = n_cells * kTotalBins;
-    if (msg.data.size() != kWireHeaderFloats + bins_len &&
-      msg.data.size() != kWireHeaderFloats + bins_len + n_cells)
+    if (msg.data.size() != hdr_len + bins_len &&
+      msg.data.size() != hdr_len + bins_len + n_cells)
     {
       throw std::runtime_error("Unexpected payload length in FlowGrid Float32MultiArray message");
     }
 
     std::vector<double> raw(bins_len, 0.0);
     for (std::size_t i = 0; i < bins_len; ++i) {
-      raw[i] = static_cast<double>(msg.data[kWireHeaderFloats + i]);
+      raw[i] = static_cast<double>(msg.data[hdr_len + i]);
     }
     if (t_base > 0.0 && duration > 0.0) {
       grid.pb = computePeopleBins(raw, grid.ny, grid.nx, t_base, duration);
@@ -582,9 +621,9 @@ FlowGrid FlowGrid::fromFloat32MultiArray(const std_msgs::msg::Float32MultiArray 
       grid.pb = std::move(raw);
     }
 
-    if (msg.data.size() == kWireHeaderFloats + bins_len + n_cells) {
+    if (msg.data.size() == hdr_len + bins_len + n_cells) {
       grid.room_mask.resize(n_cells, 0U);
-      const std::size_t mask_offset = kWireHeaderFloats + bins_len;
+      const std::size_t mask_offset = hdr_len + bins_len;
       for (std::size_t i = 0; i < n_cells; ++i) {
         grid.room_mask[i] = msg.data[mask_offset + i] > 0.5F ? 1U : 0U;
       }
@@ -618,8 +657,11 @@ std_msgs::msg::Float32MultiArray FlowGrid::toFloat32MultiArray() const
   const std::size_t n_cells = static_cast<std::size_t>(ny) * static_cast<std::size_t>(nx);
   const std::size_t bins_len = n_cells * kTotalBins;
   const bool has_mask = (room_mask.size() == n_cells);
-  msg.data.resize(kWireHeaderFloats + bins_len + (has_mask ? n_cells : 0U));
-  msg.data[0] = kWireMagic;
+  const bool use_v2 = frame_is_global || has_authored_map_origin;
+  const std::size_t hdr_len = use_v2 ? kWireHeaderFloatsV2 : kWireHeaderFloats;
+
+  msg.data.resize(hdr_len + bins_len + (has_mask ? n_cells : 0U));
+  msg.data[0] = use_v2 ? kWireMagicV2 : kWireMagic;
   msg.data[1] = static_cast<float>(origin_x);
   msg.data[2] = static_cast<float>(origin_y);
   msg.data[3] = static_cast<float>(resolution);
@@ -627,12 +669,18 @@ std_msgs::msg::Float32MultiArray FlowGrid::toFloat32MultiArray() const
   msg.data[5] = static_cast<float>(nx);
   msg.data[6] = -1.0F;
   msg.data[7] = -1.0F;
+  if (use_v2) {
+    const int flags = (frame_is_global ? 1 : 0) | (has_authored_map_origin ? 2 : 0);
+    msg.data[8] = static_cast<float>(flags);
+    msg.data[9] = static_cast<float>(authored_map_origin_x);
+    msg.data[10] = static_cast<float>(authored_map_origin_y);
+  }
   for (std::size_t i = 0; i < bins_len; ++i) {
-    msg.data[kWireHeaderFloats + i] = static_cast<float>(pb[i]);
+    msg.data[hdr_len + i] = static_cast<float>(pb[i]);
   }
   if (has_mask) {
     for (std::size_t i = 0; i < n_cells; ++i) {
-      msg.data[kWireHeaderFloats + bins_len + i] = room_mask[i] != 0U ? 1.0F : 0.0F;
+      msg.data[hdr_len + bins_len + i] = room_mask[i] != 0U ? 1.0F : 0.0F;
     }
   }
   return msg;
@@ -656,6 +704,17 @@ FlowGrid FlowGrid::loadFromFile(
   if (ext != ".json" && ext != ".yaml" && ext != ".yml" && fs::exists(sidecar)) {
     meta = parseMetaNode(YAML::LoadFile(sidecar.string()));
   }
+  if (!meta.has_authored_map_origin) {
+    const fs::path local_map_yaml = fpath.parent_path() / "map" / "0.yaml";
+    if (fs::exists(local_map_yaml)) {
+      const YAML::Node mdoc = YAML::LoadFile(local_map_yaml.string());
+      if (mdoc["origin"] && mdoc["origin"].IsSequence() && mdoc["origin"].size() >= 2) {
+        meta.has_authored_map_origin = true;
+        meta.authored_map_origin_x = mdoc["origin"][0].as<double>();
+        meta.authored_map_origin_y = mdoc["origin"][1].as<double>();
+      }
+    }
+  }
 
   const auto finalizeGrid = [&](
     const std::vector<double> & raw_values,
@@ -669,6 +728,10 @@ FlowGrid FlowGrid::loadFromFile(
       g.resolution = meta.resolution > 0.0 ? meta.resolution : 0.5;
       g.ny = ny;
       g.nx = nx;
+      g.frame_is_global = meta.frame_is_global;
+      g.has_authored_map_origin = meta.has_authored_map_origin;
+      g.authored_map_origin_x = meta.authored_map_origin_x;
+      g.authored_map_origin_y = meta.authored_map_origin_y;
       g.room_mask = mask;
       const double tb = override_t_base > 0.0 ? override_t_base : meta.t_base;
       const double dur = override_duration > 0.0 ? override_duration : meta.duration;
@@ -776,8 +839,7 @@ FlowGrid FlowGrid::loadFromFile(
       meta.already_people_bins = true;
     }
 
-    const auto arr = parseNpyBytes(chosen_bytes->data(), chosen_bytes->size(),
-      path + ":" + chosen_name);
+    const auto arr = parseNpyBytes(chosen_bytes->data(), chosen_bytes->size(), path + ":" + chosen_name);
     if (arr.shape.size() != 3 || arr.shape[2] != kTotalBins) {
       throw std::runtime_error(".npz entry '" + chosen_name + "' must have shape (ny, nx, 9)");
     }
@@ -814,7 +876,8 @@ PlanResult planOnCostmap(
   int goal_my,
   const FlowGrid * flow_grid,
   const FlowParams & params,
-  const std::function<bool()> & cancel_checker)
+  const std::function<bool()> & cancel_checker,
+  const std::vector<uint8_t> * allowed_mask)
 {
   PlanResult result;
   if (costmap == nullptr || size_x == 0U || size_y == 0U || resolution <= 0.0) {
@@ -823,10 +886,15 @@ PlanResult planOnCostmap(
 
   const int sx = static_cast<int>(size_x);
   const int sy = static_cast<int>(size_y);
-  if (!snapToTraversable(costmap, sx, sy, resolution, start_mx, start_my, params)) {
+  const std::size_t total_cells = static_cast<std::size_t>(sx) * static_cast<std::size_t>(sy);
+  if (allowed_mask != nullptr && allowed_mask->size() != total_cells) {
     return result;
   }
-  if (!snapToTraversable(costmap, sx, sy, resolution, goal_mx, goal_my, params)) {
+
+  if (!snapToTraversable(costmap, sx, sy, resolution, start_mx, start_my, params, allowed_mask)) {
+    return result;
+  }
+  if (!snapToTraversable(costmap, sx, sy, resolution, goal_mx, goal_my, params, allowed_mask)) {
     return result;
   }
 
@@ -836,7 +904,6 @@ PlanResult planOnCostmap(
     return result;
   }
 
-  const std::size_t total_cells = static_cast<std::size_t>(sx) * static_cast<std::size_t>(sy);
   const auto idx_of = [sx](int x, int y) noexcept -> std::size_t {
       return static_cast<std::size_t>(y) * static_cast<std::size_t>(sx) + static_cast<std::size_t>(x);
     };
@@ -874,6 +941,8 @@ PlanResult planOnCostmap(
   const double a_opp = params.effectiveAlphaOpposing();
   const double a_std = params.effectiveAlphaStanding();
   const double cap = params.surcharge_cap_per_m;
+  const double env_off_x = params.env_offset_x;
+  const double env_off_y = params.env_offset_y;
 
   const double tol_cells_sq = (params.tolerance > 0.0) ?
     (params.tolerance / resolution) * (params.tolerance / resolution) : -1.0;
@@ -919,7 +988,7 @@ PlanResult planOnCostmap(
     if (use_flow) {
       const double wx_u = origin_x + (static_cast<double>(ux) + 0.5) * resolution;
       const double wy_u = origin_y + (static_cast<double>(uy) + 0.5) * resolution;
-      pb_u = flow_grid->sampleWorld(wx_u, wy_u);
+      pb_u = flow_grid->sampleWorld(wx_u, wy_u, env_off_x, env_off_y);
     }
     const double gu = g_score[top.idx];
 
@@ -931,6 +1000,9 @@ PlanResult planOnCostmap(
       }
       const std::size_t v_idx = idx_of(vx, vy);
       if (closed[v_idx] != 0U || !isTraversableCell(costmap[v_idx], params)) {
+        continue;
+      }
+      if (allowed_mask != nullptr && (*allowed_mask)[v_idx] == 0U) {
         continue;
       }
       if (params.prevent_corner_cutting && steps[s].dc != 0 && steps[s].dr != 0) {
@@ -948,7 +1020,7 @@ PlanResult planOnCostmap(
       if (use_flow) {
         const double wx_v = origin_x + (static_cast<double>(vx) + 0.5) * resolution;
         const double wy_v = origin_y + (static_cast<double>(vy) + 0.5) * resolution;
-        const double * pb_v = flow_grid->sampleWorld(wx_v, wy_v);
+        const double * pb_v = flow_grid->sampleWorld(wx_v, wy_v, env_off_x, env_off_y);
 
         double co_u = 0.0;
         double opp_u = 0.0;
@@ -1016,10 +1088,12 @@ PlanResult planOnCostmap(
         const auto [px, py] = result.cells[k - 1];
         const double * pbu = flow_grid->sampleWorld(
           origin_x + (static_cast<double>(px) + 0.5) * resolution,
-          origin_y + (static_cast<double>(py) + 0.5) * resolution);
+          origin_y + (static_cast<double>(py) + 0.5) * resolution,
+          env_off_x, env_off_y);
         const double * pbv = flow_grid->sampleWorld(
           origin_x + (static_cast<double>(cx) + 0.5) * resolution,
-          origin_y + (static_cast<double>(cy) + 0.5) * resolution);
+          origin_y + (static_cast<double>(cy) + 0.5) * resolution,
+          env_off_x, env_off_y);
         EdgeLambdas el{};
         computeEdgeWeight(
           edge_len, steps[s].theta, pbu, pbv,
@@ -1034,6 +1108,127 @@ PlanResult planOnCostmap(
   }
 
   return result;
+}
+
+PlanResult planOnCostmapWithHysteresis(
+  const unsigned char * costmap,
+  unsigned int size_x,
+  unsigned int size_y,
+  double resolution,
+  double origin_x,
+  double origin_y,
+  int start_mx,
+  int start_my,
+  int goal_mx,
+  int goal_my,
+  const FlowGrid * flow_grid,
+  const FlowParams & params,
+  const std::vector<std::pair<int, int>> & previous_cells,
+  const std::function<bool()> & cancel_checker)
+{
+  PlanResult cand = planOnCostmap(
+    costmap, size_x, size_y, resolution, origin_x, origin_y,
+    start_mx, start_my, goal_mx, goal_my, flow_grid, params, cancel_checker);
+  if (!cand.success || !params.enable_branch_hysteresis || previous_cells.size() < 2U || resolution <= 0.0) {
+    return cand;
+  }
+
+  const auto [eff_sx, eff_sy] = cand.cells.front();
+  std::size_t closest_k = 0U;
+  double best_d2 = std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0U; k < previous_cells.size(); ++k) {
+    const double dx = static_cast<double>(previous_cells[k].first - eff_sx);
+    const double dy = static_cast<double>(previous_cells[k].second - eff_sy);
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      closest_k = k;
+    }
+  }
+
+  const double tube_r_cells = std::max(1.0, params.corridor_tube_radius_m / resolution);
+  if (best_d2 > tube_r_cells * tube_r_cells || closest_k + 1U >= previous_cells.size()) {
+    return cand;
+  }
+
+  // Check max deviation of candidate path from the remaining forward suffix of previous_cells.
+  double max_dev_d2 = 0.0;
+  for (const auto & [cx, cy] : cand.cells) {
+    double min_d2 = std::numeric_limits<double>::infinity();
+    for (std::size_t k = closest_k; k < previous_cells.size(); ++k) {
+      const double dx = static_cast<double>(previous_cells[k].first - cx);
+      const double dy = static_cast<double>(previous_cells[k].second - cy);
+      const double d2 = dx * dx + dy * dy;
+      if (d2 < min_d2) {
+        min_d2 = d2;
+      }
+    }
+    if (min_d2 > max_dev_d2) {
+      max_dev_d2 = min_d2;
+    }
+  }
+
+  const double sep_cells = params.branch_separation_m / resolution;
+  if (max_dev_d2 <= sep_cells * sep_cells) {
+    return cand;  // Candidate remains inside the active corridor branch.
+  }
+
+  // Build homotopic corridor tube around forward suffix [closest_k .. end] + start/goal bridge.
+  const int sx = static_cast<int>(size_x);
+  const int sy = static_cast<int>(size_y);
+  std::vector<uint8_t> tube_mask(static_cast<std::size_t>(sx) * static_cast<std::size_t>(sy), 0U);
+  const int r_int = static_cast<int>(std::ceil(tube_r_cells));
+  const double r2 = tube_r_cells * tube_r_cells;
+
+  const auto stamp_disk = [&](int cx, int cy) {
+      const int y0 = std::max(0, cy - r_int);
+      const int y1 = std::min(sy - 1, cy + r_int);
+      const int x0 = std::max(0, cx - r_int);
+      const int x1 = std::min(sx - 1, cx + r_int);
+      for (int y = y0; y <= y1; ++y) {
+        const double dy2 = static_cast<double>((y - cy) * (y - cy));
+        std::size_t row_off = static_cast<std::size_t>(y) * static_cast<std::size_t>(sx);
+        for (int x = x0; x <= x1; ++x) {
+          const double dx2 = static_cast<double>((x - cx) * (x - cx));
+          if (dx2 + dy2 <= r2) {
+            tube_mask[row_off + static_cast<std::size_t>(x)] = 1U;
+          }
+        }
+      }
+    };
+
+  stamp_disk(eff_sx, eff_sy);
+  stamp_disk(cand.cells.back().first, cand.cells.back().second);
+  for (std::size_t k = closest_k; k < previous_cells.size(); ++k) {
+    stamp_disk(previous_cells[k].first, previous_cells[k].second);
+  }
+
+  PlanResult cont = planOnCostmap(
+    costmap, size_x, size_y, resolution, origin_x, origin_y,
+    start_mx, start_my, goal_mx, goal_my, flow_grid, params, cancel_checker, &tube_mask);
+  if (!cont.success) {
+    return cand;  // Current branch blocked; switch immediately.
+  }
+
+  const std::size_t lookahead = std::max<std::size_t>(1U, static_cast<std::size_t>(std::lround(0.5 / resolution)));
+  const auto & prev_pt = previous_cells[std::min(closest_k + lookahead, previous_cells.size() - 1U)];
+  const auto & cand_pt = cand.cells[std::min(lookahead, cand.cells.size() - 1U)];
+  const double fwd_x = static_cast<double>(prev_pt.first - previous_cells[closest_k].first);
+  const double fwd_y = static_cast<double>(prev_pt.second - previous_cells[closest_k].second);
+  const double init_x = static_cast<double>(cand_pt.first - cand.cells.front().first);
+  const double init_y = static_cast<double>(cand_pt.second - cand.cells.front().second);
+  const bool is_uturn = (fwd_x * init_x + fwd_y * init_y) < -1e-9;
+
+  const double margin =
+    std::max(params.hysteresis_abs_margin, params.hysteresis_rel_margin * cont.total_cost) +
+    (is_uturn ? params.hysteresis_uturn_margin : 0.0);
+
+  if (cand.total_cost + margin < cont.total_cost) {
+    return cand;  // Genuine cost improvement (e.g. online k-track update) exceeds hysteresis.
+  }
+
+  cont.kept_previous_branch = true;
+  return cont;
 }
 
 }  // namespace arena_cflow_planner

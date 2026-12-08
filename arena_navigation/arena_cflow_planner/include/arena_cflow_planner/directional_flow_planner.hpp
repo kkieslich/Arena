@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "arena_cflow_planner/flow_grid.hpp"
@@ -42,16 +43,21 @@ public:
     const geometry_msgs::msg::PoseStamped & goal,
     std::function<bool()> cancel_checker) override;
 
-  /// Latest integrated flow lambdas from the most recent successful createPlan() call.
   EdgeLambdas lastPlanLambdas() const;
-
-  /// Latest total c_flow cost from the most recent successful createPlan() call.
   double lastPlanCost() const;
 
 private:
   void subscribeFlowTopic(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
   void flowTopicCallback(const std_msgs::msg::Float32MultiArray::SharedPtr msg);
   bool reloadFlowFileLocked(const std::string & path, const std::string & key, std::string * err_out);
+  std::pair<double, double> resolveEnvOffset(
+    double costmap_origin_x,
+    double costmap_origin_y,
+    const FlowGrid * flow,
+    const std::string & env_map_frame,
+    const std::string & flow_topic,
+    double manual_off_x,
+    double manual_off_y) const;
   rcl_interfaces::msg::SetParametersResult dynamicParametersCallback(
     std::vector<rclcpp::Parameter> parameters);
 
@@ -68,13 +74,18 @@ private:
   std::string flow_map_path_;
   std::string flow_key_{"p_hat"};
   std::string flow_topic_{"flow_grid"};
+  std::string env_map_frame_;
   bool flow_topic_transient_local_{true};
   double override_t_base_{-1.0};
   double override_duration_{-1.0};
   bool orient_to_path_{true};
 
   std::shared_ptr<const FlowGrid> flow_grid_;
-  std::vector<unsigned char> costmap_buffer_;
+  std::vector<std::pair<int, int>> previous_cells_;
+  bool has_previous_goal_{false};
+  double previous_goal_x_{0.0};
+  double previous_goal_y_{0.0};
+
   EdgeLambdas last_lambdas_{};
   double last_cost_{0.0};
 

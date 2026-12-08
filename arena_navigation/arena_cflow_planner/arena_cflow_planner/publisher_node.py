@@ -13,7 +13,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Float32MultiArray
 
 from arena_cflow_planner import params as cflow_params
-from arena_cflow_planner.flow_io import encode_flow_grid_message, load_flow_bundle
+from arena_cflow_planner.flow_io import encode_flow_grid_message, load_flow_bundle, normalize_flow_topic
 
 
 class FlowGridPublisherNode(Node):
@@ -24,6 +24,7 @@ class FlowGridPublisherNode(Node):
         self._path = declare(self, cflow_params.FLOW_MAP_PATH)
         self._key = declare(self, cflow_params.FLOW_KEY)
         self._topic = declare(self, cflow_params.FLOW_TOPIC)
+        self._env_ns = declare(self, cflow_params.ENV_NAMESPACE)
         self._t_base = declare(self, cflow_params.T_BASE)
         self._duration = declare(self, cflow_params.DURATION)
 
@@ -32,7 +33,9 @@ class FlowGridPublisherNode(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             reliability=ReliabilityPolicy.RELIABLE,
         )
-        self._pub = self.create_publisher(Float32MultiArray, self._topic.value, qos)
+        resolved_topic = normalize_flow_topic(self._topic.value, self._env_ns.value)
+        self._pub = self.create_publisher(Float32MultiArray, resolved_topic, qos)
+        self._resolved_topic = resolved_topic
         self.add_on_set_parameters_callback(self._on_params)
 
         if self._path.value:
@@ -44,7 +47,7 @@ class FlowGridPublisherNode(Node):
         bundle = load_flow_bundle(path, key, t_base=tb, duration=dur)
         msg = encode_flow_grid_message(bundle)
         self._pub.publish(msg)
-        self.get_logger().info(f"Published flow grid {path!r} [{key}] ({bundle.nx}x{bundle.ny} @ {bundle.resolution:.3f} m)")
+        self.get_logger().info(f"Published flow grid {path!r} [{key}] on {self._resolved_topic!r} ({bundle.nx}x{bundle.ny} @ {bundle.resolution:.3f} m)")
 
     def _on_params(self, updates: Sequence[rclpy.Parameter]) -> SetParametersResult:
         next_path = self._path.value

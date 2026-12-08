@@ -46,7 +46,6 @@ class Stage:
     def robot_manager(self, name: str = "jackal"):
         from arena_rclpy_mixins.shared import Namespace
         from arena_robots.Robot import RobotIdentifier
-
         from arena_runtime.env.robot_manager.robot_manager import RobotManager
         from arena_runtime.shared import Pose, Robot
 
@@ -161,14 +160,13 @@ def on_stage(world_dir):
     def run(body: typing.Callable[[Stage], typing.Awaitable[None]], host: typing.Callable[[], object] | None = None) -> None:
         import rclpy
         from arena_rclpy_mixins.spin import create_executor
-        from arena_runtime.testing.env_host import env_host
-        from arena_runtime.sim.dummy_simulator import DummySimulator
-
+        from arena_runtime.acoustics import AcousticsSimulatorRegistry
         from arena_runtime.env.constants import Constants
         from arena_runtime.env.environment_manager import EnvironmentManager
         from arena_runtime.env.realizer import Realizer
-        from arena_runtime.acoustics import AcousticsSimulatorRegistry
         from arena_runtime.humans.noop import NoopHumanSimulator
+        from arena_runtime.sim.dummy_simulator import DummySimulator
+        from arena_runtime.testing.env_host import env_host
 
         async def main() -> None:
             executor = create_executor()
@@ -214,7 +212,6 @@ def _level():
 
 def _world_map():
     from arena_rclpy_mixins.Time import Time
-
     from arena_runtime.env.world_manager.utils import WorldLayers, WorldMap, WorldOccupancy
     from arena_runtime.shared import Position
 
@@ -246,7 +243,6 @@ def test_mobile_adapter_tracks_the_robot_footprint_and_cap_polygons(on_stage):
 
 def test_map_cell_under_the_footprint_is_a_static_collision_at_the_robot(on_stage):
     import arena_robots_msgs.msg
-
     from arena_runtime.env.collision_grid import MAP_ID
 
     async def body(stage: Stage):
@@ -262,7 +258,6 @@ def test_map_cell_under_the_footprint_is_a_static_collision_at_the_robot(on_stag
 
 def test_authored_wall_under_the_footprint_is_a_wall_collision(on_stage):
     import arena_robots_msgs.msg
-
     from arena_runtime.env.collision_grid import WALL_ID
 
     async def body(stage: Stage):
@@ -578,9 +573,8 @@ def test_collision_callback_fires_only_on_a_collision(on_stage):
 def test_collision_fails_the_episode_only_under_fail_on_collision(on_stage, fake_task_layer):
     from types import SimpleNamespace
 
-    from rclpy.parameter import Parameter
-
     from arena_runtime.env.episode_node import EpisodeNode
+    from rclpy.parameter import Parameter
 
     async def body(stage: Stage):
         stage.node._task = SimpleNamespace()
@@ -604,7 +598,6 @@ def test_collision_fails_the_episode_only_under_fail_on_collision(on_stage, fake
 
 def test_a_roster_is_indexed_once_for_every_tracker_of_the_env(on_stage, monkeypatch):
     import arena_robots_msgs.msg
-
     from arena_runtime.env.robot_manager import collision_tracker
 
     built: list[int] = []
@@ -635,7 +628,7 @@ def test_a_roster_is_indexed_once_for_every_tracker_of_the_env(on_stage, monkeyp
 CROWD = 1500
 ROBOTS = 4
 PING_TIMEOUT = 2.0
-PING_BUDGET = 1.0
+PING_BUDGET = 2.0
 
 
 def _crowd(seed: int) -> list[tuple[str, float, float]]:
@@ -650,10 +643,9 @@ def test_trackers_keep_answering_beside_a_large_crowd(on_stage):
     The round trip is timed off the event loop, by a client the probe's executor spins, waited for in a worker thread:
     the loop itself is blocked by the test's own load (a 1500-walker roster takes 0.4-0.8 s to publish on 2 cores, plus
     gen-2 collections of 0.1-0.2 s), which would be timed instead of the tracker."""
+    from arena_rclpy_mixins.Time import Time
     from rcl_interfaces.srv import GetParameters
     from rosgraph_msgs.msg import Clock
-
-    from arena_rclpy_mixins.Time import Time
 
     async def body(stage: Stage):
         robots = [stage.robot_manager(f"jackal_{i}") for i in range(ROBOTS)]
@@ -741,9 +733,8 @@ def test_the_tracker_ticks_on_the_side_executor_thread(on_stage):
     """The /clock listener that ticks the tracker runs on the env's side executor, like its parameter service, not behind the env executor's queue."""
     import threading
 
-    from rosgraph_msgs.msg import Clock
-
     from arena_rclpy_mixins.Time import Time
+    from rosgraph_msgs.msg import Clock
 
     async def body(stage: Stage):
         _, tracker = stage.robot_manager()

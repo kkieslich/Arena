@@ -14,6 +14,7 @@ import yaml
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    import shapely
     from arena_simulation_setup.shared import Door
 
     from arena_runtime.sim._semantics import SemanticEntitySnapshot
@@ -110,6 +111,63 @@ def paint_segments(png_bytes: bytes, map_yaml_text: str, segments: Iterable[tupl
         r = width_px / 2.0
         for cx, cy in (to_px(sx, sy), to_px(ex, ey)):
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill)
+
+    out = io.BytesIO()
+    img.save(out, format='PNG')
+    return out.getvalue()
+
+
+def paint_polygons(
+    png_bytes: bytes,
+    map_yaml_text: str,
+    occupied_polygons: Iterable[shapely.Polygon],
+    *,
+    cleared_polygons: Iterable[shapely.Polygon] = (),
+    wall_lines: Iterable[tuple[tuple[float, float], tuple[float, float]]] = (),
+) -> bytes:
+    """Return the map PNG with `occupied_polygons` painted occupied (and optional `cleared_polygons` cleared first)."""
+    occ_list = [poly for poly in occupied_polygons if not poly.is_empty]
+    clr_list = [poly for poly in cleared_polygons if not poly.is_empty]
+    if not occ_list and not clr_list:
+        return png_bytes
+
+    map_yaml = yaml.safe_load(map_yaml_text)
+    resolution = float(map_yaml['resolution'])
+    origin_x, origin_y = (float(v) for v in list(map_yaml.get('origin', [0, 0, 0]))[:2])
+    occupied = 255 if int(map_yaml.get('negate', 0)) else 0
+
+    img = PIL.Image.open(io.BytesIO(png_bytes))
+    img.load()
+    height = img.size[1]
+    occ_fill = PIL.ImageColor.getcolor('white' if occupied else 'black', img.mode) if img.mode != 'L' else occupied
+    free_fill = PIL.ImageColor.getcolor('black' if occupied else 'white', img.mode) if img.mode != 'L' else (0 if occupied else 255)
+    draw = PIL.ImageDraw.Draw(img)
+
+    def to_px(x: float, y: float) -> tuple[float, float]:
+        return (x - origin_x) / resolution, height - (y - origin_y) / resolution
+
+    def ring_px(coords: Iterable[tuple[float, ...]]) -> list[tuple[float, float]]:
+        pts = [to_px(float(c[0]), float(c[1])) for c in coords]
+        if len(pts) > 1 and pts[0] == pts[-1]:
+            pts = pts[:-1]
+        return pts
+
+    if clr_list:
+        for poly in clr_list:
+            ring = ring_px(poly.exterior.coords)
+            if len(ring) >= 3:
+                draw.polygon(ring, fill=free_fill)
+        for (sx, sy), (ex, ey) in wall_lines:
+            draw.line([to_px(sx, sy), to_px(ex, ey)], fill=occ_fill, width=1)
+
+    for poly in occ_list:
+        ring = ring_px(poly.exterior.coords)
+        if len(ring) >= 3:
+            draw.polygon(ring, fill=occ_fill)
+            for hole in poly.interiors:
+                hole_ring = ring_px(hole.coords)
+                if len(hole_ring) >= 3:
+                    draw.polygon(hole_ring, fill=free_fill)
 
     out = io.BytesIO()
     img.save(out, format='PNG')

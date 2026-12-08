@@ -354,3 +354,166 @@ TEST(CFlowPluginlib, LoadsDirectionalFlowPlannerViaNav2Core)
   auto instance = loader.createSharedInstance("arena_cflow_planner::DirectionalFlowPlanner");
   ASSERT_NE(instance, nullptr);
 }
+
+TEST(CFlowMultiEnv, ExactCoordinateLookupInEnv0AndEnv1)
+{
+  int W = 0;
+  int H = 0;
+  const auto cmap = makeSymmetricLoop(W, H);
+  const double res = 0.1;
+  const double authored_ox = 0.025;
+  const double authored_oy = 0.025;
+
+  FlowGrid flow;
+  flow.origin_x = authored_ox;
+  flow.origin_y = authored_oy;
+  flow.resolution = res;
+  flow.ny = H;
+  flow.nx = W;
+  flow.has_authored_map_origin = true;
+  flow.authored_map_origin_x = authored_ox;
+  flow.authored_map_origin_y = authored_oy;
+  flow.pb.assign(static_cast<std::size_t>(H * W * kTotalBins), 0.0);
+
+  // Place strong westbound opposing crowd in the North corridor so an eastbound leg detours South.
+  for (int r = 34; r < 46; ++r) {
+    for (int c = 15; c < 65; ++c) {
+      flow.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + 0)] = 0.75;  // heading = -3pi/4
+      flow.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + 7)] = 0.75;  // heading = +3pi/4
+    }
+  }
+
+  const auto wire = flow.toFloat32MultiArray();
+  const auto decoded = FlowGrid::fromFloat32MultiArray(wire);
+  ASSERT_TRUE(decoded.has_authored_map_origin);
+  EXPECT_NEAR(decoded.authored_map_origin_x, authored_ox, 1e-6);
+  EXPECT_NEAR(decoded.authored_map_origin_y, authored_oy, 1e-6);
+
+  // Direct sampleWorld check at cell (c=25, r=40) across local (0,0), env_0 (+5.225,+5.300), and env_1 (+65.0,+5.300).
+  const double lx = authored_ox + 25.5 * res;
+  const double ly = authored_oy + 40.5 * res;
+  const double * pb_local = decoded.sampleWorld(lx, ly, 0.0, 0.0);
+  const double * pb_env0 = decoded.sampleWorld(lx + 5.225, ly + 5.300, 5.225, 5.300);
+  const double * pb_env1 = decoded.sampleWorld(lx + 65.0, ly + 5.300, 65.0, 5.300);
+  for (int b = 0; b < kTotalBins; ++b) {
+    EXPECT_NEAR(pb_env0[b], pb_local[b], 1e-12);
+    EXPECT_NEAR(pb_env1[b], pb_local[b], 1e-12);
+  }
+  EXPECT_GT(pb_env0[0], 0.7);
+  EXPECT_GT(pb_env1[7], 0.7);
+
+  // Full A* plan parity across local, env_0 (+5.225, +5.300), and env_1 (+65.0, +5.300).
+  FlowParams p_local{};
+  const auto plan_local = planOnCostmap(
+    cmap.data(), W, H, res, authored_ox, authored_oy, 10, 25, 70, 25, &decoded, p_local);
+  ASSERT_TRUE(plan_local.success);
+
+  FlowParams p_env0 = p_local;
+  p_env0.env_offset_x = 5.225;
+  p_env0.env_offset_y = 5.300;
+  const auto plan_env0 = planOnCostmap(
+    cmap.data(), W, H, res, authored_ox + 5.225, authored_oy + 5.300, 10, 25, 70, 25, &decoded, p_env0);
+  ASSERT_TRUE(plan_env0.success);
+
+  FlowParams p_env1 = p_local;
+  p_env1.env_offset_x = 65.0;
+  p_env1.env_offset_y = 5.300;
+  const auto plan_env1 = planOnCostmap(
+    cmap.data(), W, H, res, authored_ox + 65.0, authored_oy + 5.300, 10, 25, 70, 25, &decoded, p_env1);
+  ASSERT_TRUE(plan_env1.success);
+
+  EXPECT_EQ(plan_env0.cells, plan_local.cells);
+  EXPECT_EQ(plan_env1.cells, plan_local.cells);
+  EXPECT_NEAR(plan_env0.total_cost, plan_local.total_cost, 1e-12);
+  EXPECT_NEAR(plan_env1.total_cost, plan_local.total_cost, 1e-12);
+}
+
+TEST(CFlowBranchHysteresis, InitialSwitchMidCorridorStabilityAndOnlineBayesianFlip)
+{
+  int W = 0;
+  int H = 0;
+  const auto cmap = makeSymmetricLoop(W, H);
+  const double res = 0.1;
+
+  FlowParams params{};
+  params.alpha_parallel = 2.0;
+  params.alpha_opposing = 5.0;
+  params.alpha_standing = 5.0;
+  params.enable_branch_hysteresis = true;
+  params.branch_separation_m = 1.0;
+  params.corridor_tube_radius_m = 0.8;
+  params.hysteresis_abs_margin = 0.75;
+  params.hysteresis_rel_margin = 0.10;
+  params.hysteresis_uturn_margin = 1.0;
+
+  auto makeFlow = [&](double north_standing, double south_standing) {
+    FlowGrid g;
+    g.origin_x = 0.0;
+    g.origin_y = 0.0;
+    g.resolution = res;
+    g.ny = H;
+    g.nx = W;
+    g.pb.assign(static_cast<std::size_t>(H * W * kTotalBins), 0.0);
+    for (int r = 35; r < 45; ++r) {
+      for (int c = 25; c < 55; ++c) {
+        g.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + kStandingBin)] = north_standing;
+      }
+    }
+    for (int r = 5; r < 15; ++r) {
+      for (int c = 25; c < 55; ++c) {
+        g.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + kStandingBin)] = south_standing;
+      }
+    }
+    return g;
+  };
+
+  const auto countNorthSouth = [](const arena_cflow_planner::PlanResult & pr) {
+    int north = 0;
+    int south = 0;
+    for (const auto & [cx, cy] : pr.cells) {
+      if (cy > 25) {++north;}
+      if (cy < 25) {++south;}
+    }
+    return std::make_pair(north, south);
+  };
+
+  // (a) Initial route choice at leg start (empty previous_cells): switches cleanly between p_old and p_hat!
+  const auto p_old = makeFlow(0.55, 0.0);  // North congested under p_old -> chooses South
+  const auto p_hat = makeFlow(0.0, 0.55);  // South congested under p_hat -> chooses North
+  const std::vector<std::pair<int, int>> no_prev;
+
+  const auto init_old = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 10, 25, 70, 25, &p_old, params, no_prev);
+  const auto init_hat = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 10, 25, 70, 25, &p_hat, params, no_prev);
+  ASSERT_TRUE(init_old.success);
+  ASSERT_TRUE(init_hat.success);
+  EXPECT_GT(countNorthSouth(init_old).second, countNorthSouth(init_old).first);
+  EXPECT_GT(countNorthSouth(init_hat).first, countNorthSouth(init_hat).second);
+
+  // (b) Robot advances into North corridor (x=20, y=40). Minor jitter makes South marginally cheaper
+  // than North by ~0.5 m-eq (< hysteresis + U-turn margin), which without hysteresis would U-turn west.
+  const auto p_jitter = makeFlow(0.26, 0.0);
+  const auto raw_unconstrained = planOnCostmap(
+    cmap.data(), W, H, res, 0.0, 0.0, 20, 40, 70, 25, &p_jitter, params);
+  ASSERT_TRUE(raw_unconstrained.success);
+  // Confirm unconstrained search would indeed flip back through South!
+  ASSERT_GT(countNorthSouth(raw_unconstrained).second, 0);
+
+  const auto mid_stable = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 20, 40, 70, 25, &p_jitter, params, init_hat.cells);
+  ASSERT_TRUE(mid_stable.success);
+  EXPECT_TRUE(mid_stable.kept_previous_branch);
+  EXPECT_EQ(countNorthSouth(mid_stable).second, 0);
+  ASSERT_GE(mid_stable.cells.size(), 5U);
+  EXPECT_GE(mid_stable.cells[4].first, mid_stable.cells.front().first);
+
+  // (c) Real online Bayesian /flow_grid update (k = 0 -> 20) reveals heavy queue/counterflow in North
+  // exceeding hysteresis margin -> planner switches routes cleanly to South!
+  const auto p_bayesian_k20 = makeFlow(0.95, 0.0);
+  const auto mid_rerouted = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 20, 40, 70, 25, &p_bayesian_k20, params, mid_stable.cells);
+  ASSERT_TRUE(mid_rerouted.success);
+  EXPECT_FALSE(mid_rerouted.kept_previous_branch);
+  EXPECT_GT(countNorthSouth(mid_rerouted).second, 0);
+}

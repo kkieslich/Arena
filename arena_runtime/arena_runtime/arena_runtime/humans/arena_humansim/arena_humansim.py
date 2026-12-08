@@ -146,6 +146,11 @@ try:
 except ImportError:  # an engine built before start_clock: its crowd starts at its first clock after a reset
     StartClock = None
 
+try:
+    from arena_humansim_msgs.srv import SetTactilePaths
+except ImportError:
+    SetTactilePaths = None
+
 _DEFERRED_ID_BASE = 1 << 24
 
 # a region call is keyed by the region's name (the engine replaces a source or sink of that name), so one that timed out is sent again
@@ -371,6 +376,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
     SERVICE_SET_ZONE_ACCESS = "set_zone_access"
     SERVICE_TELEPORT_AGENTS = "teleport_agents"
     SERVICE_START_CLOCK = "start_clock"
+    SERVICE_SET_TACTILE_PATHS = "set_tactile_paths"
     TAKES_STIMULI = True
 
     def __init__(self, **kwargs: typing.Unpack[HumanSimulatorOptions]) -> None:
@@ -477,6 +483,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self.node.service_namespace(self.SERVICE_TELEPORT_AGENTS),
         )
         self._start_clock_client: ClientWrapper | None = None if StartClock is None else self.node.create_client_wrapper(StartClock, self.node.service_namespace(self.SERVICE_START_CLOCK))
+        self._set_tactile_paths_client: ClientWrapper | None = None if SetTactilePaths is None else self.node.create_client_wrapper(SetTactilePaths, self.node.service_namespace(self.SERVICE_SET_TACTILE_PATHS))
         # whether the engine waits for start_clock after every remove-all, set in setup()
         self._clock_on_request = False
         # since the last start_clock: the engine ticks (held again by every remove-all)
@@ -520,6 +527,8 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             "_teleport_agents_client",
         ):
             setattr(self, attr, typing.cast("ClientWrapper", SequencedClient(getattr(self, attr), self._engine_inputs)))
+        if self._set_tactile_paths_client is not None:
+            self._set_tactile_paths_client = typing.cast("ClientWrapper", SequencedClient(self._set_tactile_paths_client, self._engine_inputs))
 
         self._spawns_in_flight: int = 0
         self._contact_config: tuple[str, float] = ("enabled", 1.2)
@@ -2262,6 +2271,38 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         except Exception as e:
             self._logger.error(f"RemoveAgents call failed: {e}")
             return False
+
+    async def _set_tactile_paths_impl(self, segments: Sequence[tuple[str, Segment]]) -> bool:
+        client: ClientWrapper | None = getattr(self, "_set_tactile_paths_client", None)
+        if client is None or SetTactilePaths is None:
+            return True
+        raw_client: typing.Any = getattr(client, "client", None)
+        if raw_client is not None and not raw_client.service_is_ready():
+            wait_s = 0.5 if segments else 0.05
+            ready = await self.node.wait_for_service_async(raw_client, timeout=wait_s, interval=0.05)
+            if not ready:
+                if segments:
+                    self._logger.warning("SetTactilePaths service is not advertised by arena_humansim; skipping tactile guide paths")
+                return True
+        request = SetTactilePaths.Request()
+        for seg_name, (start, end) in segments:
+            sx, sy = self._to_engine(*start)
+            ex, ey = self._to_engine(*end)
+            request.names.append(seg_name)  # pyright: ignore[reportAttributeAccessIssue]
+            request.starts.append(Point32(x=sx, y=sy, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
+            request.ends.append(Point32(x=ex, y=ey, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            response = await client.call_timeout(request)
+        except Exception as e:
+            self._logger.error(f"SetTactilePaths call failed: {e}")
+            return False
+        if response is None:
+            self._logger.error("SetTactilePaths timed out")
+            return False
+        if not response.success:
+            self._logger.error(f"SetTactilePaths failed: {response.message}")
+            return False
+        return True
 
     async def _spawn_walls_impl(self, walls: Mapping[str, Wall]) -> bool:
         return await self._add_walls(walls)

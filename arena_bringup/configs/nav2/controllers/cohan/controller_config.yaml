@@ -16,15 +16,15 @@ controller_plugins_dict:
    planning_mode: 1
 
    footprint_model:
-     type: "circular"
-     radius: ${radius:-0.3}
+     type: ${footprint_model_type}
+     radius: ${footprint_model_radius}
      line_start: [-0.3, 0.0]
      line_end: [0.3, 0.0]
      front_offset: 0.2
      front_radius: 0.2
      rear_offset: 0.2
      rear_radius: 0.2
-     vertices: ${footprint}
+     vertices: ${footprint:-}
 
    bt_mode_switch:
      bt_xml_path: "behavior_trees/all_modes_bt4.6.xml"

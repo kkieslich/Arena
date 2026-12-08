@@ -252,6 +252,7 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         self._wall_counter = itertools.count()
         self._known_regions: dict[str, Region] = {}
         self._known_elevators: tuple[Elevator, ...] = ()
+        self._known_tactile_paths: tuple[tuple[str, Segment], ...] = ()
         #: the scenario's own teleport zones (stair and escalator halves of one level), realized, sent with the elevators
         self._scenario_zones: tuple[TeleportZone, ...] = ()
         self._known_stairs: tuple[Stairs, ...] = ()
@@ -978,12 +979,18 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         futures: list[typing.Awaitable] = []
         to_register: list[KnownObstacle[Obstacle]] = []
         to_move: list[Obstacle] = []
+        to_refresh_human: list[Obstacle] = []
 
         for obstacle in obstacles:
             if (known := self._known_obstacles.get(obstacle.name)) is not None:
+                prev_obstacle = known.obstacle
+                was_spawned = known.spawned
                 known.obstacle = obstacle
                 to_move.append(known.obstacle)
                 known.layer = layer
+                if not was_spawned or prev_obstacle != obstacle:
+                    to_refresh_human.append(prev_obstacle)
+                    known.spawned = False
             else:
                 known = self._known_obstacles.create_or_get(
                     name=obstacle.name,
@@ -991,6 +998,8 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
                 )
             if not known.spawned:
                 to_register.append(known)
+        if to_refresh_human:
+            await self._remove_obstacles_impl(to_refresh_human)
         # a target-only object (empty model) lives in the human simulator alone
         to_move = [obstacle for obstacle in to_move if not obstacle.target_only]
         if to_move:
@@ -1182,6 +1191,11 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             return True
         self._known_elevators = tuple(elevators)
         return await self._set_elevators_impl(self._known_elevators)
+
+    async def spawn_tactile_paths(self, segments: Sequence[tuple[str, Segment]]) -> bool:
+        """Hand the realized tactile guide segments of the world to the human simulator, replacing those of the world before."""
+        self._known_tactile_paths = tuple(segments)
+        return await self._set_tactile_paths_impl(self._known_tactile_paths)
 
     async def setup_teleport_zones(self, zones: Sequence[TeleportZone]) -> bool:
         """Hand the scenario's realized teleport zones to the human simulator, replacing the scenario's before, sent along with
@@ -1437,6 +1451,9 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
                 self._scenario_zones = ()
                 self._stair_running = {}
                 futures.append(self._set_elevators_impl(()))
+            if self._known_tactile_paths:
+                self._known_tactile_paths = ()
+                futures.append(self._set_tactile_paths_impl(()))
 
         if stale_walls:
             futures.append(self._remove_walls_impl(stale_walls))
@@ -1618,6 +1635,10 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         return True
 
     async def _set_elevator_doors_impl(self, doors: Mapping[str, bool]) -> bool:
+        return True
+
+    async def _set_tactile_paths_impl(self, segments: Sequence[tuple[str, Segment]]) -> bool:
+        del segments
         return True
 
     async def configure_contact(self, mode: str, standing_distance: float) -> None:
