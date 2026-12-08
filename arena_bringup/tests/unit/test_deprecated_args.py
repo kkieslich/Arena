@@ -54,3 +54,41 @@ def test_isaac_viewport_resolution_lands_on_shared_viewport_resolution() -> None
 
     assert configs == {"sim.isaac.viewport.preset": "boring", "sim.viewport.resolution": "1280x720"}
     assert warned == [("sim.isaac.viewport.resolution", "sim.viewport.resolution")]
+
+
+@_skip
+def test_cohan_alias_normalizes_to_hateb() -> None:
+    from arena_bringup.substitutions import normalize_nav2_planner_aliases
+
+    configs = {"global_planner": "cflow", "local_planner": "cohan", "robot.mobile.local_planner": "cohan"}
+    normalize_nav2_planner_aliases(configs)
+    assert configs == {"global_planner": "cflow", "local_planner": "hateb", "robot.mobile.local_planner": "hateb"}
+
+
+@_skip
+def test_cflow_bare_name_upgrades_for_drl_crowdnav() -> None:
+    from arena_bringup.substitutions import normalize_nav2_planner_aliases
+
+    drl_cfg = {"global_planner": "cflow", "robot.planner": "crowdnav"}
+    normalize_nav2_planner_aliases(drl_cfg)
+    assert drl_cfg["global_planner"] == "nav2/cflow"
+
+    nav2_cfg = {"global_planner": "cflow", "local_planner": "mppi"}
+    normalize_nav2_planner_aliases(nav2_cfg)
+    assert nav2_cfg["global_planner"] == "cflow"
+
+
+@_skip
+def test_resolve_nav2_config_fallback_finds_cflow_and_cohan() -> None:
+    import os
+
+    from arena_bringup.substitutions import resolve_nav2_config_fallback
+
+    cflow_path = resolve_nav2_config_fallback("/nonexistent/share/arena_robots/config/nav2/planners/cflow/planner_config.yaml")
+    assert cflow_path is not None and os.path.isfile(cflow_path)
+
+    iso_path = resolve_nav2_config_fallback("/nonexistent/share/arena_robots/config/nav2/planners/cflow_isotropic/planner_config.yaml")
+    assert iso_path is not None and os.path.isfile(iso_path)
+
+    cohan_path = resolve_nav2_config_fallback("/nonexistent/share/arena_robots/config/nav2/controllers/cohan/controller_config.yaml")
+    assert cohan_path is not None and os.path.isfile(cohan_path)
