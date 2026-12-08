@@ -515,9 +515,13 @@ def test_cflow_global_costmap_excludes_dynamic_obstacle_layer_while_local_retain
     default_rendered = YAMLReplacer({**base_vars, **default_planner}).replace(copy.deepcopy(nav2_template))
     assert "obstacle_layer" in default_rendered["global_costmap"]["global_costmap"]["ros__parameters"]["plugins"]
 
+    from arena_bringup.substitutions import YAMLMergeSubstitution
+
     for planner_name in ("cflow", "cflow_isotropic"):
-        p_cfg = yaml.safe_load((arena_root / f"arena_bringup/configs/nav2/planners/{planner_name}/planner_config.yaml").read_text())
-        rendered = YAMLReplacer({**base_vars, **default_planner, **p_cfg}).replace(copy.deepcopy(nav2_template))
+        p_cfg = dict(yaml.safe_load((arena_root / f"arena_bringup/configs/nav2/planners/{planner_name}/planner_config.yaml").read_text()))
+        costmap_overrides = p_cfg.pop("costmap_overrides", {})
+        merged_template = YAMLMergeSubstitution._recursive_merge(copy.deepcopy(nav2_template), costmap_overrides)
+        rendered = YAMLReplacer({**base_vars, **default_planner, **p_cfg}).replace(merged_template)
         global_plugins = rendered["global_costmap"]["global_costmap"]["ros__parameters"]["plugins"]
         local_plugins = rendered["local_costmap"]["local_costmap"]["ros__parameters"]["plugins"]
         assert global_plugins == ["static_layer", "mask_overlay_layer", "inflation_layer"]

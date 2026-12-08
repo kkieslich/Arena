@@ -304,12 +304,17 @@ class EnvironmentManager(NodeInterface):
 
     async def _cache_polygons(self, obstacles: Sequence[Obstacle]) -> None:
         polys = await asyncio.gather(*(o.footprint() for o in obstacles))
+        restamped = False
         for obstacle, poly in zip(obstacles, polys, strict=True):
             if poly is None:
                 continue
+            if obstacle.name in self._static_polygons:
+                restamped = True
             self._static_polygons[obstacle.name] = poly
             if self._collision_grid is not None:
                 self._collision_grid.stamp(obstacle.name, poly)
+        if restamped and self._collision_grid is not None:
+            self._collision_grid.sync(self._static_polygons.keys())
         slots = await asyncio.gather(*(o.affordance_slots() for o in obstacles), return_exceptions=True)
         for obstacle, found in zip(obstacles, slots, strict=True):
             if isinstance(found, ValueError):

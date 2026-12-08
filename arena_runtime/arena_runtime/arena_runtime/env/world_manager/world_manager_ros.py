@@ -361,13 +361,44 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         if response.result > 0:
             raise RuntimeError(f'failed to load map for world {self._world_name}: status code {response.result}')
 
+    def _realizer_offset(self) -> tuple[float, float]:
+        realizer = getattr(self.node, '_realizer', None)
+        get_cfg = getattr(realizer, 'get_config', None)
+        if callable(get_cfg):
+            cfg = get_cfg()
+            return float(cfg.x), float(cfg.y)
+        ref = getattr(self.node, '_reference', None)
+        if ref is not None:
+            return float(ref[0]), float(ref[1])
+        return 0.0, 0.0
+
     def _unshifted_static_polygons(self) -> dict[str, shapely.Polygon]:
-        cfg = self.node._realizer.get_config()
-        return {name: shapely.affinity.translate(poly, xoff=-cfg.x, yoff=-cfg.y) for name, poly in self._environment_manager.static_polygons.items() if not poly.is_empty}
+        env_mgr = getattr(self, '_environment_manager', None)
+        static_polygons = getattr(env_mgr, 'static_polygons', None)
+        if not isinstance(static_polygons, dict):
+            return {}
+        ox, oy = self._realizer_offset()
+        return {name: shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for name, poly in static_polygons.items() if not poly.is_empty}
 
     def _unshifted_overridden_world_polygons(self) -> list[shapely.Polygon]:
-        cfg = self.node._realizer.get_config()
-        return [shapely.affinity.translate(poly, xoff=-cfg.x, yoff=-cfg.y) for poly in self._environment_manager.overridden_world_polygons() if not poly.is_empty]
+        env_mgr = getattr(self, '_environment_manager', None)
+        overridden_fn = getattr(env_mgr, 'overridden_world_polygons', None)
+        if not callable(overridden_fn):
+            return []
+        ox, oy = self._realizer_offset()
+        return [shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for poly in overridden_fn() if not poly.is_empty]
+
+    def _disk_needs_static_overlay(self) -> bool:
+        env_mgr = getattr(self, '_environment_manager', None)
+        if env_mgr is None:
+            return False
+        if getattr(env_mgr, '_taken_over', None) or getattr(env_mgr, '_withdrawn', None):
+            return True
+        world_polys = getattr(env_mgr, '_world_object_polygons', None)
+        static_polys = getattr(env_mgr, 'static_polygons', None)
+        if isinstance(world_polys, dict) and isinstance(static_polys, dict):
+            return any(not name.startswith('world_') and name not in world_polys for name in static_polys)
+        return False
 
     @staticmethod
     def _static_signature(polys: dict[str, shapely.Polygon]) -> frozenset[tuple[str, tuple[tuple[float, float], ...]]]:
@@ -377,18 +408,19 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         self,
         png_bytes: bytes,
         map_yaml_text: str,
-        description: Level,
+        description: Level | None,
         blocked: frozenset[str],
         static_polys: Sequence[shapely.Polygon],
         *,
         is_disk: bool,
     ) -> bytes:
         cleared = self._unshifted_overridden_world_polygons() if is_disk else ()
-        walls = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in description.all_walls] if cleared else ()
+        polys_to_paint = () if (is_disk and not cleared and not self._disk_needs_static_overlay()) else static_polys
+        walls = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in description.all_walls] if (cleared and description is not None) else ()
         painted = mechanism_map.paint_polygons(
             png_bytes,
             map_yaml_text,
-            static_polys,
+            polys_to_paint,
             cleared_polygons=cleared,
             wall_lines=walls,
         )
@@ -402,10 +434,10 @@ class WorldManagerROS(MapServerHandler, WorldManager):
             return
         sig = self._static_signature(unshifted)
         blocked = self._mechanism_blocked if self._mechanism_map_enabled else frozenset()
-        if sig == self._statics_served and blocked == self._mechanism_served:
+        if sig == getattr(self, '_statics_served', frozenset()) and blocked == getattr(self, '_mechanism_served', frozenset()):
             return
         png_bytes, map_yaml_text, description = self._served_map
-        is_disk = self._served_is_disk
+        is_disk = getattr(self, '_served_is_disk', False)
         composed = self._compose_served_png(png_bytes, map_yaml_text, description, blocked, tuple(unshifted.values()), is_disk=is_disk)
         async with self._map_server_lock:
             await self._load_png_to_server(composed, map_yaml_text)
@@ -484,7 +516,7 @@ class WorldManagerROS(MapServerHandler, WorldManager):
             while self._served_map is not None and self._mechanism_served != self._mechanism_blocked:
                 blocked = self._mechanism_blocked
                 png_bytes, map_yaml_text, description = self._served_map
-                is_disk = self._served_is_disk
+                is_disk = getattr(self, '_served_is_disk', False)
                 unshifted = self._unshifted_static_polygons()
                 sig = self._static_signature(unshifted)
                 composed = self._compose_served_png(png_bytes, map_yaml_text, description, blocked, tuple(unshifted.values()), is_disk=is_disk)

@@ -81,20 +81,12 @@ class CollisionGrid:
     def stamp(self, name: str, poly: shapely.Polygon) -> None:
         window = self._frame.poly_window(poly)
         if window is None:
-            if name in self._state[1]:
-                self.sync(n for n in self._state[1] if n != name)
             return
         live, statics = self._state
-        next_statics = {**statics, name: window}
-        if name in statics:
-            live = self._base.copy()
-            for rows, cols, inside in next_statics.values():
-                live[rows, cols][inside] = Cell.STATIC
-        else:
-            live = live.copy()
-            rows, cols, inside = window
-            live[rows, cols][inside] = Cell.STATIC
-        self._state = (live, next_statics)
+        live = live.copy()
+        rows, cols, inside = window
+        live[rows, cols][inside] = Cell.STATIC
+        self._state = (live, {**statics, name: window})
 
     def sync(self, names: Iterable[str]) -> None:
         """Keep only the stamps in `names`, rebuilding `live` from `base`."""

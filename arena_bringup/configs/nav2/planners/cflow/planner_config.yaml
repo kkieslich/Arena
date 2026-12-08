@@ -1,4 +1,8 @@
-global_costmap_plugins: ['static_layer', 'mask_overlay_layer', 'inflation_layer']
+costmap_overrides:
+  global_costmap:
+    global_costmap:
+      ros__parameters:
+        plugins: ['static_layer', 'mask_overlay_layer', 'inflation_layer']
 planner_plugins: ['GridBased']
 planner_plugins_dict:
   GridBased:
