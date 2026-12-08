@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from arena_simulation_setup.shared.world import Door, Schedule
     from arena_simulation_setup.tree.World.model import Level, Zone
 
-GENERATOR_VERSION = 7
+GENERATOR_VERSION = 8
 MANIFEST_FORMAT = "flowedit-generated/1"
 MAX_TRIES = 50
 #: Function fields the generator samples. The reader writes `dwell` into the `duration` of the step at the object; `satisfies` is not drawn yet.
@@ -61,6 +61,12 @@ POINT_TRIES = 30
 MARGIN_M = 0.3
 WALL_GAP_M = 0.05
 DOOR_CLEARANCE_M = 0.8
+#: Minimum clearance (m) between a demand object's queue line and a doorway span (`#178`).
+DOOR_THROAT_M = 0.8
+#: Minimum lateral clear width (m) perpendicular to the queue line at the use point and first queue slot (`#178`).
+QUEUE_POCKET_MIN_M = 0.9
+#: Minimum clearance (m) between any placed object's footprint and a robot start/goal waypoint (`#178`).
+ROBOT_ENDPOINT_CLEARANCE_M = 0.5
 #: Half side of the box standing in for an object whose asset gives no footprint.
 FALLBACK_HALF_M = 0.4
 DECIMALS = 2
@@ -334,16 +340,67 @@ def wall_pieces(shape: shapely.Polygon, walls: Sequence[Segment]) -> list[WallPi
     return out
 
 
-class Spots:
-    """Valid spots on one level: in an allowed zone, clear of walls, door spans and every object's footprint, a moved
-    object's own included. Spots stand against a wall of their zone, as close as those gaps allow, the model's annotated
-    front turned away from the wall into the room."""
+def robot_endpoints(site: Site, level_id: str | None = None) -> list[tuple[float, float]]:
+    """Numeric `(x, y)` robot start/goal waypoints from `site`'s scenario (in `level_id`'s frame when given)."""
+    if not site.scenario:
+        return []
+    from arena_simulation_setup.tree.World.view import WorldView
 
-    def __init__(self, site: Site, level_id: str) -> None:
+    from ..scenario.formats import read_scenario
+
+    path = Path(site.root) / "scenarios" / site.scenario / "scenario.yaml"
+    if not path.is_file():
+        return []
+    doc = read_scenario(path)
+    robots = doc.get("robots") or []
+    if not robots:
+        return []
+    origins = WorldView(Path(site.root).resolve()).level_origins() or {lid: (0.0, 0.0) for lid in site.world.levels}
+    ox, oy = origins.get(level_id, (0.0, 0.0)) if level_id is not None else (0.0, 0.0)
+    pts: list[tuple[float, float]] = []
+
+    def _add(raw: Any, r_level: str | None) -> None:  # noqa: ANN401 - YAML coordinate or ref
+        if level_id is not None and r_level is not None and str(r_level) != level_id:
+            return
+        if isinstance(raw, list | tuple) and len(raw) >= 2 and all(isinstance(v, int | float) and not isinstance(v, bool) for v in raw[:2]):
+            # When `r_level` is set on the robot, coordinates are already level-local; else map-frame.
+            pt = (float(raw[0]), float(raw[1])) if r_level is not None else (float(raw[0]) - ox, float(raw[1]) - oy)
+            if pt not in pts:
+                pts.append(pt)
+        elif isinstance(raw, Mapping) and "x" in raw and "y" in raw:
+            rl = str(raw["level"]) if raw.get("level") is not None else r_level
+            if level_id is not None and rl is not None and rl != level_id:
+                return
+            pt = (float(raw["x"]), float(raw["y"])) if rl is not None else (float(raw["x"]) - ox, float(raw["y"]) - oy)
+            if pt not in pts:
+                pts.append(pt)
+
+    for robot in robots:
+        if not isinstance(robot, Mapping):
+            continue
+        r_level = str(robot["level"]) if robot.get("level") is not None else None
+        g_level = str(robot["goal_level"]) if robot.get("goal_level") is not None else r_level
+        _add(robot.get("start"), r_level)
+        _add(robot.get("goal"), g_level)
+        for phase in robot.get("phases") or []:
+            if isinstance(phase, Mapping):
+                p_level = str(phase["level"]) if phase.get("level") is not None else g_level
+                _add(phase.get("goto"), p_level)
+    return pts
+
+
+class Spots:
+    """Valid spots on one level: in an allowed zone, clear of walls, door spans, robot endpoints and every object's
+    footprint, a moved object's own included. Spots stand against a wall of their zone, as close as those gaps allow,
+    the model's annotated front turned away from the wall into the room."""
+
+    def __init__(self, site: Site, level_id: str, endpoints: Sequence[tuple[float, float]] | None = None) -> None:
         import shapely
 
         self.site, self.level_id = site, level_id
         self.level = site.world.levels[level_id]
+        extra_pts = [(float(x), float(y)) for x, y in (endpoints or ())]
+        self.endpoints: tuple[tuple[float, float], ...] = tuple(dict.fromkeys([*robot_endpoints(site, level_id), *extra_pts]))
         self.wall_segments: list[Segment] = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in self.level.all_walls]
         walls = [shapely.LineString(segment) for segment in self.wall_segments]
         doors = [shapely.LineString([(d.start.x, d.start.y), (d.end.x, d.end.y)]) for d in self.level.doors]
@@ -357,9 +414,13 @@ class Spots:
         self.placed: dict[str, shapely.Polygon] = {obj: footprint(site.root, model, float(pose["x"]), float(pose["y"]), float(pose["yaw"])) for obj, (pose, model) in here.items()}
 
     def valid(self, model: str, zone: Zone, x: float, y: float, yaw: float) -> bool:
+        import shapely
+
         resolve_footprints(self.site, [model])
         shape = footprint(self.site.root, model, x, y, yaw)
         if not self.inner[zone.name].covers(shape) or shape.intersects(self.walls) or shape.intersects(self.doors):
+            return False
+        if any(shape.distance(shapely.Point(ex, ey)) < ROBOT_ENDPOINT_CLEARANCE_M for ex, ey in self.endpoints):
             return False
         grown = shape.buffer(MARGIN_M)
         return not any(other.intersects(grown) for other in self.placed.values())
@@ -443,13 +504,14 @@ def backs_onto_wall(piece: WallPiece, turned: shapely.Polygon, x: float, y: floa
 _SPOTS: list[Spots] = []
 
 
-def spots_for(site: Site, level_id: str) -> Spots:
+def spots_for(site: Site, level_id: str, endpoints: Sequence[tuple[float, float]] | None = None) -> Spots:
     """The `Spots` of a level of `site`, kept while the same site is sampled from so retries do not recompute every footprint."""
+    extra = tuple((float(x), float(y)) for x, y in (endpoints or ()))
     if any(s.site is not site for s in _SPOTS):
         _SPOTS.clear()
-    hit = next((s for s in _SPOTS if s.level_id == level_id), None)
+    hit = next((s for s in _SPOTS if s.level_id == level_id and (not extra or set(extra) <= set(s.endpoints))), None)
     if hit is None:
-        hit = Spots(site, level_id)
+        hit = Spots(site, level_id, extra)
         _SPOTS.append(hit)
     return hit
 
@@ -669,14 +731,31 @@ def _capacities(kind: str, params: Mapping[str, Any]) -> list[int]:
     return [n for n in range(low, high + 1) if n != int(params.get("capacity", 1))]
 
 
+def spare_connectors(site: Site) -> list[str]:
+    """The vertical connectors (`elevator:<name>`, `stair:<name>`) whose outage leaves every active route connected."""
+    gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
+    candidates = sorted({f.subject for f in site.graph.facts if f.verb == "connects_floor" and kind_of(f.subject) in ("elevator", "stair") and f.subject not in gated})
+    if not candidates:
+        return []
+    spare: list[str] = []
+    for ref in candidates:
+        try:
+            apply(site, EditType.ACCESS, ref, {"locked": True})
+        except ValueError:
+            continue
+        spare.append(ref)
+    return spare
+
+
 def _access(site: Site, rng: random.Random, wide: bool = False, fits: Fits | None = None) -> Sampled:
-    """Lock a spare door, unlock or ungate a gated one, or give a schedule a window."""
-    gated_doors = sorted({f.subject for f in site.graph.facts if f.verb == "gated"})
-    doors = sorted(set(spare_doors(site)) | set(gated_doors))
+    """Lock a spare door or vertical connector, unlock or ungate a gated one, or give a schedule a window."""
+    gated_targets = sorted({f.subject for f in site.graph.facts if f.verb == "gated"})
+    spares = set(spare_doors(site)) | set(spare_connectors(site))
+    gates = sorted(spares | set(gated_targets))
     schedules = sorted(f"schedule:{s.name}" for s in site.world.schedules if _schedule_regime(s))
-    target = rng.choice(doors + schedules) if doors or schedules else None
+    target = rng.choice(gates + schedules) if gates or schedules else None
     if target is None:
-        raise NoCandidate("no door or schedule")
+        raise NoCandidate("no door, connector or schedule")
     if kind_of(target) == "schedule":
         start = rng.randrange(SCHEDULE_START_S[0], SCHEDULE_START_S[1] + 1, 10)
         end = start + rng.randrange(SCHEDULE_LENGTH_S[0], SCHEDULE_LENGTH_S[1] + 1, 10)
@@ -685,7 +764,7 @@ def _access(site: Site, rng: random.Random, wide: bool = False, fits: Fits | Non
     if not gated:
         return Sampled(EditType.ACCESS, target, {"locked": True})
     locked = bool(gated[0].object)
-    if rng.random() < 0.5 or (not locked and target not in spare_doors(site)):
+    if rng.random() < 0.5 or (not locked and target not in spares):
         return Sampled(EditType.ACCESS, target, {"remove": True})
     return Sampled(EditType.ACCESS, target, {"locked": not locked})
 
@@ -739,15 +818,106 @@ def site_findings(site: Site) -> list[Finding]:
     return _FINDINGS[key]
 
 
-def refusal(site: Site, edited: Site, touched: Collection[str]) -> str | None:
+def _ray_clearance(origin: tuple[float, float], direction: tuple[float, float], obstacles: shapely.Geometry, reach: float = 2.0) -> float:
+    """Distance from `origin` along unit `direction` to the first hit on `obstacles`, capped at `reach`."""
+    import shapely
+
+    if shapely.is_empty(obstacles):
+        return reach
+    p0 = shapely.Point(origin)
+    ray = shapely.LineString([origin, (origin[0] + direction[0] * reach, origin[1] + direction[1] * reach)])
+    hit = shapely.intersection(ray, obstacles)
+    return reach if shapely.is_empty(hit) else float(shapely.distance(p0, hit))
+
+
+def queue_refusal(site: Site, name: str) -> str | None:
+    """Why the queue of demand object `name` is refused (`#178`): its queue line crosses a doorway throat
+    (`< DOOR_THROAT_M`), or its use point / first queue slot sits in a narrow `< QUEUE_POCKET_MIN_M` lateral pocket."""
+    import shapely
+
+    from .read import read_graph
+
+    thing = read_graph(site.graph).objects.get(name)
+    if thing is None:
+        return None
+    is_line = (thing.formation or {}).get("type") == "line"
+    if not thing.satisfies and not is_line:
+        return None
+    level = site.world.levels.get(thing.floor)
+    if level is None:
+        return None
+    if thing.model:
+        resolve_footprints(site, [thing.model])
+        facing = thing.yaw + front_angle(site.root, thing.model)
+    else:
+        facing = thing.yaw + math.pi
+    fparams = (thing.formation or {}).get("params") or {}
+    front = float(fparams.get("front_offset", thing.interaction_radius or 0.8))
+    step = float(fparams.get("base_step", 1.0))
+    slots = 3 if is_line else 1
+    pts = [(thing.x + (front + k * step) * math.cos(facing), thing.y + (front + k * step) * math.sin(facing)) for k in range(slots)]
+    qline = shapely.LineString([(thing.x, thing.y), *pts])
+    for door in level.doors:
+        dline = shapely.LineString([(door.start.x, door.start.y), (door.end.x, door.end.y)])
+        throat = dline.buffer(DOOR_THROAT_M - 1e-6, cap_style="flat")
+        if shapely.intersects(qline, throat):
+            dist = float(shapely.distance(qline, dline))
+            return f"{name}: queue line crosses {dist:.2f} m from door:{door.name} throat (< {DOOR_THROAT_M:g} m)"
+
+    others = [(placed[1], other_model) for other_obj in objects(site) if other_obj != f"obj:{name}" and (placed := _at(site, other_obj)) is not None and placed[0] == thing.floor and (other_model := _model(site, other_obj)) is not None]
+    if others:
+        resolve_footprints(site, [m for _, m in others])
+    obs_parts: list[shapely.Geometry] = [shapely.LineString([(w.start.x, w.start.y), (w.end.x, w.end.y)]) for w in level.all_walls]
+    obs_parts.extend(footprint(site.root, m, float(p["x"]), float(p["y"]), float(p["yaw"])) for p, m in others if _FOOTPRINTS.get((site.root, m)) is not None)
+    obs_geom = shapely.union_all(obs_parts) if obs_parts else shapely.GeometryCollection()
+    nx, ny = -math.sin(facing), math.cos(facing)
+    pt = pts[0]
+    width = _ray_clearance(pt, (nx, ny), obs_geom) + _ray_clearance(pt, (-nx, -ny), obs_geom)
+    if width < QUEUE_POCKET_MIN_M - 1e-6:
+        return f"{name}: use point at ({pt[0]:.2f}, {pt[1]:.2f}) lies in a {width:.2f} m pocket (< {QUEUE_POCKET_MIN_M:g} m)"
+    return None
+
+
+def endpoint_refusal(site: Site, name: str, endpoints: Sequence[tuple[float, float]] | None = None) -> str | None:
+    """Why object `name`'s footprint is refused against robot start/goal waypoints (`< ROBOT_ENDPOINT_CLEARANCE_M`)."""
+    import shapely
+
+    obj_ref = f"obj:{name}"
+    placed = _at(site, obj_ref)
+    model = _model(site, obj_ref)
+    if placed is None or model is None:
+        return None
+    level_id, pose = placed
+    pts = [*robot_endpoints(site, level_id), *((float(x), float(y)) for x, y in (endpoints or ()))]
+    if not pts:
+        return None
+    resolve_footprints(site, [model])
+    shape = footprint(site.root, model, float(pose["x"]), float(pose["y"]), float(pose["yaw"]))
+    for ex, ey in pts:
+        dist = float(shape.distance(shapely.Point(ex, ey)))
+        if dist < ROBOT_ENDPOINT_CLEARANCE_M - 1e-6:
+            return f"{name}: footprint lies {dist:.2f} m from robot endpoint ({ex:.2f}, {ey:.2f}) (< {ROBOT_ENDPOINT_CLEARANCE_M:g} m)"
+    return None
+
+
+def refusal(site: Site, edited: Site, touched: Collection[str], *, endpoints: Sequence[tuple[float, float]] | None = None) -> str | None:
     """Why `edited` is refused against `site`, its parent: a point finding of an object the edit `touched` (by name), or
-    one `site` did not have, or a touched object's dock a wall runs into (`dock_in_wall`). Unresolved models are
-    `resolve_footprints`' to refuse."""
+    one `site` did not have, a touched object's dock a wall runs into (`dock_in_wall`), a robot start/goal endpoint
+    overlap (`endpoint_refusal`), or a doorway-throat / narrow-pocket queue block (`queue_refusal`). Unresolved models
+    are `resolve_footprints`' to refuse."""
     before = {(f.object, f.point) for f in site_findings(site)}
     for finding in site_findings(edited):
         if finding.point != "model" and (finding.object in touched or (finding.object, finding.point) not in before):
             return str(finding)
-    return next((why for name in sorted(touched) if (why := dock_in_wall(edited, name)) is not None), None)
+    for name in sorted(touched):
+        for check_fn in (
+            lambda n: dock_in_wall(edited, n),
+            lambda n: endpoint_refusal(edited, n, endpoints),
+            lambda n: queue_refusal(edited, n),
+        ):
+            if (why := check_fn(name)) is not None:
+                return why
+    return None
 
 
 def dock_in_wall(site: Site, name: str) -> str | None:
@@ -775,18 +945,36 @@ def _touched(edit_type: EditType, target: str, params: Mapping[str, Any]) -> set
     return {name, f"{name}{DEMAND_SUFFIX}"} if params.get("leave_demand") else {name}
 
 
-def _edit_refusal(site: Site, edit_type: EditType, target: str, params: Mapping[str, Any], step: int) -> tuple[Site, str | None]:
+def _edit_refusal(
+    site: Site,
+    edit_type: EditType,
+    target: str,
+    params: Mapping[str, Any],
+    step: int,
+    *,
+    endpoints: Sequence[tuple[float, float]] | None = None,
+) -> tuple[Site, str | None]:
     """`site` with the edit and why it is refused (`refusal`), its geometry-only controls checked too on a chain's first step (ValueError when `apply` refuses it)."""
     edited = apply(site, edit_type, target, params)
-    why = refusal(site, edited, _touched(edit_type, target, params))
+    why = refusal(site, edited, _touched(edit_type, target, params), endpoints=endpoints)
     if why is None and step == 0 and function_carrying(site, Sampled(edit_type, target, params)):
         for control, variant, touched in _control_sites(site, edited.edits[-1]):
-            if (why := refusal(site, variant, touched)) is not None:
+            if (why := refusal(site, variant, touched, endpoints=endpoints)) is not None:
                 return edited, f"{control.value} control: {why}"
     return edited, why
 
 
-def sample_step(site: Site, edit_type: EditType, seed: int, step: int, index: int, notes: list[str], taken: set[str] | None = None) -> tuple[Site, dict[str, Any]] | None:
+def sample_step(
+    site: Site,
+    edit_type: EditType,
+    seed: int,
+    step: int,
+    index: int,
+    notes: list[str],
+    taken: set[str] | None = None,
+    *,
+    endpoints: Sequence[tuple[float, float]] | None = None,
+) -> tuple[Site, dict[str, Any]] | None:
     """`site` with one valid edit of `edit_type` whose world is not in `taken` yet and whose use points pass (`refusal`),
     and its manifest record, else None and a note. A move or insert tries the turns of the model at a spot first."""
     sampler = SAMPLERS.get(edit_type)
@@ -801,7 +989,7 @@ def sample_step(site: Site, edit_type: EditType, seed: int, step: int, index: in
     def fits(kind: EditType, target: str, params: Mapping[str, Any]) -> bool:
         nonlocal refused
         try:
-            why = _edit_refusal(site, kind, target, params, step)[1]
+            why = _edit_refusal(site, kind, target, params, step, endpoints=endpoints)[1]
         except ValueError as exc:
             why = str(exc)
         if why is not None:
@@ -817,7 +1005,7 @@ def sample_step(site: Site, edit_type: EditType, seed: int, step: int, index: in
         except Redraw:
             continue
         try:
-            edited, why = _edit_refusal(site, sampled.type, sampled.target, sampled.params, step)
+            edited, why = _edit_refusal(site, sampled.type, sampled.target, sampled.params, step, endpoints=endpoints)
         except ValueError as exc:
             refused = f"last refusal: {exc}"
             continue
@@ -844,7 +1032,16 @@ def _step_types(rng: random.Random, kinds: Sequence[EditType]) -> list[EditType]
     return [first, *rest]
 
 
-def generate(site: Site, seed: int = 0, per_type: int = 1, steps: int = 1, types: Sequence[EditType | str] = tuple(EditType), notes: list[str] | None = None) -> list[Generated]:
+def generate(
+    site: Site,
+    seed: int = 0,
+    per_type: int = 1,
+    steps: int = 1,
+    types: Sequence[EditType | str] = tuple(EditType),
+    notes: list[str] | None = None,
+    *,
+    endpoints: Sequence[tuple[float, float]] | None = None,
+) -> list[Generated]:
     """Per type, `per_type` chains of up to `steps` edits on `site`, each chain starting with an edit of that type."""
     notes = notes if notes is not None else []
     if steps < 1 or per_type < 1:
@@ -860,7 +1057,7 @@ def generate(site: Site, seed: int = 0, per_type: int = 1, steps: int = 1, types
                 tried: list[str] = []
                 result = None
                 for step_type in order:
-                    result = sample_step(current, step_type, seed, step, index, tried, taken[step])
+                    result = sample_step(current, step_type, seed, step, index, tried, taken[step], endpoints=endpoints)
                     if result is not None:
                         break
                 if result is None:

@@ -18,18 +18,18 @@ from typing import TYPE_CHECKING, Any
 import attrs
 import yaml
 
-from arena_simulation_setup.kg import Scene, load, write
+from arena_simulation_setup.kg import Scene, Vocabulary, load, write
 from arena_simulation_setup.kg.scene import DERIVED, kind_of
 from arena_simulation_setup.utils.geometry import Orientation, Pose, Position
 
-from .build import build, presets, sync_access, zones_at
+from .build import add_connector_rooms, build, presets, sync_access, zones_at
 
 if TYPE_CHECKING:
     import shapely
 
     from arena_simulation_setup.shared.entities import Named, Obstacle
     from arena_simulation_setup.shared.walls import Wall
-    from arena_simulation_setup.shared.world import Door
+    from arena_simulation_setup.shared.world import Door, Elevator
     from arena_simulation_setup.tree.World.model import Level, World
 
 FORMAT = "flowedit-edits/1"
@@ -213,6 +213,20 @@ def _door(world: World, name: str) -> tuple[Level, int] | None:
     return _find(world, lambda level: level.doors, name)
 
 
+def _elevator(world: World, name: str) -> tuple[Level, int] | None:
+    return _find(world, lambda level: level.elevators, name)
+
+
+def _stair(world: World, name: str) -> tuple[Level, int] | None:
+    for level in world.levels.values():
+        for i, stair in enumerate(level.stairs):
+            if stair.name == name:
+                if stair.kind == "ramp":
+                    raise ValueError(f"stair:{name} is a ramp, not a stair or escalator")
+                return level, i
+    return None
+
+
 def _level(world: World, level_id: object) -> Level:
     if level_id is None:
         if len(world.levels) != 1:
@@ -239,8 +253,15 @@ def _rederive(world: World, graph: Scene) -> None:
     """Recompute `contains` and `connects` of `graph` from the world's geometry and the graph's own object poses."""
     from arena_simulation_setup.tree.World.membership import derive
 
+    world_connectors = {f"elevator:{e.name}" for level in world.levels.values() for e in level.elevators} | {f"stair:{s.name}" for level in world.levels.values() for s in level.stairs}
+    scenario_connectors = {ref for ref in graph.entities if kind_of(ref) in ("elevator", "stair") and ref not in world_connectors}
+    kept_connector_facts = [(f.subject, f.verb, f.object, dict(f.params)) for f in graph.facts if f.source == DERIVED and (f.subject in scenario_connectors or str(f.object) in scenario_connectors)]
     graph.drop_derived()
     derive(attrs.evolve(world, kg=graph))
+    add_connector_rooms(graph, world)
+    for subject, verb, obj, params in kept_connector_facts:
+        if subject in graph.entities and (not isinstance(obj, str) or not graph.vocab.is_entity_ref(obj) or obj in graph.entities):
+            graph.add_fact(subject, verb, obj, params, source=DERIVED)
     world_objects = {f"obj:{o.name}" for level in world.levels.values() for o in level.objects}
     stated = {str(f.object) for f in graph.stated() if f.verb == "contains"}
     for obj in [ref for ref in graph.entities if kind_of(ref) == "obj" and ref not in world_objects and ref not in stated]:
@@ -467,14 +488,182 @@ def _set_presets(semantics: list[Any], preset: str, params: Mapping[str, Any] | 
     return parse_semantics(items)
 
 
+def _set_world_stair_gate(world: World, ref: str, settings: Mapping[str, Any], *, remove: bool) -> None:
+    """Record or drop `(ref, 'gated', locked)` in `world.kg` for a world stair or escalator half."""
+    current = next((bool(f.object) for f in (world.kg.facts if world.kg is not None else ()) if f.subject == ref and f.verb == "gated"), False)
+    if remove:
+        if world.kg is None:
+            return
+        for fact in [f for f in world.kg.facts if f.subject == ref and f.verb == "gated"]:
+            world.kg.remove_fact(fact.subject, fact.verb, fact.object, fact.params)
+        used = {f.subject for f in world.kg.facts} | {str(f.object) for f in world.kg.facts} | {r for c in world.kg.constraints.values() for r in c.scope}
+        if ref in world.kg.entities and not world.kg.entities[ref].props and ref not in used:
+            world.kg.remove_entity(ref)
+        if not world.kg.entities and not world.kg.facts and not world.kg.constraints:
+            world.kg = None
+        return
+    if world.kg is None:
+        world.kg = Scene(["core@2", "flow@1"])
+    elif "flow@1" not in world.kg.uses:
+        world.kg.vocab = Vocabulary([*world.kg.uses, "flow@1"])
+    for fact in [f for f in world.kg.facts if f.subject == ref and f.verb == "gated"]:
+        world.kg.remove_fact(fact.subject, fact.verb, fact.object, fact.params)
+    world.kg.add_entity(ref)
+    world.kg.add_fact(ref, "gated", bool(settings.get("locked", current)))
+
+
+def _set_scenario_gate(graph: Scene, ref: str, settings: Mapping[str, Any], *, remove: bool) -> None:
+    """Record or drop `(ref, 'gated', locked)` on `graph` for a scenario-only teleport-zone connector."""
+    current = next((bool(f.object) for f in graph.facts if f.subject == ref and f.verb == "gated"), False)
+    for fact in [f for f in graph.facts if f.subject == ref and f.verb == "gated"]:
+        graph.remove_fact(fact.subject, fact.verb, fact.object, fact.params)
+    if not remove:
+        graph.add_entity(ref)
+        graph.add_fact(ref, "gated", bool(settings.get("locked", current)))
+
+
+def _active_reachability(site: Site) -> tuple[set[str], set[tuple[str, str]]]:
+    """Active walkable rooms and floors of `site` and the ordered `(src, dst)` pairs connected over open doors, shared
+    unwalled zone boundaries, and open vertical connectors (`connects_floor`)."""
+    import shapely
+
+    from .links import LANDING_M
+
+    graph, world = site.graph, site.world
+    gated = {f.subject for f in graph.facts if f.verb == "gated" and f.object is True}
+    authorized = {f.subject for f in graph.facts if f.verb in ("authorizes", "unlocks_on")}
+    shut_doors = gated - authorized
+    adj: dict[str, set[str]] = {}
+
+    def link(a: str, b: str) -> None:
+        adj.setdefault(a, set()).add(b)
+
+    # 1. Same-level room connections: unlocked doors, `open_to`, and shared unwalled zone edges (>= 0.45 m).
+    for fact in graph.facts:
+        if fact.verb == "connects" and fact.subject.startswith("room:") and str(fact.object).startswith("room:"):
+            door = str(fact.params.get("door") or "")
+            if not door or door not in shut_doors:
+                link(fact.subject, str(fact.object))
+                link(str(fact.object), fact.subject)
+    shaft_rooms: set[str] = set()
+    for level in world.levels.values():
+        zones = [z for z in level.zones if len(z.polygon) >= 3]
+        shapes = {z.name: z.shape() for z in zones}
+        for z in zones:
+            if z.floor is None:
+                shaft_rooms.add(f"room:{z.name}")
+            for other in z.walls.open_to if z.walls is not None else ():
+                if other in shapes:
+                    link(f"room:{z.name}", f"room:{other}")
+                    link(f"room:{other}", f"room:{z.name}")
+        wall_segs = [shapely.LineString(s) for s in level.closed_wall_segments()]
+        walls_buf = shapely.union_all(wall_segs).buffer(0.12) if wall_segs else shapely.Polygon()
+        for i, za in enumerate(zones):
+            for zb in zones[i + 1 :]:
+                ra, rb = f"room:{za.name}", f"room:{zb.name}"
+                if rb in adj.get(ra, ()):
+                    continue
+                shared = shapes[za.name].boundary.intersection(shapes[zb.name].boundary)
+                if not shared.is_empty and shared.difference(walls_buf).length >= 0.45:
+                    link(ra, rb)
+                    link(rb, ra)
+
+    # 2. Vertical connectors: bipartite `(c, in) -> (v, out)` so a connector only links across `connects_floor`.
+    rooms_of: dict[str, list[str]] = {}
+    floors_of: dict[str, list[str]] = {}
+    room_floors: dict[str, set[str]] = {}
+    demand_rooms: set[str] = set()
+    needy_objs = {f.subject for f in graph.facts if f.verb in ("satisfies", "serves")}
+    for fact in graph.facts:
+        if fact.verb != "contains":
+            continue
+        sub, obj = fact.subject, str(fact.object)
+        if sub.startswith("room:") and kind_of(obj) in ("elevator", "stair"):
+            rooms_of.setdefault(obj, []).append(sub)
+        elif sub.startswith("floor:") and kind_of(obj) in ("elevator", "stair"):
+            floors_of.setdefault(obj, []).append(sub)
+        elif sub.startswith("floor:") and obj.startswith("room:"):
+            room_floors.setdefault(obj, set()).add(sub)
+        elif sub.startswith("room:") and (obj in needy_objs or kind_of(obj) == "human"):
+            demand_rooms.add(sub)
+
+    connectors = {ref for ref in graph.entities if kind_of(ref) in ("elevator", "stair")}
+    floor_adj: dict[str, set[str]] = {}
+
+    def link_floor(a: str, b: str) -> None:
+        floor_adj.setdefault(a, set()).add(b)
+
+    for c in connectors:
+        if c in gated:
+            continue
+        c_in, c_out = f"{c}#in", f"{c}#out"
+        c_rooms = [r for r in rooms_of.get(c, ()) if r not in shaft_rooms] or list(rooms_of.get(c, ()))
+        for r in c_rooms:
+            link(r, c_in)
+            link(c_out, r)
+        for fl in floors_of.get(c, ()):
+            link_floor(fl, c_in)
+            link_floor(c_out, fl)
+    for fact in graph.facts:
+        if fact.verb == "connects_floor" and fact.subject not in gated and str(fact.object) not in gated:
+            link(f"{fact.subject}#in", f"{fact.object}#out")
+            link_floor(f"{fact.subject}#in", f"{fact.object}#out")
+    # Unzoned intermediate stair landings on the same level within LANDING_M.
+    for level in world.levels.values():
+        unzoned = [s for s in level.stairs if s.kind != "ramp" and f"stair:{s.name}" not in gated and not rooms_of.get(f"stair:{s.name}")]
+        for a in unzoned:
+            for b in unzoned:
+                if a.name != b.name and math.dist((a.mouth.x, a.mouth.y), (b.mouth.x, b.mouth.y)) <= LANDING_M:
+                    link(f"stair:{a.name}#out", f"stair:{b.name}#in")
+                    link_floor(f"stair:{a.name}#out", f"stair:{b.name}#in")
+
+    active_rooms = {r for r in graph.entities if r.startswith("room:") and (r not in shaft_rooms or r in demand_rooms)}
+    active_floors = {fl for fl in graph.entities if fl.startswith("floor:")}
+    pairs: set[tuple[str, str]] = set()
+    for src in sorted(active_rooms):
+        seen = {src}
+        stack = [src]
+        while stack:
+            cur = stack.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        for dst in seen & active_rooms:
+            if dst != src:
+                pairs.add((src, dst))
+                for fa in room_floors.get(src, ()):
+                    for fb in room_floors.get(dst, ()):
+                        if fa != fb:
+                            pairs.add((fa, fb))
+    for src in sorted(active_floors):
+        seen = {src}
+        stack = [src]
+        while stack:
+            cur = stack.pop()
+            for nxt in floor_adj.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        for dst in seen & active_floors:
+            if dst != src:
+                pairs.add((src, dst))
+    return active_rooms | active_floors, pairs
+
+
 def _access(site: Site, edit: Edit) -> None:
-    """Change a door's gate (`locked`, `authorized`, `unlock_on`, or `remove`) or a schedule (`regime`, `windows`, `default`, or `remove`)."""
+    """Change a door's gate (`locked`, `authorized`, `unlock_on`, or `remove`), a vertical connector's outage gate
+    (`elevator:<name>` or `stair:<name>`: `locked` or `remove`), or a schedule (`regime`, `windows`, `default`, or `remove`)."""
     from arena_simulation_setup.shared.world import Schedule
 
     params, world = edit.params, site.world
     remove = bool(params.get("remove", False))
     settings = {k: v for k, v in params.items() if k != "remove"}
-    if kind_of(edit.target) == "door":
+    kind = kind_of(edit.target)
+    before_pairs: set[tuple[str, str]] | None = None
+    if kind in ("elevator", "stair") and not remove and bool(settings.get("locked", False)):
+        _, before_pairs = _active_reachability(site)
+    if kind == "door":
         _check_params(params, ("locked", "authorized", "unlock_on", "remove"))
         found = _door(world, _name(edit.target, "door"))
         if found is None:
@@ -484,7 +673,35 @@ def _access(site: Site, edit: Edit) -> None:
         gate = {"authorized": [], "locked": False, **next(iter(presets(door.semantics, "gate")), {})}
         gate.update(settings)
         level.doors[i] = attrs.evolve(door, semantics=_set_presets(door.semantics, "gate", None if remove else {k: v for k, v in gate.items() if v is not None}))
-    elif kind_of(edit.target) == "schedule":
+    elif kind == "elevator":
+        _check_params(params, ("locked", "remove"))
+        name = _name(edit.target, "elevator")
+        found_elev = _elevator(world, name)
+        if found_elev is not None:
+            level, i = found_elev
+            elevator: Elevator = level.elevators[i]
+            current_locked = bool(next(iter(presets(elevator.semantics, "gate")), {}).get("locked", not elevator.accept_outside_calls))
+            locked = False if remove else bool(settings.get("locked", current_locked))
+            level.elevators[i] = attrs.evolve(
+                elevator,
+                semantics=_set_presets(elevator.semantics, "gate", None if remove else {"locked": locked}),
+                accept_outside_calls=True if remove else not locked,
+            )
+        elif edit.target in site.graph.entities:
+            _set_scenario_gate(site.graph, edit.target, settings, remove=remove)
+        else:
+            raise ValueError(f"{edit.target} is no elevator of the world")
+    elif kind == "stair":
+        _check_params(params, ("locked", "remove"))
+        name = _name(edit.target, "stair")
+        found_stair = _stair(world, name)
+        if found_stair is not None:
+            _set_world_stair_gate(world, edit.target, settings, remove=remove)
+        elif edit.target in site.graph.entities:
+            _set_scenario_gate(site.graph, edit.target, settings, remove=remove)
+        else:
+            raise ValueError(f"{edit.target} is no stair of the world")
+    elif kind == "schedule":
         _check_params(params, ("regime", "windows", "default", "remove"))
         name = _name(edit.target, "schedule")
         i = next((i for i, s in enumerate(world.schedules) if s.name == name), None)
@@ -508,8 +725,14 @@ def _access(site: Site, edit: Edit) -> None:
             current["windows"] = [{**w, "value": w.get("value", SCHEDULE_ON)} for w in windows]
             world.schedules[i] = attrs.evolve(schedule, semantics=_set_presets(schedule.semantics, "schedule", {k: v for k, v in current.items() if v is not None}))
     else:
-        raise ValueError(f"access edits a door:<name> or schedule:<name>, not {edit.target!r}")
+        raise ValueError(f"access edits a door:<name>, elevator:<name>, stair:<name> or schedule:<name>, not {edit.target!r}")
     sync_access(site.graph, world)
+    if before_pairs is not None:
+        _, after_pairs = _active_reachability(site)
+        broken = sorted(before_pairs - after_pairs)
+        if broken:
+            sample = ", ".join(f"{a} -> {b}" for a, b in broken[:4])
+            raise ValueError(f"gating {edit.target} disconnects active routes ({sample})")
 
 
 def _segment(start: Position, end: Position) -> shapely.LineString:
@@ -748,6 +971,93 @@ def _link_or_copy(source: str, target: str) -> str:
     return target
 
 
+def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0.05) -> dict[str, Path]:
+    """Stamp resolved furniture footprints, locked doors and gated connectors of `site` as occupied pixels into
+    `map/<level_id>.png` under `root` (default `site.root`), so Nav2's static costmap sees the same obstacles as HumanSim."""
+    import shapely
+    import shapely.affinity
+
+    from arena_simulation_setup.shared.entities import Obstacle
+    from arena_simulation_setup.tree import Identifier
+    from arena_simulation_setup.tree.World.Map import Map
+    from arena_simulation_setup.tree.World.model import _PASSAGE_CLEARANCE, render_door_polygons, render_elevator_polygons
+    from arena_simulation_setup.tree.World.view import WorldView, world_assets
+
+    out_root = Path(site.root if root is None else root)
+    map_dir = out_root / "map"
+    map_dir.mkdir(parents=True, exist_ok=True)
+    source_view = WorldView(Path(site.root).resolve())
+    target_view = WorldView(out_root)
+    held = {o.name for lv in site.world.levels.values() for o in lv.objects}
+    gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
+    authorized = {f.subject for f in site.graph.facts if f.verb in ("authorizes", "unlocks_on")}
+    locked_doors = {ref.partition(":")[2] for ref in (gated - authorized) if kind_of(ref) == "door"}
+    gated_elevators = {ref.partition(":")[2] for ref in gated if kind_of(ref) == "elevator"}
+    all_stairs = [s for lv in site.world.levels.values() for s in lv.stairs if s.kind != "ramp"]
+    gated_stairs = {ref.partition(":")[2] for ref in gated if kind_of(ref) == "stair"}
+    gated_stairs |= {s.to for s in all_stairs if s.name in gated_stairs and s.to} | {s.name for s in all_stairs if s.to and s.to in gated_stairs}
+    gated_groups = {s.group for s in all_stairs if s.group and s.name in gated_stairs}
+    if gated_groups:
+        gated_stairs |= {s.name for s in all_stairs if s.group in gated_groups}
+
+    async def _resolve_polygons(obstacles: list[Obstacle]) -> list[tuple[str, shapely.Polygon]]:
+        found: list[tuple[str, shapely.Polygon]] = []
+        for obj in obstacles:
+            if await obj.floor_marking():
+                continue
+            span = await obj.span()
+            if span is not None and span[0] > _PASSAGE_CLEARANCE:
+                continue
+            poly = await obj.footprint()
+            if poly is not None:
+                if not poly.is_empty:
+                    found.append((obj.name, poly))
+            elif obj.pose.position.z <= _PASSAGE_CLEARANCE:
+                box = shapely.box(-0.4, -0.4, 0.4, 0.4)
+                box = shapely.affinity.rotate(box, obj.pose.orientation.to_yaw(), origin=(0.0, 0.0), use_radians=True)
+                box = shapely.affinity.translate(box, obj.pose.position.x, obj.pose.position.y)
+                found.append((obj.name, box))
+        return found
+
+    written: dict[str, Path] = {}
+    with world_assets(source_view, site.world):
+        for level_id, level in site.world.levels.items():
+            if not level.zones and not level.walls:
+                continue
+            extra_objs: list[Obstacle] = []
+            for obj_ref, entity in sorted(site.graph.entities.items()):
+                if kind_of(obj_ref) != "obj":
+                    continue
+                name = obj_ref.partition(":")[2]
+                model = str(entity.props.get("model") or "")
+                placed = _at(site.graph, obj_ref)
+                if name in held or not model or placed is None or placed[0] != level_id:
+                    continue
+                pose = placed[1]
+                extra_objs.append(Obstacle.parse({"name": name, "model": model, "pose": [float(pose["x"]), float(pose["y"]), float(pose.get("yaw", 0.0))]}))
+            stamped = Identifier._run_sync(_resolve_polygons([*level.objects, *extra_objs]))
+            for door in level.doors:
+                if door.name in locked_doors:
+                    stamped.extend((f"door:{door.name}", poly) for poly in render_door_polygons(door))
+            for elevator in level.elevators:
+                if elevator.name in gated_elevators:
+                    stamped.extend((f"elevator:{elevator.name}", poly) for poly in render_elevator_polygons(elevator))
+            for stair in level.stairs:
+                if stair.kind != "ramp" and (stair.name in gated_stairs or (stair.to and stair.to in gated_stairs)):
+                    corners = stair.corners()
+                    if len(corners) >= 3:
+                        stamped.append((f"stair:{stair.name}", shapely.Polygon([(c.x, c.y) for c in corners])))
+            png, origin = Map.generate_png(
+                resolution=resolution,
+                **level._rasterize_kwargs(static_objects=stamped, asset_color="black", asset_name_color=None),
+            )
+            png_path = map_dir / f"{level_id}.png"
+            png_path.write_bytes(png)
+            target_view.map_yaml(level_id).write_text(Map.generate_map_yaml(resolution=resolution, filename=f"{level_id}.png", origin=origin), encoding="utf-8")
+            written[level_id] = png_path
+    return written
+
+
 def save(site: Site) -> Path:
     """Write the edited world to the writable local worlds root under `site.name`, its graph and `edits.yaml` beside
     `world.yaml`. The files of the source world's `assets/` are hardlinked, not copied (a world can hold gigabytes of
@@ -771,6 +1081,7 @@ def save(site: Site) -> Path:
         shutil.copy2(site.root / LEVEL_ORIGINS_FILE, view.path / LEVEL_ORIGINS_FILE)
     with world_assets(view, site.world):
         view.save(site.world)
+    write_costmap(site, view.path)
     write(site.graph, view.path / GRAPH)
     (view.path / EDITS).write_text(to_yaml(dump_edits(site)))
     return view.path

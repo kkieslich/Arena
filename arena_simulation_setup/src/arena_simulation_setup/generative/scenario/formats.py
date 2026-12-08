@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from arena_simulation_setup.kg import Scene
     from arena_simulation_setup.tree.World.model import Level, World
 
-SCENARIO_ORDER = ("objects", "humans", "sounds", "lights", "robots", "regions", "timeline", "conditions")
+SCENARIO_ORDER = ("objects", "humans", "sounds", "lights", "robots", "regions", "timeline", "conditions", "teleport_zones")
 PROVENANCE = "provenance.yaml"
 
 

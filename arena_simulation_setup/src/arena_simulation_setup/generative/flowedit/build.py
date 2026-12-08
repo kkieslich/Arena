@@ -21,8 +21,50 @@ if TYPE_CHECKING:
     from arena_simulation_setup.tree.World.model import Level, World
 
 USES = ("core@2", PACKAGE, "flow@1")
-ACCESS_VERBS = tuple(verb for verb, spec in resolve("flow@1").verbs.items() if set(spec["from"]) & {"door", "schedule"})
+ACCESS_VERBS = tuple(verb for verb, spec in resolve("flow@1").verbs.items() if set(spec["from"]) & {"door", "elevator", "stair", "schedule"})
 Duration = float | Mapping[str, float]
+_CONNECTOR_MARGIN_M = 0.5
+
+
+def zones_near(level: Level, point: Position, margin: float = _CONNECTOR_MARGIN_M) -> list[str]:
+    """Names of the zones of `level` covering `point`, or within `margin` m of it when none covers it."""
+    import shapely
+
+    inside = zones_at(level, point)
+    if inside:
+        return inside
+    spot = shapely.Point(point.x, point.y)
+    near = sorted((z.shape().distance(spot), z.name) for z in level.zones if len(z.polygon) >= 3)
+    return [name for dist, name in near if dist <= margin]
+
+
+def add_connector_rooms(scene: Scene, world: World) -> None:
+    """Attach derived `room:<zone> contains` facts from the doorway of every elevator and the mouth of every stair half."""
+    from arena_simulation_setup.kg.scene import DERIVED
+    from arena_simulation_setup.tree.World.model import elevator_doorway_pose
+
+    stated = {str(f.object) for f in scene.stated() if f.verb == "contains"}
+    for level in world.levels.values():
+        for elevator in level.elevators:
+            ref = f"elevator:{elevator.name}"
+            if ref in stated:
+                continue
+            doorway = elevator_doorway_pose(elevator, standoff=0.3).position
+            for room in zones_near(level, doorway):
+                scene.add_entity(f"room:{room}")
+                scene.add_entity(ref)
+                scene.add_fact(f"room:{room}", "contains", ref, source=DERIVED)
+        for stair in level.stairs:
+            if stair.kind == "ramp":
+                continue
+            ref = f"stair:{stair.name}"
+            if ref in stated:
+                continue
+            rooms = zones_near(level, stair.local(-0.3, 0.0)) or zones_near(level, stair.mouth)
+            for room in rooms:
+                scene.add_entity(f"room:{room}")
+                scene.add_entity(ref)
+                scene.add_fact(f"room:{room}", "contains", ref, source=DERIVED)
 
 
 def _scene(world: World) -> Scene:
@@ -31,6 +73,7 @@ def _scene(world: World) -> Scene:
 
     scene = derive(world)
     scene.vocab = Vocabulary([*scene.uses, *(u for u in USES if u not in scene.uses)])
+    add_connector_rooms(scene, world)
     return scene
 
 
@@ -178,9 +221,54 @@ def presets(semantics: list[Any], preset: str) -> list[dict[str, Any]]:
     return [dict(item.get("params") or {}) for item in authored_semantics(semantics) if item.get("preset") == preset]
 
 
+def _add_scenario_teleport_zones(scene: Scene, world: World, root: Path, raw_zones: list[Any]) -> None:
+    """Add scenario-authored `teleport_zones` (side-by-side stair, escalator or cabin links) to `scene`."""
+    if not raw_zones:
+        return
+    from arena_simulation_setup.kg.scene import DERIVED
+    from arena_simulation_setup.tree.World.Scenario import TeleportZone
+    from arena_simulation_setup.tree.World.view import WorldView
+
+    origins = WorldView(root).level_origins() or {level_id: (0.0, 0.0) for level_id in world.levels}
+    parsed = [TeleportZone.parse(item) for item in raw_zones]
+    kinds = {z.name: ("stair" if z.kind in ("stairs", "escalator") else "elevator") for z in parsed}
+    for z in parsed:
+        ref = f"{kinds[z.name]}:{z.name}"
+        scene.add_entity(ref)
+        placed_level: str | None = None
+        for level_id, level in world.levels.items():
+            ox, oy = origins.get(level_id, (0.0, 0.0))
+            local = Position(z.entry[0] - ox, z.entry[1] - oy)
+            rooms = zones_near(level, local, margin=1.5)
+            if rooms:
+                placed_level = level_id
+                scene.add_entity(f"floor:{level_id}")
+                scene.add_fact(f"floor:{level_id}", "contains", ref, source=DERIVED)
+                for room in rooms:
+                    scene.add_entity(f"room:{room}")
+                    scene.add_fact(f"room:{room}", "contains", ref, source=DERIVED)
+                break
+        if placed_level is None and len(world.levels) == 1:
+            only = next(iter(world.levels))
+            scene.add_entity(f"floor:{only}")
+            scene.add_fact(f"floor:{only}", "contains", ref, source=DERIVED)
+        for dest in z.destinations:
+            if dest in kinds:
+                dest_ref = f"{kinds[dest]}:{dest}"
+                scene.add_entity(dest_ref)
+                scene.add_fact(ref, "connects_floor", dest_ref, source=DERIVED)
+        if not z.open:
+            scene.add_fact(ref, "gated", True)
+
+
 def sync_access(scene: Scene, world: World, notes: list[str] | None = None) -> None:
-    """Replace the access facts of `scene` with the gates on the world's doors and its schedules."""
+    """Replace the access facts of `scene` with the gates on the world's doors and connectors and its schedules."""
     notes = notes if notes is not None else []
+    world_doors = {f"door:{d.name}" for level in world.levels.values() for d in level.doors}
+    world_elevators = {f"elevator:{e.name}" for level in world.levels.values() for e in level.elevators}
+    world_stairs = {f"stair:{s.name}" for level in world.levels.values() for s in level.stairs if s.kind != "ramp"}
+    scenario_gated = {f.subject: bool(f.object) for f in scene.facts if f.verb == "gated" and f.subject not in (world_doors | world_elevators | world_stairs) and f.subject in scene.entities}
+    kg_stairs = {f.subject: bool(f.object) for f in (world.kg.facts if world.kg is not None else ()) if f.verb == "gated" and f.subject in world_stairs}
     for fact in [f for f in scene.facts if f.verb in ACCESS_VERBS]:
         scene.remove_fact(fact.subject, fact.verb, fact.object, fact.params)
     schedules = {f"schedule:{s.name}" for s in world.schedules}
@@ -196,6 +284,26 @@ def sync_access(scene: Scene, world: World, notes: list[str] | None = None) -> N
                     scene.add_fact(ref, "authorizes", str(name))
                 if gate.get("unlock_on"):
                     scene.add_fact(ref, "unlocks_on", f"regime:{gate['unlock_on']}")
+        for elevator in level.elevators:
+            gates = presets(elevator.semantics, "gate")
+            ref = f"elevator:{elevator.name}"
+            if gates:
+                for gate in gates:
+                    scene.add_entity(ref)
+                    scene.add_fact(ref, "gated", bool(gate.get("locked", True)))
+            elif not elevator.accept_outside_calls:
+                scene.add_entity(ref)
+                scene.add_fact(ref, "gated", True)
+        for stair in level.stairs:
+            if stair.kind == "ramp":
+                continue
+            ref = f"stair:{stair.name}"
+            if ref in kg_stairs:
+                scene.add_entity(ref)
+                scene.add_fact(ref, "gated", kg_stairs[ref])
+    for ref, locked in sorted(scenario_gated.items()):
+        scene.add_entity(ref)
+        scene.add_fact(ref, "gated", locked)
     for schedule in world.schedules:
         for params in presets(schedule.semantics, "schedule"):
             ref = f"schedule:{schedule.name}"
@@ -222,6 +330,7 @@ def build(root: Path, scenario: Path | None = None, seed: int = 0, notes: list[s
     doc = read_scenario(scenario) if scenario is not None else {}
     refs = _add_scenario_objects(world, root, list(doc.get("objects") or []), seed)
     scene = _scene(world)
+    _add_scenario_teleport_zones(scene, world, root, list(doc.get("teleport_zones") or []))
     files = _agent_type_files(doc, scenario.parent) if scenario is not None else []
     steps = list(_timed_steps(files))
     uses = list(step_uses(files))

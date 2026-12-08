@@ -217,8 +217,10 @@ def links_of(zones: Iterable[Mapping[str, Any]]) -> tuple[Link, ...]:
 
     out = []
     for name, z in sorted(by_name.items()):
+        if not z.get("open", True):
+            continue
         for d in z.get("destinations") or []:
-            if d not in by_name:
+            if d not in by_name or not by_name[d].get("open", True):
                 continue
             far = by_name[d]
             belt = abs(float(z.get("belt") or 0.0))

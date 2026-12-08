@@ -123,15 +123,21 @@ class _Walk:
     def __init__(self, scene: Scene) -> None:
         import numpy as np
 
-        from .model import _nav_graph, _nearest_free
+        from .model import _directed_nav_graph, _nav_graph, _nearest_free
 
         free = np.asarray(scene.free, bool)
         self.shape = free.shape
         self.sub = scene.sub
         self.grid = scene.grid
         self.res = scene.nav_res
-        self.graph, _ = _nav_graph(free, self.res)
+        base_graph, _ = _nav_graph(free, self.res)
         self.nearest = _nearest_free(free)
+        self.directed = bool(scene.links)
+        if self.directed:
+            self.graph, self.rev_graph, _ = _directed_nav_graph(base_graph, scene.links, self.node)
+        else:
+            self.graph = base_graph
+            self.rev_graph = base_graph
 
     def node(self, p: Sequence[float]) -> int:
         g = self.grid
@@ -140,13 +146,14 @@ class _Walk:
         return int(self.nearest[i * self.shape[1] + j])
 
     def field(self, sources: Sequence[Sequence[float]]) -> np.ndarray:
-        """(ny, nx) flow cells: walking distance (m) from the nearest of `sources`, the cell's nearest nav cell; inf unreachable."""
+        """(ny, nx) flow cells: walking distance (m) from each cell to the nearest of `sources`; inf unreachable."""
         import numpy as np
         import scipy.sparse.csgraph
 
         if not sources:
             return np.full((self.grid.ny, self.grid.nx), np.inf)
-        d = scipy.sparse.csgraph.dijkstra(self.graph, directed=False, indices=sorted({self.node(p) for p in sources}), min_only=True)
+        mat = self.rev_graph if self.directed else self.graph
+        d = scipy.sparse.csgraph.dijkstra(mat, directed=self.directed, indices=sorted({self.node(p) for p in sources}), min_only=True)
         d = d[self.nearest].reshape(self.shape)
         ny, nx = self.grid.ny, self.grid.nx
         return d[: ny * self.sub, : nx * self.sub].reshape(ny, self.sub, nx, self.sub).min(axis=(1, 3))
@@ -158,8 +165,14 @@ class _Walk:
 
         if not a or not b:
             return np.zeros((len(a), len(b)))
-        d = scipy.sparse.csgraph.dijkstra(self.graph, directed=False, indices=[self.node(p) for p in a])
-        return d[:, [self.node(p) for p in b]]
+        src_nodes = [self.node(p) for p in a]
+        dst_nodes = [self.node(p) for p in b]
+        if not self.directed:
+            d = scipy.sparse.csgraph.dijkstra(self.graph, directed=False, indices=src_nodes)
+            return d[:, dst_nodes]
+        d_fwd = scipy.sparse.csgraph.dijkstra(self.graph, directed=True, indices=src_nodes)[:, dst_nodes]
+        d_rev = scipy.sparse.csgraph.dijkstra(self.rev_graph, directed=True, indices=src_nodes)[:, dst_nodes]
+        return 0.5 * (d_fwd + d_rev)
 
 
 def expected_trips(need: Any, duration: float) -> float:  # noqa: ANN401 - model.Need
@@ -173,13 +186,49 @@ def expected_trips(need: Any, duration: float) -> float:  # noqa: ANN401 - model
     return 1.0 + (duration - first) / (refill / decay + TRIP_S)
 
 
-def _doors(site: Site, floor: Floor, graph: Graph) -> list[tuple[str, tuple[float, float], tuple[float, float], bool, bool]]:
-    """(name, start, end, locked, exterior) of each door of the people's level, map frame."""
-    locked = {str(f.subject).partition(":")[2] for f in site.graph.facts if f.verb == "gated" and f.object is True}
+def _doors(site: Site, floor: Floor, graph: Graph) -> tuple[list[tuple[str, tuple[float, float], tuple[float, float], bool, bool]], dict[str, list[str]]]:
+    """(name, start, end, locked, exterior) of each door and vertical connector portal in map frame, and portal -> rooms."""
+    from .. import read as R
+
+    locked_doors = {str(f.subject).partition(":")[2] for f in site.graph.facts if f.verb == "gated" and f.object is True and str(f.subject).startswith("door:")}
     exterior = set(graph.exterior_doors())
-    level = site.world.levels.get(floor.level_id)
+    level = floor.compacted if floor.compacted is not None else site.world.levels.get(floor.level_id)
     ox, oy = floor.origin
-    return [(d.name, (d.start.x + ox, d.start.y + oy), (d.end.x + ox, d.end.y + oy), d.name in locked, d.name in exterior) for d in (level.doors if level is not None else [])]
+    portals = [(d.name, (d.start.x + ox, d.start.y + oy), (d.end.x + ox, d.end.y + oy), d.name in locked_doors, d.name in exterior) for d in (level.doors if level is not None else [])]
+    portal_rooms: dict[str, list[str]] = {d: list(rooms) for d, rooms in graph.doors.items()}
+    if not any(ref.startswith(("stair:", "elevator:")) for ref in site.graph.entities):
+        return portals, portal_rooms
+
+    partners: dict[str, set[str]] = {}
+    for src, dsts in graph.connects_floor.items():
+        for dst in dsts:
+            partners.setdefault(src, set()).add(dst)
+            partners.setdefault(dst, set()).add(src)
+    seen_names = {p[0] for p in portals}
+    for z in R.connector_zones(site):
+        raw_name = str(z["name"])
+        ref = f"elevator:{raw_name}" if f"elevator:{raw_name}" in site.graph.entities else f"stair:{raw_name}"
+        portal_name = ref if raw_name in seen_names else raw_name
+        seen_names.add(portal_name)
+        linked = partners.get(ref, set())
+        is_locked = bool(graph.gated.get(ref, False)) or any(bool(graph.gated.get(p, False)) for p in linked) or (not z.get("open", True) and z.get("kind") != "escalator")
+        ex, ey = float(z["entry"]["x"]), float(z["entry"]["y"])
+        theta = float(z["entry"].get("theta", 0.0))
+        pts = [(float(p["x"]), float(p["y"])) for p in z.get("footprint") or []]
+        if len(pts) >= 3:
+            across = [-(px - ex) * math.sin(theta) + (py - ey) * math.cos(theta) for px, py in pts]
+            half_w = max(0.5, (max(across) - min(across)) / 2.0)
+        else:
+            half_w = 0.6
+        nx, ny = -math.sin(theta), math.cos(theta)
+        a = (ex - half_w * nx, ey - half_w * ny)
+        b = (ex + half_w * nx, ey + half_w * ny)
+        portals.append((portal_name, a, b, is_locked, False))
+        rooms = set(graph.connector_rooms.get(ref, []))
+        for p in linked:
+            rooms.update(graph.connector_rooms.get(p, []))
+        portal_rooms[portal_name] = sorted(rooms)
+    return portals, portal_rooms
 
 
 def _band(grid: FlowGrid, a: Sequence[float], b: Sequence[float], width: float) -> np.ndarray:
@@ -212,7 +261,7 @@ def raster(site: Site, scene: Scene, settings: Mapping[str, Any], *, demand: boo
     clearance = cast("np.ndarray", scipy.ndimage.distance_transform_edt(free)) * scene.nav_res
     layers["clearance"] = np.minimum(_pool(clearance, scene.sub), CLEARANCE_M) / CLEARANCE_M
 
-    doors = _doors(site, floor, graph)
+    doors, portal_rooms = _doors(site, floor, graph)
     rate = float((settings.get("entrances") or {}).get("rate") or 0.0)
     layers["door"] = np.zeros((grid.ny, grid.nx))
     layers["locked"] = np.zeros((grid.ny, grid.nx))
@@ -254,9 +303,9 @@ def raster(site: Site, scene: Scene, settings: Mapping[str, Any], *, demand: boo
     door_anchor = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for _, a, b, _, _ in doors]
     starts_per_room = [float(layers["starts"].ravel()[c].sum()) for c in room_cells]
     stops_per_room = [float(layers["stops"].ravel()[c].sum()) for c in room_cells]
-    room_doors = {n: [] for n in room_names}
+    room_doors: dict[str, list[int]] = {n: [] for n in room_names}
     for di, (dname, *_rest) in enumerate(doors):
-        for r in graph.doors.get(dname, []):
+        for r in portal_rooms.get(dname, []):
             if r in room_doors:
                 room_doors[r].append(di)
     nodes: dict[str, Nodes] = {
