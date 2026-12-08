@@ -109,6 +109,45 @@ def deprecated_launch_args(context: launch.LaunchContext) -> None:
     )
 
 
+_CFLOW_BARE_NAMES: frozenset[str] = frozenset({'cflow', 'cflow_isotropic'})
+_DRL_ONLY_PLANNERS: frozenset[str] = frozenset({'crowdnav'})
+
+
+def normalize_nav2_planner_aliases(configs: MutableMapping[str, str]) -> None:
+    """Normalize planner shorthand aliases ('cohan' -> 'hateb', and bare 'cflow' for DRL/CrowdNav adapters)."""
+    for key in ('local_planner', 'robot.mobile.local_planner', 'planner', 'robot.planner'):
+        if configs.get(key) == 'cohan':
+            configs[key] = 'hateb'
+
+    is_drl = configs.get('robot.mobile') == 'drl' or bool(configs.get('robot.mobile.planner')) or configs.get('robot.planner') in _DRL_ONLY_PLANNERS
+    if is_drl:
+        for gp_key in ('global_planner', 'robot.mobile.global_planner'):
+            val = configs.get(gp_key, '')
+            if val in _CFLOW_BARE_NAMES:
+                configs[gp_key] = f'nav2/{val}'
+
+
+def resolve_nav2_config_fallback(yaml_path: str) -> str | None:
+    """Locate an extension Nav2 config under arena_bringup (or other packages) when absent from arena_robots."""
+    marker = f'{os.sep}config{os.sep}nav2{os.sep}'
+    if marker not in yaml_path:
+        return None
+    rel = yaml_path.split(marker, 1)[1]
+    source_candidate = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'configs', 'nav2', rel))
+    if os.path.isfile(source_candidate):
+        return source_candidate
+    try:
+        from ament_index_python.packages import get_packages_with_prefixes
+    except ImportError:
+        return None
+    for pkg_name, prefix in get_packages_with_prefixes().items():
+        for subdir in ('configs', 'config'):
+            cand = os.path.join(prefix, 'share', pkg_name, subdir, 'nav2', rel)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 class OptionalLaunchArgument:
     """undeclared launch configuration that defers default to downstream consumer"""
 
@@ -170,6 +209,10 @@ class YAMLFileSubstitution(launch.Substitution):
         context: launch.LaunchContext,
     ) -> str:
         yaml_path = launch.utilities.perform_substitutions(context, self._path)
+        if yaml_path and not os.path.isfile(yaml_path):
+            fallback = resolve_nav2_config_fallback(yaml_path)
+            if fallback is not None:
+                yaml_path = fallback
         try:
             with open(yaml_path) as f:
                 contents = yaml.safe_load(f)

@@ -1,0 +1,21 @@
+planner_plugins: ['GridBased']
+planner_plugins_dict:
+  GridBased:
+    plugin: 'arena_cflow_planner::DirectionalFlowPlanner'
+    flow_map_path: ''
+    flow_key: 'p_hat'
+    flow_topic: '${env_namespace}/flow_grid'
+    flow_topic_transient_local: true
+    alpha_parallel: 5.0
+    alpha_opposing: 5.0
+    alpha_standing: 5.0
+    isotropic_mode: true
+    isotropic_alpha: 5.0
+    surcharge_cap_per_m: 3.25
+    costmap_weight: 0.016
+    unknown_cost: 0.0
+    lethal_cost_threshold: 253
+    allow_unknown: true
+    prevent_corner_cutting: false
+    tolerance: 0.5
+    orient_to_path: true

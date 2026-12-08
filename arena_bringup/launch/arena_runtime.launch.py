@@ -6,7 +6,7 @@ import launch_ros.actions
 from arena_bringup.actions import IsolatedGroupAction
 from arena_bringup.defaults import SIM_ORDER, default_sim, gz_discovery_env
 from arena_bringup.extensions.NodeLogLevelExtension import SetGlobalLogLevelAction
-from arena_bringup.substitutions import deprecated_launch_args
+from arena_bringup.substitutions import deprecated_launch_args, normalize_nav2_planner_aliases
 from arena_rclpy_mixins.launch_argument import LaunchArgument
 from arena_simulation_setup import params as world_params
 from launch.substitutions import PathJoinSubstitution
@@ -158,6 +158,7 @@ def generate_launch_description():
 
     def _aliases(context: launch.LaunchContext) -> None:
         deprecated_launch_args(context)
+        normalize_nav2_planner_aliases(context.launch_configurations)
         given_args.update(context.launch_configurations)
 
     def _arena_runtime_node(context: launch.LaunchContext) -> list[launch.Action]:
