@@ -95,6 +95,8 @@ OUTLET_CABLE_M = 10.0
 #: The courier handoff point stands at the courier access point: the point within this distance of its bay (a site marks
 #: the access point where couriers arrive, often on the wall behind the bay) [m]
 COURIER_ACCESS_M = 0.5
+#: Tactile paving guide strips stay clear by at least this margin from every permanent footprint and occupied dock/slot (§3, ISO 21542 / BCA 2019) [m]
+TACTILE_MARGIN_M = 0.6
 #: The kinds of entrance a site names (`Entrance.type`)
 ENTRANCE_TYPES = ("mrt", "building", "shop", "escalator", "stairs", "lift", "other")
 
@@ -122,7 +124,7 @@ class Rule(enum.StrEnum):
     OUTLET_CABLE = "outlet_cable"  # cable run <= 10 m to a site outlet; unknown while the site names no outlets
     RECIPIENT_DISTANCE = "recipient_distance"  # within walking distance of a recipient entrance; unknown without one
     COURIER_ACCESS = "courier_access"  # at the site's courier access point; unknown without one
-    TACTILE_PATH = "tactile_path"  # tactile paths clear with a 0.6 m margin; no data
+    TACTILE_PATH = "tactile_path"  # tactile paths clear with a 0.6 m margin; unknown without tactile paths
     EXIT_WIDTH = "exit_width"  # required exit width clear; no data
     DEAD_END_TURNING = "dead_end_turning"  # a turning circle at every dead end the element makes; not computed
 
@@ -130,9 +132,9 @@ class Rule(enum.StrEnum):
 #: Rules every element gets a verdict on
 COMMON_RULES = (Rule.AGAINST_WALL, Rule.NO_OVERLAP, Rule.TURNING_CIRCLE, Rule.WALKWAY_WIDTH, Rule.CLEARANCE, Rule.NO_POCKET, Rule.DOCKS_ON_FLOOR, Rule.PEDS_ZONES, Rule.TACTILE_PATH, Rule.EXIT_WIDTH, Rule.DEAD_END_TURNING)
 #: Rules without site data: always unknown
-NO_DATA_RULES = (Rule.TACTILE_PATH, Rule.EXIT_WIDTH, Rule.DEAD_END_TURNING)
+NO_DATA_RULES = (Rule.EXIT_WIDTH, Rule.DEAD_END_TURNING)
 #: Rules that read the site's facts (`SiteFacts`): unknown while the site gives none for them
-FACT_RULES = (Rule.OUTLET_CABLE, Rule.RECIPIENT_DISTANCE, Rule.COURIER_ACCESS)
+FACT_RULES = (Rule.OUTLET_CABLE, Rule.RECIPIENT_DISTANCE, Rule.COURIER_ACCESS, Rule.TACTILE_PATH)
 
 Point = tuple[float, float]
 
@@ -228,6 +230,7 @@ class SiteFacts:
     outlets: tuple[Point, ...] = ()
     walkers: WalkerDemand | None = None
     base_flow: BaseFlow | None = None
+    tactile_paths: BaseGeometry | None = None
 
     @property
     def recipient_entrances(self) -> tuple[Entrance, ...]:
@@ -929,36 +932,68 @@ def _warn_off_floor(walk: Any, entrances: Sequence[Entrance], level_id: str) -> 
             warnings.warn(f"entrance {e.name!r} at {e.anchor} lies {off:.2f} m from the walking floor of level {level_id!r}: a mistyped position?", stacklevel=3)
 
 
+def level_tactile_paths(level: Level, facts: SiteFacts | None = None) -> BaseGeometry | None:
+    """The tactile guide strip polygons on `level` (`TactilePath.shape()`) unioned with `facts.tactile_paths` when
+    given; None when neither provides any."""
+    import shapely
+
+    parts: list[BaseGeometry] = [tp.shape() for tp in level.tactile_paths]
+    if facts is not None and facts.tactile_paths is not None and not facts.tactile_paths.is_empty:
+        parts.append(facts.tactile_paths)
+    if not parts:
+        return None
+    merged = shapely.union_all(parts)
+    return None if merged.is_empty else merged
+
+
 def _with_facts(site: Site, level_id: str, element: Element, spots: list[Spot], facts: SiteFacts | None) -> list[Spot]:
     """`spots` with the verdicts of the rules that read the site's facts: the courier access point (within
     `COURIER_ACCESS_M` of a spot's first object's footprint, its bay), recipient entrances (walking distance from one, on this level, to a spot's goto
-    point within the element's `recipient_distance_m`) and outlets (every object's footprint centre within
-    `OUTLET_CABLE_M` walked from an outlet). Unknown where the facts give nothing for a rule."""
+    point within the element's `recipient_distance_m`), outlets (every object's footprint centre within
+    `OUTLET_CABLE_M` walked from an outlet) and tactile guide paths (`TACTILE_MARGIN_M` from every permanent footprint
+    and occupied dock/slot). Unknown where the facts and level give nothing for a rule."""
     import numpy as np
     import shapely
 
     rules = [rule for rule in FACT_RULES if rule in element.rules]
-    if facts is None or not spots or not rules:
+    tactile = level_tactile_paths(site.world.levels[level_id], facts) if Rule.TACTILE_PATH in rules else None
+    if (facts is None and tactile is None) or not spots or not rules:
         return spots
     verdicts: dict[Rule, list[Verdict]] = {}
-    if Rule.COURIER_ACCESS in rules and facts.courier_access is not None:
-        ax, ay = facts.courier_access
-        access = shapely.Point(ax, ay)
-        verdicts[Rule.COURIER_ACCESS] = [Verdict.PASS if s.objects[0].footprint.distance(access) <= COURIER_ACCESS_M else Verdict.FAIL for s in spots]
-    here = [e for e in facts.recipient_entrances if e.level in (None, level_id)]
-    if Rule.RECIPIENT_DISTANCE in rules and element.recipient_distance_m is not None and facts.recipient_entrances:
-        if not here:
-            # the site's recipients come in on other levels: nobody walks to a locker on this one
-            verdicts[Rule.RECIPIENT_DISTANCE] = [Verdict.FAIL] * len(spots)
-        else:
-            walk = walking_paths(site, level_id)
-            _warn_off_floor(walk, here, level_id)
-            lengths = walk.lengths([e.anchor for e in here], [s.objects[0].goto for s in spots]).min(axis=0)
-            verdicts[Rule.RECIPIENT_DISTANCE] = [Verdict.PASS if d <= element.recipient_distance_m else Verdict.FAIL for d in lengths.tolist()]
-    if Rule.OUTLET_CABLE in rules and facts.outlets:
-        centres = [(float(o.footprint.centroid.x), float(o.footprint.centroid.y)) for s in spots for o in s.objects]
-        runs = walking_paths(site, level_id).lengths(list(facts.outlets), centres).min(axis=0).reshape(len(spots), -1).max(axis=1)
-        verdicts[Rule.OUTLET_CABLE] = [Verdict.PASS if d <= OUTLET_CABLE_M else Verdict.FAIL for d in np.asarray(runs).tolist()]
+    if facts is not None:
+        if Rule.COURIER_ACCESS in rules and facts.courier_access is not None:
+            ax, ay = facts.courier_access
+            access = shapely.Point(ax, ay)
+            verdicts[Rule.COURIER_ACCESS] = [Verdict.PASS if s.objects[0].footprint.distance(access) <= COURIER_ACCESS_M else Verdict.FAIL for s in spots]
+        here = [e for e in facts.recipient_entrances if e.level in (None, level_id)]
+        if Rule.RECIPIENT_DISTANCE in rules and element.recipient_distance_m is not None and facts.recipient_entrances:
+            if not here:
+                # the site's recipients come in on other levels: nobody walks to a locker on this one
+                verdicts[Rule.RECIPIENT_DISTANCE] = [Verdict.FAIL] * len(spots)
+            else:
+                walk = walking_paths(site, level_id)
+                _warn_off_floor(walk, here, level_id)
+                lengths = walk.lengths([e.anchor for e in here], [s.objects[0].goto for s in spots]).min(axis=0)
+                verdicts[Rule.RECIPIENT_DISTANCE] = [Verdict.PASS if d <= element.recipient_distance_m else Verdict.FAIL for d in lengths.tolist()]
+        if Rule.OUTLET_CABLE in rules and facts.outlets:
+            centres = [(float(o.footprint.centroid.x), float(o.footprint.centroid.y)) for s in spots for o in s.objects]
+            runs = walking_paths(site, level_id).lengths(list(facts.outlets), centres).min(axis=0).reshape(len(spots), -1).max(axis=1)
+            verdicts[Rule.OUTLET_CABLE] = [Verdict.PASS if d <= OUTLET_CABLE_M else Verdict.FAIL for d in np.asarray(runs).tolist()]
+    if Rule.TACTILE_PATH in rules and tactile is not None:
+        from .clearance import spot_pieces
+
+        tx0, ty0, tx1, ty1 = tactile.bounds
+        margin = TACTILE_MARGIN_M - 1e-6
+        t_verdicts: list[Verdict] = []
+        for s in spots:
+            geoms = [*(o.footprint for o in s.objects), *(p.geometry for p in spot_pieces([s]))]
+            union_p = shapely.union_all(geoms) if geoms else s.taken
+            px0, py0, px1, py1 = union_p.bounds
+            if px1 + margin < tx0 or px0 - margin > tx1 or py1 + margin < ty0 or py0 - margin > ty1:
+                t_verdicts.append(Verdict.PASS)
+            else:
+                t_verdicts.append(Verdict.PASS if float(tactile.distance(union_p)) >= margin else Verdict.FAIL)
+        verdicts[Rule.TACTILE_PATH] = t_verdicts
     if not verdicts:
         return spots
     return [attrs.evolve(s, verdicts=tuple((rule, verdicts[rule][i] if rule in verdicts else v) for rule, v in s.verdicts)) for i, s in enumerate(spots)]
@@ -1059,7 +1094,8 @@ def candidate_spots(
     from . import generate as gen
 
     element = element_named(element)
-    key = (*_site_key(site), element, None if zones is None else tuple(zones), tuple(exclude), cut_off, None if peds_zones is None else tuple(peds_zones), step_m, facts)
+    tactile_sig = tuple((lid, tuple((tp.name, round(tp.width, 4), len(tp.path), round(tp.path[0].x, 3), round(tp.path[-1].y, 3)) for tp in lv.tactile_paths)) for lid, lv in sorted(site.world.levels.items()) if lv.tactile_paths)
+    key = (*_site_key(site), element, None if zones is None else tuple(zones), tuple(exclude), cut_off, None if peds_zones is None else tuple(peds_zones), step_m, facts, tactile_sig)
     if key in _SPOTS:
         return _SPOTS[key]
     local = resolve_element(site, element)
@@ -1322,6 +1358,7 @@ __all__ = [
     "OUTLET_CABLE_M",
     "RECIPIENT_DISTANCE_M",
     "STEP_M",
+    "TACTILE_MARGIN_M",
     "Element",
     "Entrance",
     "Layout",
@@ -1344,6 +1381,7 @@ __all__ = [
     "pinches",
     "layout_name",
     "layout_prefix",
+    "level_tactile_paths",
     "placed_elements",
     "remove_element",
     "model_sources",

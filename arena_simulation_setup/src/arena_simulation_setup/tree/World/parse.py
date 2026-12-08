@@ -16,7 +16,7 @@ from arena_simulation_setup.utils.cattrs import ArenaConverter, converter
 from arena_simulation_setup.utils.geometry import Position
 
 from ..Stairs import STAIRS_KIND_KEYS, StairsIdentifier
-from .model import FORMAT, Level, WallPath, World, WorldMicrophone, Zone, ZoneCeiling, ZoneWalls
+from .model import FORMAT, Level, TactilePath, WallPath, World, WorldMicrophone, Zone, ZoneCeiling, ZoneWalls
 
 T = typing.TypeVar('T')
 
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 WORLD_KEYS = frozenset({'format', 'layout', 'defaults', 'schedules', 'signals', 'levels'})
 DEFAULT_KEYS = frozenset({'floor', 'ceiling', 'wall', 'door'})
-LEVEL_KEYS = frozenset({'id', 'elevation', 'zones', 'walls', 'doors', 'elevators', 'stairs', 'escalators', 'ramps', 'objects', 'humans', 'lights', 'sounds', 'microphones', 'pedestrian_walls'})
+LEVEL_KEYS = frozenset({'id', 'elevation', 'zones', 'walls', 'tactile_paths', 'doors', 'elevators', 'stairs', 'escalators', 'ramps', 'objects', 'humans', 'lights', 'sounds', 'microphones', 'pedestrian_walls'})
 RAMP_KEYS = frozenset({'name', 'mouth', 'mouth_side', 'size', 'base', 'rise', 'floor', 'sides'})
 STAIRS_KEYS = frozenset({'name', 'kind', 'mouth', 'mouth_side', 'size', 'to', 'exit', 'base', 'rise', 'floor', 'style', 'speed', 'direction', 'tread', 'landing_length', 'plank', 'headroom', 'material', 'surfaces', 'sides', 'rails', 'models'})
 STAIRS_SURFACE_KEYS = frozenset({'material', 'model'})
@@ -36,6 +36,7 @@ CEILING_KEYS = frozenset({'height', 'material', 'cast_shadows', 'lights'})
 ZONE_WALL_KEYS = frozenset({'outline', 'open_to', 'kind', 'material'})
 WALL_KEYS = frozenset({'path', 'closed', 'kind', 'material'})
 WALL_STYLE_KEYS = frozenset({'kind', 'material'})
+TACTILE_PATH_KEYS = frozenset({'name', 'path', 'width'})
 MICROPHONE_KEYS = frozenset({'zone', 'placement', 'position', 'frame', 'index'})
 LINK_KEYS = frozenset({'id', 'from', 'prefix'})
 STAIRS_LISTS = (('stairs', 'stairs'), ('escalators', 'escalator'))
@@ -127,6 +128,13 @@ def _wall(path: str, raw: object, defaults: Mapping) -> WallPath:
     if 'kind' not in raw and 'material' not in raw:
         raw.update(_wall_style('defaults.wall', defaults.get('wall') or {}))
     return _at(path, lambda: WallPath(**raw))
+
+
+def _tactile_path(path: str, raw: object) -> TactilePath:
+    raw = dict(_keys(path, raw, TACTILE_PATH_KEYS, frozenset({'path'})))
+    if 'name' in raw:
+        raw['name'] = str(raw['name'])
+    return _at(path, lambda: TactilePath(**raw))
 
 
 def _named(path: str, raw: object, cls: type[T], c: ArenaConverter, default: Mapping | None = None) -> T:
@@ -375,6 +383,7 @@ def parse_level(path: str, raw: object, defaults: Mapping, c: ArenaConverter = c
         lights=[_named(f'{path}.lights[{i}]', item, Light, c) for i, item in enumerate(_items(f'{path}.lights', raw.get('lights')))],
         sounds=[_named(f'{path}.sounds[{i}]', item, Sound, c) for i, item in enumerate(_items(f'{path}.sounds', raw.get('sounds')))],
         microphones=[_at(f'{path}.microphones[{i}]', lambda item=item, i=i: WorldMicrophone(**_keys(f'{path}.microphones[{i}]', item, MICROPHONE_KEYS, frozenset({'zone', 'placement', 'position'})))) for i, item in enumerate(_items(f'{path}.microphones', raw.get('microphones')))],
+        tactile_paths=[_tactile_path(f'{path}.tactile_paths[{i}]', item) for i, item in enumerate(_items(f'{path}.tactile_paths', raw.get('tactile_paths')))],
         pedestrian_walls=bool(raw.get('pedestrian_walls', True)),
     )
 

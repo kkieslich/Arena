@@ -17,7 +17,7 @@ from arena_simulation_setup.tree import DomainAssetIdentifier, ModifiersDomainAs
 from arena_simulation_setup.utils.cattrs import Serializable
 from arena_simulation_setup.utils.geometry import Pose, Position, Scale
 
-from .model import FORMAT, Level, WallPath, World, Zone, ZoneCeiling, ZoneWalls
+from .model import FORMAT, Level, TactilePath, WallPath, World, Zone, ZoneCeiling, ZoneWalls
 
 POSITION_DECIMALS = 4
 ANGLE_DECIMALS = 6
@@ -191,6 +191,16 @@ def dump_wall(wall: WallPath, defaults: Mapping) -> dict:
     return result
 
 
+def dump_tactile_path(tactile_path: TactilePath) -> dict:
+    result: dict = {}
+    if tactile_path.name:
+        result['name'] = tactile_path.name
+    result['path'] = [short_position(point) for point in tactile_path.path]
+    if not math.isclose(tactile_path.width, 0.30, rel_tol=0.0, abs_tol=1e-9):
+        result['width'] = _number(tactile_path.width)
+    return result
+
+
 _STAIRS_DEFAULTS = Stairs(name='', position=Position(0.0, 0.0))
 
 
@@ -294,6 +304,7 @@ def dump_level(level: Level, defaults: Mapping, stairs: Mapping[str, list[dict]]
     sections: list[tuple[str, list]] = [
         ('zones', [dump_zone(zone, defaults) for zone in level.zones]),
         ('walls', [dump_wall(wall, defaults) for wall in level.walls]),
+        ('tactile_paths', [dump_tactile_path(tp) for tp in level.tactile_paths]),
         ('doors', [dump_door(door, defaults) for door in level.doors]),
         ('elevators', [_fields(elevator) for elevator in level.elevators]),
         ('stairs', list((stairs or {}).get('stairs', []))),

@@ -34,7 +34,7 @@ from arena_simulation_setup.shared import (
 )
 from arena_simulation_setup.shared.entities import Waypoint
 from arena_simulation_setup.shared.semantics import parse_semantics
-from arena_simulation_setup.shared.world import STOREY, clear_door_pockets, door_fallback_warning, prefix_blockers
+from arena_simulation_setup.shared.world import STOREY, clear_door_pockets, door_fallback_warning, prefix_blockers, stair_height
 from arena_simulation_setup.tree import Identifier
 from arena_simulation_setup.tree.assets.Material import Material, MaterialIdentifier
 from arena_simulation_setup.utils.cattrs import ArenaConverter, converter
@@ -135,6 +135,29 @@ class WallPath:
     def segments(self) -> list[Wall]:
         points = [*self.path, self.path[0]] if self.closed and len(self.path) > 2 else self.path
         return [Wall(start=a, end=b, kind=self.kind, material=self.material) for a, b in itertools.pairwise(points)]
+
+
+@attrs.define
+class TactilePath:
+    """A directional tactile paving guide polyline on a level."""
+
+    path: list[Position] = attrs.field(converter=lambda value: [Position.converter(point) if isinstance(point, Position) else Position.parse(point) for point in value])
+    name: str = ''
+    width: float = attrs.field(default=0.30, converter=float)
+
+    def __attrs_post_init__(self) -> None:
+        if len(self.path) < 2:
+            raise ValueError('a tactile path needs at least two points')
+        if self.width <= 0.0:
+            raise ValueError(f'a tactile path needs a positive width, got {self.width!r}')
+
+    def segments(self) -> list[tuple[Position, Position]]:
+        return list(itertools.pairwise(self.path))
+
+    def shape(self) -> shapely.Polygon:
+        import shapely
+
+        return typing.cast('shapely.Polygon', shapely.LineString([(p.x, p.y) for p in self.path]).buffer(self.width / 2.0, cap_style='flat', join_style='round'))
 
 
 @attrs.define
@@ -382,6 +405,7 @@ class Level:
     lights: list[Light] = attrs.field(factory=list)
     sounds: list[Sound] = attrs.field(factory=list)
     microphones: list[WorldMicrophone] = attrs.field(factory=list)
+    tactile_paths: list[TactilePath] = attrs.field(factory=list)
     pedestrian_walls: bool = True
     source: str = ''
     prefix: str = ''
@@ -723,11 +747,25 @@ class Level:
             lights=[attrs.evolve(light, name=prefix + light.name, attach=among(objects, light.attach)) for light in self.lights],
             sounds=[attrs.evolve(sound, name=prefix + sound.name, attach=among(objects, sound.attach)) for sound in self.sounds],
             microphones=[attrs.evolve(microphone, zone=among(zones, microphone.zone)) for microphone in self.microphones],
+            tactile_paths=[attrs.evolve(tp, name=prefix + tp.name if tp.name else '') for tp in self.tactile_paths],
         )
 
     def shifted(self, dx: float, dy: float) -> Level:
         """A copy of the level moved by (dx, dy) in the level frame."""
         return typing.cast(Level, _shift(self, Position(dx, dy)))
+
+    def floor_z_at(self, x: float, y: float) -> float:
+        """Floor elevation at `(x, y)` from authored ramps/stairs, zone floor corners, or level elevation (`0.0` when flat)."""
+        if self.stairs and any(stair.contains(x, y, stair.reach) for stair in self.stairs):
+            return float(stair_height(self.stairs, x, y))
+        if any(any(p.z != 0.0 for p in zone.polygon) for zone in self.zones):
+            import shapely
+
+            pt = shapely.Point(x, y)
+            for zone in self.zones:
+                if len(zone.polygon) >= 3 and any(p.z != 0.0 for p in zone.polygon) and zone.shape().covers(pt):
+                    return float(sum(p.z for p in zone.polygon) / len(zone.polygon))
+        return float(self.elevation or 0.0)
 
     def validate_microphones(self) -> None:
         zones = {zone.name: zone for zone in self.zones}
@@ -848,18 +886,30 @@ class Level:
         asset_name_color: str | None = None,
         static_objects: Iterable[tuple[str, shapely.Polygon]] = (),
         open_doors: bool = True,
+        respect_locks: bool = False,
     ) -> dict[str, typing.Any]:
         import shapely
         import shapely.affinity
 
+        from arena_simulation_setup.shared.semantics import authored_semantics
+
+        def _is_locked(door: Door) -> bool:
+            return any(item.get('preset') == 'gate' and bool((item.get('params') or {}).get('locked', True)) and not (item.get('params') or {}).get('authorized') and not (item.get('params') or {}).get('unlock_on') for item in authored_semantics(door.semantics))
+
         rooms = [zone.shape() for zone in self.zones if len(zone.polygon) >= 3]
-        doors = [poly for door in self.doors for poly in render_door_polygons(door)]
+        shut_doors = [door for door in self.doors if _is_locked(door)] if (open_doors and respect_locks) else []
+        shut_names = {door.name for door in shut_doors}
+        open_polys = [poly for door in self.doors if door.name not in shut_names for poly in render_door_polygons(door)]
+        shut_polys = [poly for door in shut_doors for poly in render_door_polygons(door)]
+        all_polys = [*open_polys, *shut_polys]
+        wall_lines = [[(wall.start.x, wall.start.y), (wall.end.x, wall.end.y)] for wall in self.all_walls]
+        wall_lines.extend([[(door.start.x, door.start.y), (door.end.x, door.end.y)] for door in shut_doors])
         map_kwargs: dict[str, typing.Any] = {
-            # open_doors: the doors drawn free over the walls; else floor beneath them, open only where `all_walls` leaves a gap
-            'rooms': shapely.MultiPolygon(rooms if open_doors else [*rooms, *shapely.force_2d(doors)]),
-            'doors': shapely.MultiPolygon(doors if open_doors else []),
+            # open_doors: unlocked doors drawn free over the walls; locked doors (when respect_locks) keep a closed barrier line
+            'rooms': shapely.MultiPolygon([*rooms, *shapely.force_2d(shut_polys)] if open_doors else [*rooms, *shapely.force_2d(all_polys)]),
+            'doors': shapely.MultiPolygon(open_polys if open_doors else []),
             'cabins': shapely.MultiPolygon([poly for elevator in self.elevators for poly in render_elevator_polygons(elevator)]),
-            'walls': shapely.MultiLineString([[(wall.start.x, wall.start.y), (wall.end.x, wall.end.y)] for wall in self.all_walls]),
+            'walls': shapely.MultiLineString(wall_lines),
             'padding': 5,
         }
         if asset_color is not None:
@@ -871,7 +921,7 @@ class Level:
                 (x_min, x_max), (y_min, y_max), *z_pair = bbox
                 if z_pair:
                     (z_min, _z_max) = z_pair[0]
-                    if entity.pose.position.z + z_min > _PASSAGE_CLEARANCE:
+                    if (entity.pose.position.z - self.floor_z_at(entity.pose.position.x, entity.pose.position.y)) + z_min > _PASSAGE_CLEARANCE:
                         continue
                 poly = shapely.box(x_min, y_min, x_max, y_max)
                 poly = shapely.affinity.rotate(poly, entity.pose.orientation.to_yaw(), use_radians=True)
@@ -891,7 +941,10 @@ class Level:
         asset_name_color: str | None = None,
     ) -> tuple[bytes, tuple[float, float]]:
         """The level as a PNG map and its origin, static objects drawn only with asset_color and a known box."""
-        return Map.generate_png(resolution=resolution, **self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color))
+        return Map.generate_png(
+            resolution=resolution,
+            **self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, respect_locks=True),
+        )
 
     def render_grid(
         self,
@@ -951,7 +1004,7 @@ def _shift(value: object, d: Position) -> object:
         return Pose(position=value.position + d, orientation=value.orientation)
     if isinstance(value, list):
         return [_shift(item, d) for item in value]
-    if isinstance(value, (Wall, Light, Sound, WorldMicrophone, Door, Elevator, Stairs, Obstacle, DynamicObstacle, Zone, WallPath, Level)):
+    if isinstance(value, (Wall, Light, Sound, WorldMicrophone, Door, Elevator, Stairs, Obstacle, DynamicObstacle, Zone, WallPath, TactilePath, Level)):
         skip = {'offset'}
         if isinstance(value, Light) and value.spec.ambient:
             skip.add('pose')
@@ -969,7 +1022,7 @@ def _moves(value: object) -> bool:
         return True
     if isinstance(value, list):
         return any(_moves(item) for item in value)
-    return isinstance(value, (Wall, Light, Sound, WorldMicrophone, Door, Elevator, Stairs, Obstacle, DynamicObstacle, Zone, WallPath))
+    return isinstance(value, (Wall, Light, Sound, WorldMicrophone, Door, Elevator, Stairs, Obstacle, DynamicObstacle, Zone, WallPath, TactilePath))
 
 
 @attrs.define
