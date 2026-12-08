@@ -85,6 +85,8 @@ ROBOT_SPEED_MPS = 1.14
 #: The joint top 10 are distinct layouts: one enters only if, against every better-ranked layout, at least one of its
 #: elements sits at least this far from that element's spot there [m]
 DISTINCT_M = 5.0
+#: Supported INFRA layout search modes (`stations_only` default, `joint` station + movable-object relocation)
+SEARCH_MODES = ("stations_only", "joint")
 #: Candidates the exposure ranking checks at most before it gives up filling its top (each takes the full check)
 MAX_RANKED_CHECKS = 50_000
 
@@ -1139,6 +1141,7 @@ __all__ = [
     "NEIGHBOURHOODS",
     "PATH_RESOLUTION_M",
     "RANDOM_LAYOUTS",
+    "SEARCH_MODES",
     "SEARCHED",
     "TRAVEL_SLACK",
     "TWIN_LOADING_XY",

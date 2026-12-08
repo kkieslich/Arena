@@ -298,18 +298,42 @@ def _write_parts(args: argparse.Namespace, out: Path, plan: list[list[str]] | No
     return records
 
 
-def _write_layout_suite(args: argparse.Namespace, space: _Space, name: str, runs: list[tuple[str, SE.Scored]], seeds: list[int], rate: float, header: list[str], extra: dict[str, Any], kept: dict[str, tuple[SE.Scored, dict[str, Any]]] | None = None) -> int:
+def _write_layout_suite(
+    args: argparse.Namespace,
+    space: _Space,
+    name: str,
+    runs: list[tuple[str, SE.Scored]],
+    seeds: list[int],
+    rate: float,
+    header: list[str],
+    extra: dict[str, Any],
+    kept: dict[str, tuple[SE.Scored, dict[str, Any]]] | None = None,
+    joint_plans: Mapping[str, Any] | None = None,
+) -> int:
     """Save the copies of `runs`, write their fleet suite `name` on `seeds` and its manifest. `kept` (by role: the layout
     and its manifest record) are saved as copies too and recorded in the manifest under their role, but run in no stage
     of this suite (the guideline layout, which only the evaluation runs)."""
     import attrs
 
+    from . import movable as MV
     from . import place
 
     unique = list({s.layout_id: s for _, s in runs}.values())
     plan = _plan_parts(args, [s.layout_id for s in unique])
     also = [scored for scored, _ in (kept or {}).values() if scored.layout_id not in {s.layout_id for s in unique}]
-    worlds = IN.save_layouts(space.site, [s.layout for s in [*unique, *also]], space.scenario, visitor_rate_per_h=args.visitor_rate)
+    all_scored = [*unique, *also]
+    if joint_plans:
+        worlds: dict[str, Path] = {}
+        for s in all_scored:
+            if s.layout_id in worlds:
+                continue
+            jplan = joint_plans.get(s.layout_id)
+            if jplan is not None and jplan.relocations:
+                worlds[s.layout_id] = MV.save_joint_layout(space.site, jplan, space.scenario, name=place.layout_name(space.site, s.layout), visitor_rate_per_h=args.visitor_rate)
+            else:
+                worlds.update(IN.save_layouts(space.site, [s.layout], space.scenario, visitor_rate_per_h=args.visitor_rate))
+    else:
+        worlds = IN.save_layouts(space.site, [s.layout for s in all_scored], space.scenario, visitor_rate_per_h=args.visitor_rate)
     if space.config is not None:
         for path in worlds.values():
             space.config.check_site(path)
@@ -409,13 +433,45 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
     groups = _groups(args, space, occupancy)
     seeds: list[int] = args.seeds or list(IN.SELECTION_SEEDS)
     state: dict[str, Any] = {}
+    search_mode = getattr(args, "search_mode", "stations_only")
+    joint_plans: dict[str, Any] = {}
 
     def pick() -> list[Any]:
+        from . import movable as MV
+
         robot = SE.robot_only(search)
         cap = SE.travel_cap(robot, args.travel_slack)
         within = search.within_travel(cap)
         rate = search.mix.rate_per_h
-        joint = [] if groups is None else SE.joint_exposure(search, groups, rate_per_h=rate, top=args.top, band_m=args.band, distinct_m=args.distinct, max_travel_m=cap, speed_mps=args.speed)
+        joint_plans.clear()
+        if groups is None:
+            joint: list[SE.Scored] = []
+        elif search_mode == MV.SearchMode.JOINT:
+            j_scored = MV.joint_movable_search(
+                space.site,
+                groups,
+                mode=MV.SearchMode.JOINT,
+                rate_per_h=rate,
+                top=args.top,
+                band_m=args.band,
+                distinct_m=args.distinct,
+                travel_slack=args.travel_slack,
+                speed_mps=args.speed,
+                max_relocations=getattr(args, "max_relocations", MV.DEFAULT_MAX_RELOCATIONS),
+                loading=search.loading,
+                pins=search.pins,
+                exclude=space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES,
+                placements=space.config.placements if space.config is not None else None,
+                keep_out=search.keep_out,
+                mix=search.mix,
+                facts=search.facts,
+                elements=search.elements,
+            )
+            joint = [js.scored for js in j_scored]
+            for js in j_scored:
+                joint_plans[js.scored.layout_id] = js
+        else:
+            joint = SE.joint_exposure(search, groups, rate_per_h=rate, top=args.top, band_m=args.band, distinct_m=args.distinct, max_travel_m=cap, speed_mps=args.speed)
         chosen = {robot.layout_id, *(s.layout_id for s in joint)}
         random = SE.random_valid(search, args.random, seed=args.seed, exclude=chosen, occupancy=occupancy)
         state.update(cap=cap, within=len(within))
@@ -435,7 +491,11 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         if len(joint) < args.top:
             _log(f"the travel pre-filter keeps only {len(joint)} distinct valid layouts, fewer than the top {args.top}")
         for _, s in [*runs, *([("guideline", guide)] if guide is not None else [])]:
-            exposure[s.layout_id], traffic[s.layout_id] = SE.exposure_of(search, groups, s.index, rate_per_h=rate, band_m=args.band, speed_mps=args.speed)
+            if s.layout_id in joint_plans and s.exposure is not None:
+                exposure[s.layout_id] = dict(s.exposure)
+                traffic[s.layout_id] = dict(s.exposure_traffic or {})
+            else:
+                exposure[s.layout_id], traffic[s.layout_id] = SE.exposure_of(search, groups, s.index, rate_per_h=rate, band_m=args.band, speed_mps=args.speed)
     ranking = {layout_id: max(values.values()) for layout_id, values in exposure.items()} or None
     _print_runs(runs, args.speed, ranking, exposure)
     if guide is not None:
@@ -461,15 +521,17 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         return {**IN.picks_record({"guideline": scored}, ranking)[0], **predicted(scored.layout_id)}
 
     extra = {
+        "search_mode": search_mode,
         "occupancy": None if args.occupancy is None else str(args.occupancy),
         "group_occupancy": [str(p) for p in args.group_occupancy or []],
         "joint_ranking": {"score": "predicted conflict exposure, worst group (s per h per member)", "groups": sorted(groups or {}), "band_m": args.band, "rate_per_h": rate, "speed_mps": args.speed, "distinct_m": args.distinct, "top_ups_per_job": search.mix.top_ups_per_job, "top_up_leg": "one way, bay to charger"},
         "travel_prefilter": {"slack": args.travel_slack, "max_travel_m": round(state["cap"], 3), "candidates_within": state["within"], "candidates": len(search.candidates)},
         "runs": [{**r, **predicted(r["layout_id"])} for r in IN.picks_record({"robot_only": robot, "joint": joint, "random": random}, ranking)],
         "joint_top": IN.picks_record({"joint": joint}, ranking),
+        **({"relocations": {lid: [rel.record() for rel in jplan.relocations] for lid, jplan in joint_plans.items() if jplan.relocations}} if search_mode == "joint" else {}),
     }
     kept = {"guideline": (guide, {k: v for k, v in record(guide).items() if k != "role"} | {"role": "guideline"})} if guide is not None else None
-    return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept)
+    return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept, joint_plans=joint_plans)
 
 
 def _pairs(text: str) -> dict[str, float]:
@@ -1236,6 +1298,8 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     q.add_argument("--top", type=int, default=SE.JOINT_TOP, help=f"joint layouts that run in full (default {SE.JOINT_TOP})")
     q.add_argument("--random", type=int, default=SE.RANDOM_LAYOUTS, help=f"random valid layouts (default {SE.RANDOM_LAYOUTS})")
     q.add_argument("--travel-slack", type=float, default=SE.TRAVEL_SLACK, help=f"the travel pre-filter: robot travel per job at most this times the robot-only pick's (default {SE.TRAVEL_SLACK:g})")
+    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="layout search mode: stations_only (default) or joint (jointly optimize robot stations and movable-object relocations)")
+    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated per joint layout when --search-mode joint is active (default 3)")
     q.add_argument("--seed", type=int, default=0, help="seed of the random draw (default 0)")
     q.set_defaults(fn=_cmd_layouts)
     from . import demand as DE
