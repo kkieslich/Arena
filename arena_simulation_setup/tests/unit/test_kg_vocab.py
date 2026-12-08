@@ -110,3 +110,20 @@ def test_vocabulary_from_custom_directory(tmp_path):
     vocab = Vocabulary(["base@1", "extra@1"], directory=tmp_path)
     assert list(vocab.nodes) == ["room"]
     assert list(vocab.verbs) == ["near"]
+
+
+def test_flow1_gated_accepts_doors_elevators_and_stairs() -> None:
+    from arena_simulation_setup.kg import Scene
+
+    vocab = Vocabulary(["core@2", "flow@1"])
+    assert vocab.verbs["gated"] == {"from": ["door", "elevator", "stair"], "to": LITERAL}
+    scene = Scene(["core@2", "flow@1"])
+    for ref in ("door:d1", "elevator:elev_a", "stair:esc_up_bottom"):
+        scene.add_entity(ref)
+        scene.add_fact(ref, "gated", True)
+    assert scene.validate() == []
+
+    bad = Scene(["core@2", "flow@1"])
+    bad.add_entity("room:lobby")
+    bad.add_fact("room:lobby", "gated", True)
+    assert any("gated" in err for err in bad.validate())

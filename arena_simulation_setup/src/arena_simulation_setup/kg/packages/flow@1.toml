@@ -58,7 +58,7 @@ auto = true
 propless = true
 
 [verbs.gated]
-from = ["door"]
+from = ["door", "elevator", "stair"]
 to = "literal"
 
 [verbs.authorizes]

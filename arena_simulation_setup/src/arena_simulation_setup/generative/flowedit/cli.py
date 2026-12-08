@@ -65,7 +65,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
         return 0
     check_writable(args.worlds, args.world, root)
     try:
-        out = write_scenario(result, name, force=args.force)
+        out = write_scenario(result, name, force=args.force, costmap=args.costmap)
     except WouldOverwrite as exc:
         print(f"flowedit: {exc}", file=sys.stderr)
         return 1
@@ -265,7 +265,7 @@ def _parser() -> argparse.ArgumentParser:
     p = verbs.add_parser("edit", help="apply one edit and save the edited world", description="apply one edit to a world's graph and geometry, a dry run that prints the edit record without --write, which saves the world as <base>__<edit id> under $ARENA_ASSETS_DIR_LOCAL/worlds")
     p.add_argument("world", help="the world to edit, shipped or saved by an earlier edit")
     p.add_argument("type", type=EditType, choices=list(EditType), help="the edit type")
-    p.add_argument("target", help="what it changes: obj:<name>, door:<name>, schedule:<name>, wall:<level>[/<index>]")
+    p.add_argument("target", help="what it changes: obj:<name>, door:<name>, elevator:<name>, stair:<name>, schedule:<name>, wall:<level>[/<index>]")
     p.add_argument("-p", "--param", type=_param, action="append", default=[], metavar="KEY=VALUE", help="an edit param, VALUE read as YAML, KEY dotted for nesting (satisfies.thirst=80); repeatable")
     p.add_argument("--scenario", default=None, help="the scenario whose objects join the graph of an unedited world (default: world objects only)")
     p.add_argument("--seed", type=int, default=None, help="seed of the point drawn for an object posed at a zone name (default 0, or the seed an edited world was built with)")
@@ -305,6 +305,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--worlds", type=Path, default=None, help="worlds root to read (default: the ARENA_WORLD_PATH roots, then $ARENA_DIR/arena_simulation_setup/worlds, then the resolvers)")
     p.add_argument("--write", action="store_true", help="write the scenario (default: print it)")
     p.add_argument("--force", action="store_true", help="replace a scenario of that name that was not generated")
+    p.add_argument("--costmap", action="store_true", help="also stamp furniture footprints, locked doors and gated connectors into map/<level>.png")
     p.set_defaults(fn=_cmd_read)
 
     p = verbs.add_parser(

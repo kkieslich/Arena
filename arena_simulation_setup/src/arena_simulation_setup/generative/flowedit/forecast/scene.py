@@ -20,7 +20,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .maps import FlowGrid
-from .model import Demand, Need, Person, Scene
+from .model import ConnectorLink, Demand, Need, Person, Scene
 
 if TYPE_CHECKING:
     import numpy as np
@@ -100,21 +100,98 @@ def _free(grid: FlowGrid, floor: Floor) -> np.ndarray:
     return best >= CLEAR_M
 
 
+def _has_connectors(site: Site) -> bool:
+    return any(ref.startswith(("stair:", "elevator:")) for ref in site.graph.entities)
+
+
 def _close_locked(free: np.ndarray, grid: FlowGrid, site: Site, floor: Floor, notes: list[str]) -> np.ndarray:
-    """`free` with every door the graph gates as locked closed across its span."""
+    """`free` with every locked door and gated vertical connector closed across its span or footprint."""
     import shapely
 
-    locked = {str(f.subject).partition(":")[2] for f in site.graph.facts if f.verb == "gated" and f.object is True}
-    if not locked:
+    from .. import read as R
+
+    locked_doors = {str(f.subject).partition(":")[2] for f in site.graph.facts if f.verb == "gated" and f.object is True and str(f.subject).startswith("door:")}
+    gated_connectors = {str(f.subject) for f in site.graph.facts if f.verb == "gated" and f.object is True and str(f.subject).startswith(("stair:", "elevator:"))}
+    if not locked_doors and not gated_connectors and not _has_connectors(site):
         return free
     xs, ys = grid.centres(NAV_SUB)
-    level = site.world.levels.get(floor.level_id)
+    level = floor.compacted if floor.compacted is not None else site.world.levels.get(floor.level_id)
     for door in level.doors if level is not None else []:
-        if door.name in locked:
+        if door.name in locked_doors:
             band = shapely.LineString([(door.start.x + floor.origin[0], door.start.y + floor.origin[1]), (door.end.x + floor.origin[0], door.end.y + floor.origin[1])]).buffer(_DOOR_BAND_M)
             free = free & ~shapely.contains_xy(band, xs, ys)
             notes.append(f"door:{door.name}: locked, closed to everyone")
+    if _has_connectors(site):
+        partners: dict[str, set[str]] = {}
+        for f in site.graph.facts:
+            if f.verb == "connects_floor":
+                partners.setdefault(f.subject, set()).add(str(f.object))
+                partners.setdefault(str(f.object), set()).add(f.subject)
+        for z in R.connector_zones(site):
+            name = str(z["name"])
+            ref = f"elevator:{name}" if f"elevator:{name}" in site.graph.entities else f"stair:{name}"
+            shut = ref in gated_connectors or bool(partners.get(ref, set()) & gated_connectors) or (not z.get("open", True) and z.get("kind") != "escalator")
+            if not shut:
+                continue
+            pts = [(float(p["x"]), float(p["y"])) for p in z.get("footprint") or []]
+            if len(pts) >= 3:
+                shape = shapely.Polygon(pts).buffer(0.1)
+            else:
+                ex, ey = float(z["entry"]["x"]), float(z["entry"]["y"])
+                shape = shapely.Point(ex, ey).buffer(_DOOR_BAND_M)
+            free = free & ~shapely.contains_xy(shape, xs, ys)
+            notes.append(f"{ref}: gated, closed to everyone")
     return free
+
+
+def _connector_links(site: Site, grid: FlowGrid) -> tuple[ConnectorLink, ...]:
+    """Open directed vertical-connector rides of `site` for shortest-path forecasting, empty when `site` has none."""
+    if not _has_connectors(site):
+        return ()
+    import shapely
+
+    from .. import read as R
+    from ..links import floor_links
+    from ..walkway import LINK_SPEED_MPS, LINK_STEP_M, STAIR_SPEED_MPS
+
+    czones = R.connector_zones(site)
+    if not czones:
+        return ()
+    stairs = [z for z in czones if z.get("kind") in ("stairs", "escalator")]
+    others = [z for z in czones if z.get("kind") not in ("stairs", "escalator")]
+    composed_stairs = floor_links(stairs, lambda p: bool(grid.in_rooms(p[0], p[1])) or (grid.rooms is not None and float(shapely.distance(grid.rooms, shapely.Point(p))) <= 1.5)) if stairs else []
+    zones = [*others, *composed_stairs]
+    by_name = {str(z["name"]): z for z in czones}
+    by_name.update({str(z["name"]): z for z in zones})
+
+    def point(p: Mapping[str, Any]) -> tuple[float, float]:
+        return (float(p["x"]), float(p["y"]))
+
+    def run_m(z: Mapping[str, Any]) -> float:
+        return math.dist(point(z["entry"]), point(z["hold"])) if z.get("hold") else LINK_STEP_M / 2.0
+
+    out: list[ConnectorLink] = []
+    for z in zones:
+        if not z.get("open", True):
+            continue
+        for dest in z.get("destinations") or []:
+            far = by_name.get(str(dest))
+            if far is None or not far.get("open", True):
+                continue
+            belt = abs(float(z.get("belt") or 0.0))
+            base_speed = LINK_SPEED_MPS if z.get("kind") == "elevator" else STAIR_SPEED_MPS
+            speed = belt if belt > 0.0 else base_speed
+            seconds = (run_m(z) + run_m(far)) / speed + max(0.0, float(z.get("delay") or 0.0))
+            out.append(
+                ConnectorLink(
+                    name=f"{z['name']}>{dest}",
+                    entry=point(z["entry"]),
+                    exit=point(far["entry"]),
+                    cost_m=round(seconds * LINK_SPEED_MPS, 3),
+                    seconds=round(seconds, 3),
+                )
+            )
+    return tuple(out)
 
 
 def _facing(site: Site, model: str, yaw: float) -> float:
@@ -132,7 +209,8 @@ def demands(site: Site, graph: Graph, floor: Floor, settings: Mapping[str, Any],
     from .. import read as R
     from .. import settings as S
 
-    plans = R.plan_needs(graph, settings, floor.level_id, notes)
+    floors: str | set[str] = R.reachable_floors(graph, floor.level_id) if floor.compacted is not None else floor.level_id
+    plans = R.plan_needs(graph, settings, floors, notes)
     origins = R._origins(site.root, site.world)
     out, needs = [], {}
     for need, plan in plans.items():
@@ -166,10 +244,11 @@ def scene_of(site: Site, settings: Mapping[str, Any], duration: float, *, grid: 
     graph = R.read_graph(site.graph)
     floor = R._floor(site.root, site.world, graph)
     free = _close_locked(_free(grid, floor), grid, site, floor, notes)
+    links = _connector_links(site, grid)
     found, needs = demands(site, graph, floor, settings, notes)
     if settings.get("entrances", {}).get("rate"):
         notes.append("entrances: visitors through exterior doors are not forecast yet, only the placed people")
-    return Scene(grid=grid, free=free, sub=NAV_SUB, people=people, demands=found, needs=needs, duration=float(duration), stand=float(settings["idle"]["stand"]["mean"]), name=site.name, notes=notes)
+    return Scene(grid=grid, free=free, sub=NAV_SUB, people=people, demands=found, needs=needs, duration=float(duration), stand=float(settings["idle"]["stand"]["mean"]), name=site.name, notes=notes, links=links)
 
 
 __all__ = ["CLEAR_M", "CROWD_SEEDS", "NAV_SUB", "base_people", "demands", "scene_of"]

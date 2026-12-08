@@ -230,9 +230,13 @@ class Walks:
         by_name = {str(z.get("name")): z for z in links}
         edges = []
         for z in links:
+            if not z.get("open", True):
+                continue
             for dest in z.get("destinations") or []:
                 if dest not in by_name:
                     raise ValueError(f"link {z.get('name')!r} leads to {dest!r}, which is no link")
+                if not by_name[dest].get("open", True):
+                    continue
                 a = (float(z["entry"]["x"]), float(z["entry"]["y"]))
                 b = (float(by_name[dest]["entry"]["x"]), float(by_name[dest]["entry"]["y"]))
                 (da, ia), (db, ib) = floor.tree.query(a), floor.tree.query(b)

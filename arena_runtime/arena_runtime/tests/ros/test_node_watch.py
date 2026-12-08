@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import signal
 import subprocess
@@ -17,6 +18,7 @@ import pytest
 
 NS = "/node_watch_probe"
 TIMEOUT = 1.0
+_ns_seq = itertools.count()
 _CHILD = """
 import rclpy, sys
 rclpy.init()
@@ -191,6 +193,9 @@ def _with_pinger(scenario: typing.Callable[[typing.Any, dict[str, subprocess.Pop
     from arena_runtime.env.side_executor import SideExecutor
 
     async def run() -> None:
+        global NS
+        prev_ns = NS
+        NS = f"/node_watch_probe_{os.getpid()}_{next(_ns_seq)}"
         node = AsyncNode("node_watch_host", namespace=NS)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
@@ -207,6 +212,7 @@ def _with_pinger(scenario: typing.Callable[[typing.Any, dict[str, subprocess.Pop
                 side_executor.shutdown()
             executor.shutdown()
             node.destroy_node()
+            NS = prev_ns
 
     asyncio.run(run())
 
@@ -386,7 +392,7 @@ def test_a_lifecycle_node_that_never_went_active_is_not_tracked(rclpy_context: o
 def test_moveit_helper_nodes_cost_a_round_no_timeout(rclpy_context: object) -> None:
     from arena_runtime.env.node_watch import NodePinger
 
-    root = "/node_watch_moveit"
+    root = f"/node_watch_moveit_{os.getpid()}_{next(_ns_seq)}"
     silent = {f"{root}/moveit/get_parameters", f"{root}/moveit_2800241937/get_parameters"}
 
     async def scenario(pinger: typing.Any, children: dict[str, subprocess.Popen]) -> None:
@@ -498,7 +504,7 @@ def test_the_watchdog_pings_at_most_once_a_period(rclpy_context: object) -> None
     from arena_runtime.env.node_watch import NodePinger
 
     async def scenario(pinger: typing.Any, children: dict[str, subprocess.Popen]) -> None:
-        stub = _episode_stub(NodePinger(pinger._node, "/node_watch_empty", 3), auto_reset=False, period=30.0)
+        stub = _episode_stub(NodePinger(pinger._node, f"/node_watch_empty_{os.getpid()}_{next(_ns_seq)}", 3), auto_reset=False, period=30.0)
         stub._episodes.pending_outcomes[stub._episodes.current.episode_id] = asyncio.get_running_loop().create_future()
         stub._watch_nodes()
         first = stub._node_watch_task
