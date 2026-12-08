@@ -363,30 +363,27 @@ class WorldManagerROS(MapServerHandler, WorldManager):
 
     def _realizer_offset(self) -> tuple[float, float]:
         realizer = getattr(self.node, '_realizer', None)
-        get_cfg = getattr(realizer, 'get_config', None)
-        if callable(get_cfg):
-            cfg = get_cfg()
+        if isinstance(realizer, Realizer):
+            cfg = realizer.get_config()
             return float(cfg.x), float(cfg.y)
         ref = getattr(self.node, '_reference', None)
-        if ref is not None:
+        if isinstance(ref, tuple) and len(ref) >= 2:
             return float(ref[0]), float(ref[1])
         return 0.0, 0.0
 
     def _unshifted_static_polygons(self) -> dict[str, shapely.Polygon]:
         env_mgr = getattr(self, '_environment_manager', None)
-        static_polygons = getattr(env_mgr, 'static_polygons', None)
-        if not isinstance(static_polygons, dict):
+        if not isinstance(env_mgr, EnvironmentManager):
             return {}
         ox, oy = self._realizer_offset()
-        return {name: shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for name, poly in static_polygons.items() if not poly.is_empty}
+        return {name: shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for name, poly in env_mgr.static_polygons.items() if not poly.is_empty}
 
     def _unshifted_overridden_world_polygons(self) -> list[shapely.Polygon]:
         env_mgr = getattr(self, '_environment_manager', None)
-        overridden_fn = getattr(env_mgr, 'overridden_world_polygons', None)
-        if not callable(overridden_fn):
+        if not isinstance(env_mgr, EnvironmentManager):
             return []
         ox, oy = self._realizer_offset()
-        return [shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for poly in overridden_fn() if not poly.is_empty]
+        return [shapely.affinity.translate(poly, xoff=-ox, yoff=-oy) for poly in env_mgr.overridden_world_polygons() if not poly.is_empty]
 
     def _disk_needs_static_overlay(self) -> bool:
         env_mgr = getattr(self, '_environment_manager', None)
