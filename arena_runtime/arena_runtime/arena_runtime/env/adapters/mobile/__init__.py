@@ -47,11 +47,11 @@ class MobileAdapter(Adapter):
         self._trail_timer = self.rm.node.wall_timer(_TRAIL_SAMPLE_S, self._extend_trail)
         self.rm.watch(self._restart_trail)
         self._collision: CollisionTrackerNode | None = None
-        mobile = self.rm.robot.model.resolve_sync().caps.mobile
+        mobile = self.rm.caps.mobile
         polys = mobile.polygons_dict
         footprint = mobile.footprint
         if footprint is None:
-            self.rm.node.get_logger().warning(f'{self.rm.namespace}: caps/mobile.yaml has no footprint, collisions are not tracked')
+            self.rm.node.get_logger().warning(f'{self.rm.namespace}: the URDF has no ground collision outline and no footprint is set, collisions are not tracked')
         if not polys and footprint is None:
             return
         self._collision = CollisionTrackerNode(self.rm, polys or {}, footprint=footprint)

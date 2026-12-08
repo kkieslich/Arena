@@ -31,7 +31,7 @@ rcl_interfaces/Parameter[] params
 rcl_interfaces/Parameter[] human_params
 # JSON list of {op, p, q, text} episode conditions, empty when none
 string conditions
-# JSON robot name -> {phases, conditions, map_poses, goal_inputs, instructions}
+# JSON robot name -> {phases, conditions, map_poses, goal_inputs, instructions, tasks}
 string phases
 # How the env ran, one key per window and measure, seconds as text: <window>_executor_lag_peak_s (how late the env
 # executor's 1 s watchdog timer came at most) and <window>_loop_lag_peak_s (the same for the event loop's 0.5 s beat).
@@ -41,3 +41,5 @@ string phases
 # effort). A lag counts in the window its late firing came in. The terminal record also carries
 # episode_render_ticks_coalesced and episode_relay_ticks_coalesced: rate ticks the crowd loops coalesced under lag (a count).
 diagnostic_msgs/KeyValue[] health
+# JSON list of {task, kind, robot, t, detail} task events in report order, empty list when none
+string tasks

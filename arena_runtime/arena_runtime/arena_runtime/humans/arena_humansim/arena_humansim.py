@@ -109,6 +109,7 @@ from geometry_msgs.msg import (
     Point32,
     Vector3,
 )
+from geometry_msgs.msg import Pose as PoseMsg
 from geometry_msgs.msg import (
     Pose2D as Pose2DMsg,
 )
@@ -152,6 +153,10 @@ REGION_CALL_ATTEMPTS = 3
 
 _QUEUE_FRONT_OFFSET = 0.7
 TELEPORT_JUMP_M = 2.0
+RENDER_LAG_FRAMES = 2
+THIN_WALL_M = 0.1
+BODY_HEIGHT_M = 2.0
+STAIRS_QUEUE_M = 0.8
 _QUEUE_STEP = 0.8
 
 
@@ -521,6 +526,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         self._gesture_config: str = "enabled"
 
         self._agents_lock: asyncio.Lock = asyncio.Lock()
+        self._older_agent_states: AgentFrameMsg | None = None
         self._prev_agent_states: AgentFrameMsg | None = None
         self._curr_agent_states: AgentFrameMsg | None = None
         self._engine_stamp_ns: int | None = None
@@ -562,6 +568,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         self._mech_walls_desired: dict[str, list[Segment] | None] = {}
         self._mech_walls_applied: dict[str, list[str]] = {}
         self._mech_objects: dict[str, list[str]] = {}
+        self._wall_pieces: dict[str, list[str]] = {}
         self._mech_walls_syncing = False
 
         # Publish robot poses on world_state topic (consumed by arena_humansim)
@@ -710,13 +717,14 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         return {object_id: seats for object_id, seats in self._held_seats.items() if object_id in self._seat_slots}
 
     def _agent_states_callback(self, msg: AgentFrameMsg):
-        """Cache prev/curr snapshots from arena_humansim for local interpolation, a frame repeating curr's stamp only republishes the roster; drop a frame the engine sent before the
+        """Cache the three newest snapshots from arena_humansim for local interpolation, a frame repeating curr's stamp only republishes the roster; drop a frame the engine sent before the
         last reset that removed every agent, which would put the old episode's walkers back."""
         stamp_ns = msg.header.stamp.sec * int(1e9) + msg.header.stamp.nanosec
         if self._removed_at_ns is not None and stamp_ns <= self._removed_at_ns:
             return
         curr = self._curr_agent_states
         if curr is None or msg.header.stamp != curr.header.stamp:
+            self._older_agent_states = self._prev_agent_states
             self._prev_agent_states = curr
             self._curr_agent_states = msg
             self._engine_stamp_ns = stamp_ns
@@ -849,15 +857,13 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self._viz_config = cfg
 
     def _render_ns(self, now_ns: int) -> int:
-        """Sim time shown to receivers: one engine frame behind now, at most one engine dt, so it falls between the two newest frames."""
-        curr, prev = self._curr_agent_states, self._prev_agent_states
-        if curr is None or prev is None:
+        """Sim time shown to receivers: a constant RENDER_LAG_FRAMES engine dt behind now, so it advances with the clock and stays inside the buffered frames while the next one is in flight."""
+        if self._curr_agent_states is None or self._prev_agent_states is None:
             return now_ns
-        frame_ns = (curr.header.stamp.sec - prev.header.stamp.sec) * int(1e9) + curr.header.stamp.nanosec - prev.header.stamp.nanosec
-        return now_ns - min(max(frame_ns, 0), self._engine_dt_ns)
+        return now_ns - RENDER_LAG_FRAMES * self._engine_dt_ns
 
     async def _publish_interpolated(self) -> None:
-        """Interpolate one engine frame behind the current sim time and publish the roster.
+        """Interpolate the buffered engine frames at the render time and publish the roster.
 
         Without the skeleton a render of the inputs and render time the last one had is skipped: the roster would come out
         the same but for the animation, which it does not carry (`_render_inputs`).
@@ -889,7 +895,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         if self._rests or self._tilted or len(self._possession):
             return None
         cfg = self._realizer.get_config()
-        replaced = (self._curr_agent_states, self._prev_agent_states, self._agent_gestures, self._agent_types, self._agent_sources, self._seat_holds, self._known_stairs)
+        replaced = (self._curr_agent_states, self._prev_agent_states, self._older_agent_states, self._agent_gestures, self._agent_types, self._agent_sources, self._seat_holds, self._known_stairs)
         in_place = (
             render_ns,
             self._engine_stamp_ns,
@@ -903,7 +909,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         return replaced, in_place
 
     def _interpolate_agent_states(self, now_ns: int) -> AgentFrameMsg | None:
-        """Lerp between prev and curr agent states at the given timestamp, an empty frame at the engine's latest stamp once its agents are removed."""
+        """Lerp between the two buffered agent states around the given timestamp, an empty frame at the engine's latest stamp once its agents are removed."""
         curr = self._curr_agent_states
         if curr is None:
             if self._engine_stamp_ns is None:
@@ -915,6 +921,9 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         prev = self._prev_agent_states
         if prev is None:
             return curr
+        older = self._older_agent_states
+        if older is not None and now_ns < prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec:
+            prev, curr = older, prev
 
         prev_ns = prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec
         curr_ns = curr.header.stamp.sec * int(1e9) + curr.header.stamp.nanosec
@@ -1158,7 +1167,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
                     name="peds",
                     topic=str(self._namespace("arena_peds")),
                     type="arena_people_msgs/msg/Pedestrians",
-                    period_s=2 * engine_dt,
+                    period_s=(RENDER_LAG_FRAMES + 1) * engine_dt,
                     hard=True,
                 ),
             ]
@@ -2016,6 +2025,13 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             return None
         return parsed.agent_type, agent_type_stimuli(definition)
 
+    def _on_ped_moved(self, name: str, pose: PoseMsg) -> None:
+        self._ped_orientations[name] = pose.orientation
+        self._in_background(self._teleport_moved(name, pose.position.x, pose.position.y))
+
+    async def _teleport_moved(self, name: str, x: float, y: float) -> None:
+        await self.pedestrian_teleport({name: (x, y)})
+
     async def pedestrian_teleport(self, destinations: Mapping[str, tuple[float, float]]) -> bool:
         """Teleport pedestrians by published name to (x, y) in the engine, keeping their facing."""
         if not destinations:
@@ -2218,6 +2234,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self._agent_names.clear()
             self._teleport_stamps.clear()
             self._ped_model_uris.clear()
+            self._older_agent_states = None
             self._prev_agent_states = None
             self._curr_agent_states = None
             self._agent_gestures = {}
@@ -2270,11 +2287,15 @@ class ArenaHumanSimulator(BaseHumanSimulator):
 
         request = AddWalls.Request()
         for name, wall in walls.items():
-            request.names.append(name)  # pyright: ignore[reportAttributeAccessIssue]
-            sx, sy = self._to_engine(wall.start.x, wall.start.y)
-            ex, ey = self._to_engine(wall.end.x, wall.end.y)
-            request.starts.append(Point32(x=sx, y=sy, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
-            request.ends.append(Point32(x=ex, y=ey, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
+            pieces = await _footprint(wall)
+            names = [name] if len(pieces) == 1 else [f"{name}/{index}" for index in range(len(pieces))]
+            self._wall_pieces[name] = names
+            for piece_name, (start, end) in zip(names, pieces, strict=True):
+                request.names.append(piece_name)  # pyright: ignore[reportAttributeAccessIssue]
+                sx, sy = self._to_engine(*start)
+                ex, ey = self._to_engine(*end)
+                request.starts.append(Point32(x=sx, y=sy, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
+                request.ends.append(Point32(x=ex, y=ey, z=0.0))  # pyright: ignore[reportAttributeAccessIssue]
 
         try:
             response = await self._add_walls_client.call_timeout(request)
@@ -2295,7 +2316,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             return True
 
         request = RemoveWalls.Request()
-        request.names = list(names)
+        request.names = [piece for name in names for piece in self._wall_pieces.pop(name, [name])]
 
         try:
             response = await self._remove_walls_client.call_timeout(request)
@@ -2497,3 +2518,16 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self._logger.warning(f"RemoveWorldObjects call failed: {e}")
             return False
         return response is not None and response.success
+
+
+async def _footprint(wall: Wall) -> list[Segment]:
+    """The wall as the engine walks around it: its center line when thin, else the outline of its thickest body-height layer."""
+    segments, _ = await wall.assets()
+    width = max((segment.width for segment in segments if segment.start.z - wall.start.z < BODY_HEIGHT_M), default=0.0)
+    dx, dy = wall.end.x - wall.start.x, wall.end.y - wall.start.y
+    length = math.hypot(dx, dy)
+    if width <= THIN_WALL_M or length == 0.0:
+        return [((wall.start.x, wall.start.y), (wall.end.x, wall.end.y))]
+    nx, ny = -dy / length * width / 2.0, dx / length * width / 2.0
+    corners = [(wall.start.x + nx, wall.start.y + ny), (wall.end.x + nx, wall.end.y + ny), (wall.end.x - nx, wall.end.y - ny), (wall.start.x - nx, wall.start.y - ny)]
+    return [(corners[index], corners[(index + 1) % 4]) for index in range(4)]

@@ -447,7 +447,7 @@ def generate_launch_description() -> launch.LaunchDescription:
             parameters=[
                 {
                     "use_sim_time": True,
-                    **forwarded(context, (HumanParams.ROBOTS_VISIBLE, HumanParams.SKELETON, HumanParams.CHECK, HumanParams.CHECK_MODELS)),
+                    **forwarded(context, (HumanParams.ROBOTS_VISIBLE, HumanParams.SKELETON, HumanParams.CHECK, HumanParams.CHECK_MODELS, NodeParams.OPTIM)),
                     "sim": arena_sim,
                     "human": human_val,
                     "acoustics": acoustics_val,

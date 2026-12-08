@@ -251,19 +251,20 @@ def test_the_battery_capacity_is_the_episodes_override_else_the_power_profiles()
     manager = _manager_in_env(0, "jackal")
     manager._capacity_pub = SimpleNamespace(publish=lambda msg: None)
     asked: list[object] = []
-    manager._config = SimpleNamespace(power_profile=lambda parts: asked.append(parts) or {"battery_capacity_wh": 270.0, "static_power_w": 42.2})
-    manager._robot = SimpleNamespace(name="jackal", resolved_request={"lidar": []})
+    caps = SimpleNamespace(parts={"lidar": []})
+    manager._config = SimpleNamespace(power_profile=lambda c: asked.append(c) or {"battery_capacity_wh": 270.0, "static_power_w": 42.2})
+    manager._caps = caps
     assert manager.battery_capacity_wh == 270.0
     manager.publish_battery_capacity(36.0)
     assert manager.battery_capacity_wh == 36.0
     manager.publish_battery_capacity(0.0)
     assert manager.battery_capacity_wh == 270.0
     assert manager.power_profile == {"battery_capacity_wh": 270.0, "static_power_w": 42.2}
-    assert asked == [{"lidar": []}]
+    assert asked == [caps]
 
     unpowered = _manager_in_env(0, "dingo")
-    unpowered._config = SimpleNamespace(power_profile=lambda parts: None)
-    unpowered._robot = SimpleNamespace(name="dingo", resolved_request={})
+    unpowered._config = SimpleNamespace(power_profile=lambda c: None)
+    unpowered._caps = SimpleNamespace(parts={})
     assert unpowered.power_profile is None
     assert unpowered.battery_capacity_wh is None
 

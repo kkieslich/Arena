@@ -56,6 +56,9 @@ class FakeTask:
     async def reset_obstacles(self, plan: ResetPlan, record: EpisodeRecord) -> None:
         del plan, record
 
+    async def fleet_for(self, record: EpisodeRecord, params: Mapping[str, str]) -> None:
+        del record, params
+
     async def tick(self, ended: Mapping[str, PhaseState], assigned: Collection[str]) -> None:
         self.ticks.append((dict(ended), set(assigned)))
 
@@ -158,7 +161,7 @@ async def arena_on_dummy(on_taken: Callable[[str], object] | None = None) -> Asy
     loop = asyncio.get_running_loop()
     executor = create_executor()
     arena = ArenaRuntimeNode()
-    declare(arena, RuntimeParams.PHYSICS_DT).value = 0.02
+    declare(arena, RuntimeParams.DT).value = 0.02
     declare(arena, RuntimeParams.HEARTBEAT_TIMEOUT).value = 600.0
     executor.add_node(arena)
     spin = loop.run_in_executor(None, executor.spin)

@@ -52,6 +52,36 @@ def _prune_dead_ament_prefixes() -> None:
         os.environ['AMENT_PREFIX_PATH'] = os.pathsep.join(kept)
 
 
+_VGLRUN = '/opt/VirtualGL/bin/vglrun'
+_GLXINFO = '/opt/VirtualGL/bin/glxinfo'
+_VGL = [_VGLRUN, '-d', 'egl']
+_SOFTWARE_RENDERERS = ('llvmpipe', 'softpipe', 'swrast')
+
+
+def _renderer(prefix: list[str]) -> str:
+    """GL renderer string the display gives a window, empty when GL fails."""
+    try:
+        out = subprocess.run([*prefix, _GLXINFO, '-B'], capture_output=True, text=True, timeout=20, check=False).stdout
+    except subprocess.TimeoutExpired:
+        return ''
+    match = re.search(r'OpenGL renderer string: (.*)', out)
+    return match.group(1) if match else ''
+
+
+def _software(renderer: str) -> bool:
+    return any(name in renderer for name in _SOFTWARE_RENDERERS)
+
+
+def _gpu_renderer() -> str:
+    """GPU renderer VirtualGL gives the GUI when the display renders GL in software, else empty."""
+    if not os.environ.get('DISPLAY') or not os.path.exists(_VGLRUN):
+        return ''
+    if not _software(_renderer([])):
+        return ''
+    renderer = _renderer(_VGL)
+    return '' if _software(renderer) else renderer
+
+
 def _select_render_engine() -> str:
     """ogre2 renders PBR materials but needs a real GL device; ogre1 is the software-safe fallback.
     Forced-software GL (LIBGL_ALWAYS_SOFTWARE) segfaults ogre2's GL3Plus backend, so it pins ogre1."""
@@ -179,16 +209,12 @@ def generate_launch_description():
         else_value=desired_world,
     )
 
-    def _inject_ped_skeleton_plugin(world_sdf_path: str, enabled: bool) -> str:
-        """Return a patched world SDF path with PedSkeletonPlugin injected.
+    def _inject_world_plugins(world_sdf_path: str, enabled: bool) -> str:
+        """Return a patched world SDF path with CarryWeld and, when enabled, PedSkeletonPlugin injected.
 
-        Parses the world SDF, appends the plugin element to the <world> element,
-        writes a temp file, and returns its path. When disabled, returns the
-        original path unchanged.
+        Parses the world SDF, appends the plugin elements to the <world> element,
+        writes a temp file, and returns its path.
         """
-        if not enabled:
-            return world_sdf_path
-
         try:
             tree = ET.parse(world_sdf_path)
             root = tree.getroot()
@@ -196,12 +222,16 @@ def generate_launch_description():
             if world_el is None:
                 return world_sdf_path
 
-            plugin_el = ET.SubElement(world_el, 'plugin')
-            plugin_el.set('filename', 'PedSkeletonPlugin')
-            plugin_el.set('name', 'arena_gz_plugins::PedSkeletonPlugin')
-            enabled_el = ET.SubElement(plugin_el, 'enabled')
-            enabled_el.text = 'true'
-            ET.SubElement(plugin_el, 'topic_suffix').text = '/sim_peds'
+            carry_el = ET.SubElement(world_el, 'plugin')
+            carry_el.set('filename', 'CarryWeld')
+            carry_el.set('name', 'arena_gz_plugins::CarryWeld')
+            if enabled:
+                plugin_el = ET.SubElement(world_el, 'plugin')
+                plugin_el.set('filename', 'PedSkeletonPlugin')
+                plugin_el.set('name', 'arena_gz_plugins::PedSkeletonPlugin')
+                enabled_el = ET.SubElement(plugin_el, 'enabled')
+                enabled_el.text = 'true'
+                ET.SubElement(plugin_el, 'topic_suffix').text = '/sim_peds'
 
             tmp = tempfile.NamedTemporaryFile(
                 mode='wb', suffix='.sdf', delete=False,
@@ -213,7 +243,7 @@ def generate_launch_description():
 
         except Exception as exc:
             # Non-fatal: fall back to original world without the plugin.
-            print(f'[gazebo.launch] PedSkeletonPlugin injection failed: {exc}', file=sys.stderr)
+            print(f'[gazebo.launch] world plugin injection failed: {exc}', file=sys.stderr)
             return world_sdf_path
 
     def _world_declares_lights(world_name: str, lighting: str) -> bool:
@@ -285,15 +315,18 @@ def generate_launch_description():
         skeleton_on = skeleton_val.lower() not in ('false', '0')
         if _world_declares_lights(context.perform_substitution(world.substitution), context.launch_configurations.get('world.lighting', 'authored') or 'authored'):
             resolved_world = _darken_scene(resolved_world)
-        resolved_world = _inject_ped_skeleton_plugin(resolved_world, skeleton_on)
+        resolved_world = _inject_world_plugins(resolved_world, skeleton_on)
         engine = _select_render_engine()
         gz_args = resolved_world + f" -r --render-engine {engine}"
+        gpu = ''
         if headless_val.lower() in ("true", "1"):
             gz_args += " -s"
             if engine == "ogre2":
                 gz_args += " --headless-rendering"
         else:
             gz_args += f" --gui-config {_render_gui_config(engine, context.perform_substitution(viewport_resolution.substitution))}"
+            if engine == "ogre2":
+                gpu = _gpu_renderer()
         gz_launch_path = os.path.join(get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py')
         gz_launch_spec = importlib.util.spec_from_file_location('ros_gz_sim_gz_sim_launch', gz_launch_path)
         if gz_launch_spec is None or gz_launch_spec.loader is None:
@@ -311,12 +344,16 @@ def generate_launch_description():
         if gz_bin is None:
             raise RuntimeError("gz not found on PATH")
         gz_server = ExecuteProcess(
-            cmd=['ruby', gz_bin, 'sim', *shlex.split(gz_args), '--force-version', '8'],
+            cmd=[*(_VGL if gpu else []), 'ruby', gz_bin, 'sim', *shlex.split(gz_args), '--force-version', '8'],
             name='gazebo',
             output='screen',
             additional_env=gz_env,
         )
-        return [LogInfo(msg=f"gazebo render engine: {engine} (ogre2 = PBR/textures, needs GPU)"), gz_server]
+        return [
+            LogInfo(msg=f"gazebo render engine: {engine} (ogre2 = PBR/textures, needs GPU)"),
+            *([LogInfo(msg=f"display renders GL in software, gazebo goes through VirtualGL on {gpu}")] if gpu else []),
+            gz_server,
+        ]
 
     gazebo = OpaqueFunction(function=_launch_gazebo)
 

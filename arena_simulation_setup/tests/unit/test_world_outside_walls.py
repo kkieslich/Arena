@@ -13,7 +13,7 @@ pytest.importorskip("shapely")
 WORLDS = Path(__file__).resolve().parents[2] / "worlds"
 #: scenes whose outside is open other than at their doors (outdoor scenes, a level drawn without outer walls) and
 #: hospital_2's 2.4 m2 pocket behind a gap in its outer wall: their doors stay open to the crowd
-OPEN = {"map_empty", "mechanisms_elevator", "mechanisms_regimes", "three_storied_residential", "hospital_2"}
+OPEN = {"backyard_b", "map_empty", "mechanisms_elevator", "mechanisms_regimes", "three_storied_residential", "hospital_2"}
 FLOWEDIT = ("food_court", "hallway_clinic", "hallway_lab", "hallway_office", "hallway_school", "hospital_1", "library", "office_1", "office_open_plan", "reception", "station_hall", "waiting_hall_clinic")
 
 

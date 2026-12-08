@@ -265,7 +265,7 @@ via `/arena/spawn_env`.
 | `human.skeleton` | `true` | `false` = `arena_peds` carries no joint states or body poses and `animation_states` is not published: no pedestrian skeleton for renderers, rviz (`hri_producer` falls back to its own gait) or a recording. The animation still runs, so poses, resting and tilted peds, motion and everything the simulator, the robots and the task layer see stay the same. For headless runs whose recordings keep no skeletons; it removes most of the env node's per-pedestrian cost in big crowds (no body math, a roster a tenth the size, no re-render of an unchanged engine frame). |
 | `human.check` | `true` | `false` = the `arena` human backend lets an episode start whose scenario fails its check (a model that does not resolve, a point or room the crowd cannot reach); on by default, such an episode fails naming every finding. |
 | `human.check.models` | `fail` | `warn` = models that do not resolve are logged once per model (with the bucket's answer) instead of failing the episode; the point findings still fail it. |
-| `humansim.<arg>` | engine default | Any launch arg of the `arena` human backend. The prefix is stripped and the arg is forwarded to [arena_humansim.launch.py](../humansim/arena_humansim/launch/arena_humansim.launch.py), e.g. `humansim.local_planner:=orca`, `humansim.local_planner.relaxation_time:=0.7` or `humansim.global_planner.resolution:=0.1` (finer planning grid, opens 1 m doors to pedestrians). The same keys work per episode as `QueueEpisode.human_params`. `mode`, `use_sim_time`, `rviz`, and `namespace` are pinned. |
+| `humansim.<arg>` | engine default | Any launch arg of the `arena` human backend. The prefix is stripped and the arg is forwarded to [arena_humansim.launch.py](../humansim/arena_humansim/launch/arena_humansim.launch.py), e.g. `humansim.local_planner:=orca`, `humansim.local_planner.relaxation_time:=0.7` or `humansim.global_planner.resolution:=0.1` (finer planning grid, opens 1 m doors to pedestrians), or `humansim.local_planner_params:='{"kind_gains": {"human_robot": {"strength_scale": 0.75, "range_scale": 0.65}}}'` (half the default human-robot SFM gains, written as `humansim.local_planner_params: '{"kind_gains": ...}'` in a contest entry). The same keys work per episode as `QueueEpisode.human_params`, except `local_planner_params`, which is fixed at node start. `mode`, `use_sim_time`, `rviz`, and `namespace` are pinned. |
 | `humansim.markers` | `1` | Debug marker level of the `arena` human backend: `0` = off (also hides its rviz panels), `1` = agent bodies, headings and infrastructure, `2` = adds goals, paths, waypoints, vision cones and force vectors. Lower it to cut per-tick marker cost in crowded scenarios. |
 | `viz.view` | `map` | Camera view in rviz: `map` (TopDownOrtho), `robot` (Orbit on robot base), `robot3p` (ThirdPersonFollower on robot base). |
 | `viz.viewport.resolution` | panel size | Size of the rviz viewport capture, `WxH`, independent of the window. Empty renders at the render panel size. |
@@ -353,6 +353,7 @@ arena robot jackal mobile:=manual        # per-instance adapter selection
 arena robot jackal count:=2              # two jackals
 arena robot rm jackal_0                  # despawn by name
 arena robot ls                           # list the current fleet
+arena robot paths 'jackal[top=arm/ur5e]' # list the cap override paths of an entry
 ```
 
 `<key>:=<value>` tokens describe the robot and are forwarded to the spawn
@@ -360,6 +361,16 @@ service: `name` sets the instance name, `count` spawns that many, and every
 other key reaches `Robot.parse` (e.g. `mobile:=`, `arm:=`). `--flags` control
 the command. Target an env with `--env <id>` or `--ns <ns>` (required when more
 than one env is running); `arena robot ls --all` lists every env.
+
+`arena robot paths <entry>` needs no ROS network and no running env. It prints one
+row per cap override path of a `robot:=` entry (a model, or `<model>[...]` with its
+parts and overrides applied): `<path>`, a kind (`value`, `list`, `map`, or `unset`
+for a typed field or adapter block the cap file leaves out) and the effective value
+(`-` when unset). Paths of a part placed through assembly.yaml end in `brackets of
+<mount>: <relative>`, the relative path is what goes inside that part's bracket
+(`top=arm/ur5e[stall_time=2.0]`). Quote the entry, `[` is a shell glob class. An
+unknown model lists the models and exits 1, an invalid override prints the entry
+form and exits 1, the bare verb lists the models and exits 2.
 
 Spawns and despawns apply on the next episode reset. By default the command
 waits until the robot appears in / disappears from `state/robots` (10s warning
@@ -395,6 +406,23 @@ Default is `arena settings sim [auto|dummy|<simulator>]`, read by every launch w
 |---|---|---|
 | `sim.flatsim.dynamics` | `rigid` | Runtime argument. `rigid`: walls and obstacles stop or push the robot, pedestrians touch it without pushing. `kinematic`: the robot passes through and only the collision tracker reports. |
 | `sim.flatsim.physics` | `auto` | Runtime argument. `box2d`: the world steps on the CPU. `warp`: physics and ray casts run on the GPU, on the CPU without one. `auto`: `warp` when GPU passthrough is on (`arena feature docker gpu on`), else `box2d`. |
+
+### sim.dt
+
+Loop periods of the simulator in seconds, runtime arguments resolved by
+`arena_runtime_node` best effort against what the simulator can run, with a
+warning for every period it moves (see
+[Loop periods](../arena_runtime/arena_runtime/arena_runtime/sim/README.md#loop-periods)).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `sim.dt` | simulator default | Period of every loop the keys below leave unset. |
+| `sim.dt.physics` | `sim.dt` | Physics step. |
+| `sim.dt.render` | `sim.dt` | Render frame, the camera frame period. |
+| `sim.dt.ros` | `sim.dt` | ROS exchange: joint states, sensors, commands and `/clock`. |
+
+`sim.dt.physics:=0.005 sim.dt.ros:=0.02` runs MuJoCo or Isaac at the 200 Hz
+physics and 50 Hz exchange of an Isaac Lab locomotion policy.
 
 ### sim.viewport.resolution
 
@@ -459,7 +487,7 @@ shapes of argument:
 | Shape | Example | Lands as | Purpose |
 |---|---|---|---|
 | `robot.<cap>:=<kind>` | `robot.mobile:=rosnav_rl`, `robot.mobile:=drl`, `robot.mobile:=meshnav` | `robot.<cap>_adapter` | Pick which `Bringup` runs for the cap. |
-| `robot.<cap>.<key>:=<val>` | `robot.mobile.local_planner:=teb`, `robot.mobile.planner:=drlvo` | `robot.<cap>.<key>` | Override a value from `caps/<cap>.yaml`. |
+| `robot.<cap>.<key>:=<val>` | `robot.mobile.local_planner:=teb`, `robot.mobile.planner:=drlvo` | `robot.<cap>.<key>` | Override a value from the `<cap>` section of `caps.yaml`. |
 | `<adapter-kwarg>:=<val>` | `global_planner:=smac`, `global_planner:=nav2/navfn` | `robot.<cap>.<key>` (via the adapter's launch file) | Adapter-internal launch kwargs (nav2 planner names, or the `<family>/<kind>` form consumed by the `drl` adapter). |
 
 One adapter-readiness timeout lives under the task namespace: `task.episode.timeout.robot_ready`
@@ -467,7 +495,7 @@ One adapter-readiness timeout lives under the task namespace: `task.episode.time
 
 The cap-scoped form is the recommended style because it's self-documenting and
 maps unambiguously to a single cap. To discover what `<key>`s a cap accepts,
-read the robot's `arena_robots/.../robots/<name>/caps/<cap>.yaml`: every
+read the robot's `arena_robots/.../robots/<name>/caps.yaml`: every
 top-level key there is overridable by the same name with the cap prefix.
 
 Contestant args in benchmark YAMLs use the same shapes and the same forwarding
@@ -570,7 +598,7 @@ common entry points. Verbs relevant to bringup:
 | `arena env [ENV] semantics ...` | `state/semantics`, `semantics/set` | List, inspect, set or watch the semantic entities of a running env (lights, doors, signals, sounds, zones) by authored name: `arena env 0 semantics hall level=0.3`, `arena env --all semantics --kind light lit=false`. `arena env semantics --help` lists the forms. |
 | `arena viz [--bg] [target]` | `ros2 run rviz_utils rviz_config` | Attach rviz to a running env; see [arena viz](#arena-viz). `--bg` detaches it. |
 | `arena human [target]` | `rqt --standalone human_steering` | Attach the pedestrian-steering panel to a running env. Target/`--ns` resolution matches [arena viz](#arena-viz). Interactive control works on any backend serving `human/*`: driving a ped possesses it, the engine reclaims it about a second after you stop, `human:=dummy` is the engine-less puppet stage. `arena launch` auto-attaches one panel per env whenever the resolved human backend is `dummy`, unless `headless:=true`. This verb re-attaches after closing it. |
-| `arena robot <model>\|rm\|ls` | `runtime/spawn_robot`, `runtime/despawn_robot`, `state/robots` | Spawn, despawn, or list robots in a running fleet; see [arena robot](#arena-robot). |
+| `arena robot <model>\|rm\|ls\|caps\|paths` | `runtime/spawn_robot`, `runtime/despawn_robot`, `state/robots` | Spawn, despawn, or list robots in a running fleet; see [arena robot](#arena-robot). |
 | `arena cleanup <env_id>` | `/arena/cleanup_namespace` service | Force-clean an env's namespace by id (calls the service for both the `env_<id>_` and `env_<id>/` prefixes, covering gazebo and isaac layouts). |
 | `arena train [args]` | `arena_training` feature launcher | RL training entry, see section 7 above. |
 | `arena fork new\|ls\|exec\|down` | fork containers in `build/.forks` | Isolated containers on snapshots of the dev tree or of another fork, see [Forks](../README.md#forks). |
@@ -582,6 +610,14 @@ only if `sim:=` on the command line mismatches the running runtime's `sim`
 parameter. `arena runtime` will fail if another `/arena` node is already
 registered (ROS doesn't allow duplicate node names); kill the prior one
 manually or call `arena cleanup` on its envs first.
+
+`arena launch`, `arena demo`, `arena runtime`, `arena env` and `arena train`
+refuse to start while an interface package they depend on is stale by the rule
+`arena build` uses: never built, last build failed, or sources newer than the
+install. The message names the packages and the `arena build <package>` that
+rebuilds them and their dependents. `ARENA_ALLOW_STALE=1` turns the refusal
+into a warning. Python sources follow the symlink install, generated message
+code does not.
 
 ### Shell completion
 
@@ -595,6 +631,14 @@ background on the first TAB after a rebuild or on demand with `arena complete --
 marks installed. Dotted keys fold to their group at each level (`arena launch
 <TAB>` shows `task`, `task<TAB>` shows `task.robots` and siblings), a leaf key
 completes straight to `key:=`, and `:` after a group name picks the group's own key.
+
+`robot:=` values complete from the entry typed so far: model names before the `[`,
+then the cap override paths of that robot (`mobile.vel` to `mobile.velocity_limits.`,
+`<cap>.<instance>.<path>` for the static instances of a robot without an assembly),
+and inside a part's bracket (`top=arm/ur5e[st`) the paths relative to that part's cap
+instance. This is the one completion that imports `arena_robots` in the shell
+process, so it works where the CLI runs next to the ROS workspace and offers nothing
+elsewhere. `arena robot paths <TAB>` completes the same entries.
 
 ## Benchmark mode
 

@@ -8,7 +8,7 @@ import itertools
 import math
 import threading
 import typing
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
 import attrs
@@ -24,16 +24,18 @@ from arena_people_msgs.msg import AnimationSlot, AnimationState, AnimationStates
 from arena_people_msgs.srv import MovePedestrians
 from arena_rclpy_mixins.lazy import LazyPublisher
 from arena_rclpy_mixins.registry import AsyncFactoryRegistry as Registry
-from arena_rclpy_mixins.shared import Namespace
+from arena_rclpy_mixins.shared import FrameNamespace, Namespace
 from arena_runtime_msgs.msg import LockstepChannel, RecordedTopic
 from arena_simulation_setup.shared import Placement, Stairs, stair_height
 from arena_simulation_setup.shared.body import DEFAULT_COMPILED_STANCE, CompiledStance, compile_stance, load_stance
 from arena_simulation_setup.tree.assets.Human import HumanIdentifier
 from arena_simulation_setup.tree.World.Scenario import TeleportZone
 from arena_simulation_setup.utils.models import ModelType
+from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import Point as PointMsg
 from geometry_msgs.msg import Pose as PoseMsg
 from geometry_msgs.msg import Quaternion as QuaternionMsg
+from geometry_msgs.msg import TransformStamped
 from rcl_interfaces.msg import Parameter as ParameterMsg
 from sensor_msgs.msg import JointState
 from visualization_msgs.msg import MarkerArray
@@ -104,6 +106,19 @@ def placed_peds(msg: Pedestrians, placement: Placement) -> Pedestrians:
         shift_device(ped.device, position.x - ped.pose.position.x, position.y - ped.pose.position.y)
         ped.pose.position.x, ped.pose.position.y, ped.pose.position.z = position.x, position.y, position.z
     return placed
+
+
+def ped_transform(ped: Pedestrian, parent: str, child: str, stamp: TimeMsg) -> TransformStamped:
+    """The pedestrian's pose as the transform from parent to its own frame child."""
+    transform = TransformStamped()
+    transform.header.stamp = stamp
+    transform.header.frame_id = parent
+    transform.child_frame_id = child
+    transform.transform.translation.x = ped.pose.position.x
+    transform.transform.translation.y = ped.pose.position.y
+    transform.transform.translation.z = ped.pose.position.z
+    transform.transform.rotation = ped.pose.orientation
+    return transform
 
 
 def stair_running(stair: Stairs, stairs: Iterable[Stairs], running: Mapping[str, bool]) -> bool:
@@ -293,6 +308,7 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         self._joystick = JoystickDriver()
         self._gestures = GestureLayer(self._gait, self._logger)
         self._gait.gesture_hook = self._gestures
+        self._ped_tf = tf2_ros.TransformBroadcaster(self.node)
 
         self._possession: PossessionTable[Pedestrian] = PossessionTable(phase=self._gait.phase)
         self._stream_gate = False
@@ -325,8 +341,8 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         """Fire-once, best-effort registration of this adapter's lockstep channels in its env."""
         await register_channels(self.node, channels, env=str(self._namespace))
 
-    def publish_arena_peds(self, msg: Pedestrians) -> None:
-        """Stamp the header, substitute possessed peds, fill the joint angles of peds missing them, compile them into body poses, then publish.
+    def publish_arena_peds(self, msg: Pedestrians) -> Pedestrians:
+        """Stamp the header, substitute possessed peds, fill the joint angles of peds missing them, compile them into body poses, publish and return the result.
 
         Without the skeleton (`human.skeleton:=false`) the animation runs and places resting and tilted peds all the same,
         and the roster goes out without joint states or body poses, no animation_states beside it.
@@ -341,6 +357,7 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         out.pedestrians = self._possession.substitute(msg.pedestrians, now_sec)
         if out.header.stamp.sec == 0 and out.header.stamp.nanosec == 0:
             out.header.stamp = stamp
+        pose_sec = out.header.stamp.sec + out.header.stamp.nanosec * 1e-9
 
         current_ids: set[int] = {ped.id for ped in out.pedestrians}
         for stale in self._joystick.known() - current_ids:
@@ -371,8 +388,8 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             if prev is None:
                 dt = 0.05
             else:
-                dt = max(0.0, now_sec - prev)
-            self._gait_prev_stamp[ped.id] = now_sec
+                dt = max(0.0, pose_sec - prev)
+            self._gait_prev_stamp[ped.id] = pose_sec
             yaw = Orientation.from_msg(ped.pose.orientation).to_yaw()
             speed = ped.twist.linear.x * math.cos(yaw) + ped.twist.linear.y * math.sin(yaw)
             support = self._support(ped)
@@ -394,9 +411,9 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             if needs_angles or tilt is not None:
                 state = self._gait.joint_state(angles, stamp=stamp)
                 if state is not None:
-                    hands = self._hands(ped.id, now_sec, profile.hold)
+                    hands = self._hands(ped.id, pose_sec, profile.hold)
                     if (fade := self._gait.profile_fade(ped.id)) is not None and fade[0].hold != profile.hold:
-                        before = self._hands(ped.id, now_sec, fade[0].hold)
+                        before = self._hands(ped.id, pose_sec, fade[0].hold)
                         hands = {name: before.get(name, 0.0) * (1.0 - fade[1]) + hands.get(name, 0.0) * fade[1] for name in {*before, *hands}}
                     state.name = [*state.name, *hands]
                     state.position = [*state.position, *hands.values()]
@@ -404,7 +421,6 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             if animation is not None:
                 animation.peds.append(self._animation_state(ped))  # pyright: ignore[reportAttributeAccessIssue]
 
-        pose_sec = out.header.stamp.sec + out.header.stamp.nanosec * 1e-9
         for ped in out.pedestrians:
             ped.pose.position.z = self.footing(ped.pose.position.x, ped.pose.position.y)
             if not self._skeleton:
@@ -462,6 +478,7 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             self._sim_peds_publisher.publish(placed_peds(out, self._realizer.placement()))
         if animation is not None:
             self._animation_states_publisher.publish(animation)
+        return out
 
     def on_arena_peds(self, callback: typing.Callable[[Pedestrians], None]) -> typing.Callable[[], None]:
         """Call back in-process with every roster published on arena_peds, the message itself, read-only (no DDS round trip, no copy); returns the unsubscribe.
@@ -748,7 +765,15 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         """Publish a latched MarkerArray on `pedestrian_markers/static` (TRANSIENT_LOCAL, late subscribers catch up)."""
         self._static_marker_publisher.publish(markers)
 
+    @staticmethod
+    def pedestrian_frame(name: str) -> str:
+        """TF frame a tracked pedestrian is broadcast in, by the name it is published with."""
+        return FrameNamespace(name).tf("base_link")
+
     def _on_arena_peds(self, msg: Pedestrians) -> None:
+        if msg.pedestrians:
+            stamp = msg.header.stamp if msg.header.stamp.sec or msg.header.stamp.nanosec else self.node.get_clock().now().to_msg()
+            self._ped_tf.sendTransform([ped_transform(p, msg.header.frame_id or "map", self.pedestrian_frame(p.name), stamp) for p in msg.pedestrians])
         self._ped_positions_xy = {p.name: (p.pose.position.x, p.pose.position.y) for p in msg.pedestrians}
         self._ped_radii = {p.name: ped_radius(wire_radius(p.radius)) for p in msg.pedestrians}
         self._ped_orientations = {p.name: p.pose.orientation for p in msg.pedestrians}
@@ -1380,6 +1405,14 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             raise RegionSetupError(f"the human simulator did not remove every one of the {len(regions)} regions")
         return True
 
+    async def withdraw_obstacles(self, names: Collection[str]) -> None:
+        """Remove the named static obstacles from both simulators now, whatever their layer."""
+        static = [known.obstacle for name in names if (known := self._known_obstacles.get(name)) is not None and not isinstance(known.obstacle, DynamicObstacle)]
+        for obstacle in static:
+            self._known_obstacles.forget(name=obstacle.name)
+        if static:
+            await asyncio.gather(self._remove_obstacles_impl(static), self._simulator.delete_objects(static))
+
     async def remove_obstacles(self, purge: ObstacleLayer = ObstacleLayer.UNUSED):
         """Removes obstacles from simulator.
 
@@ -1511,12 +1544,12 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
             radius = DEFAULT_ROBOT_RADIUS
             try:
                 view = await robot.model.resolve()
-                tf_frame = robot.frame(view.model_params.base_frame).raw()
+                tf_frame = robot.frame(robot.body_of(view).base_frame).raw()
             except Exception as e:
                 self._logger.warning(f"robot {robot.name!r}: base frame unresolved ({e}), using the spawn pose only and a {radius} m radius")
             else:
                 try:
-                    radius = footprint_radius(view)
+                    radius = footprint_radius(robot.caps_of(view), robot.model.name)
                 except ValueError as e:
                     self._logger.warning(f"robot {robot.name!r}: {e}, sized {radius} m in the human simulator")
             self._robots[robot.name] = TrackedRobot(robot=robot, tf_frame=tf_frame, pose=copy.deepcopy(robot.pose), radius=radius)

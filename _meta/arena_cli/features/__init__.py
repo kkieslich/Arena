@@ -19,12 +19,32 @@ HOST_FEATURES = (
     "mujoco",
     "planners",
     "robots",
+    "tasks",
     "training",
 )
 CONTAINER_FEATURES = (*HOST_FEATURES, "docker", "vllm")
 
+_VIRTUALGL_VERSION = "3.1.5"
+
 
 Health = tuple[bool, str]
+
+
+def _install_virtualgl() -> int:
+    """Install VirtualGL from its release .deb unless present."""
+    import subprocess
+    import tempfile
+    import urllib.request
+
+    if os.path.exists("/opt/VirtualGL/bin/vglrun"):
+        return 0
+    arch = subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True, check=True).stdout.strip()
+    deb = f"virtualgl_{_VIRTUALGL_VERSION}_{arch}.deb"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, deb)
+        urllib.request.urlretrieve(f"https://github.com/VirtualGL/virtualgl/releases/download/{_VIRTUALGL_VERSION}/{deb}", path)
+        os.chmod(tmp, 0o755)
+        return subprocess.run(["sudo", "apt-get", "install", "-y", path], check=False).returncode
 
 
 def fetched(name: str, *submodules: str) -> Health:
@@ -98,6 +118,12 @@ def containers(service: str, all_states: bool = False) -> list[str]:
     """Container ids of a compose service, running only unless all_states."""
     flags = ["-a"] if all_states else []
     return _lib("arena_containers", *flags, service, capture=True).stdout.split()
+
+
+def own_containers() -> list[str]:
+    """Ids of the containers this tree's compose started, named <project>-<service>-<n>."""
+    rows = _lib("arena_project_containers", capture=True).stdout.splitlines()
+    return [row.split()[0] for row in rows if row.endswith(" own")]
 
 
 def wait_healthy(*services: str, env: dict[str, str] | None = None) -> int:

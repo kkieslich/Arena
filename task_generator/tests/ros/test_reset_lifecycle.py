@@ -114,7 +114,11 @@ def _on_task(error: Exception | None, body: Callable[..., Awaitable[None]], modu
             Robot=SimpleNamespace(BATTERY_CAPACITY_WH=SimpleNamespace(value=0.0), BATTERY_SOC_MIN=SimpleNamespace(value=40.0), BATTERY_SOC_MAX=SimpleNamespace(value=100.0), BATTERY_SOC_FILE=SimpleNamespace(value="")),
         )
         episode_id = 0
+        _node_pinger = None
         _reset_episode = EpisodeNode._reset_episode
+
+        async def _reconcile_fleet(self, record: object) -> None:
+            del record
 
         def _apply_staged_params(self) -> None:
             log.append("staged_params")
