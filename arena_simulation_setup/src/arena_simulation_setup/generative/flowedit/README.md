@@ -118,7 +118,9 @@ models:
 
 An entry without `by: llm` is a human's: `--propose` never replaces it, and it decides before kind and name. To accept or correct a proposal, set its class and drop `by: llm`. `--prefill class` leaves proposals no human accepted out, `--prefill class,llm` takes them.
 
-`generate`, `read` and the runs open a base world without pre-fill, so they see authored demand only. Where a graph does carry pre-filled facts, the reader leaves `from`, `by`, `why`, `model` and `prompt_sha` (`PROVENANCE_KEYS`) out of the scenario: they say where a fact came from and are no part of the demand.
+**Visit-fitted priors.** Where pre-edit base-world runs exist, [`visit_fit.py`](visit_fit.py) (`flowedit demand --fit-runs`, `flowedit build --visit-fit`) fits per-object `dwell` (from completed `HOLD_ONSET` to `RELEASED` holds, with optional empirical-Bayes shrinkage/fallback toward the object's class prior) and `capacity` (peak interval-overlap concurrency across `HOLD_ONSET` to `RELEASED`/`INTERRUPTED` holds, same-timestamp handovers excluded), refusing any edited world or scored test seed. Fitted `serves` and `dwells` facts carry `by: visit_fitted` (provenance priority `visit_fitted` > `authored` > `class` > `llm`), while edit-modified attributes keep their edited values and inserted demand-bearing copies inherit their base object's fitted prior.
+
+`generate`, `read` and the runs open a base world without pre-fill, so they see authored demand only. Where a graph does carry pre-filled or visit-fitted facts, the reader leaves `from`, `by`, `why`, `model` and `prompt_sha` (`PROVENANCE_KEYS`) out of the scenario: they say where a fact came from and are no part of the demand.
 
 ## Edits
 
@@ -637,6 +639,7 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `build.py` | world + scenario to the graph |
 | `interactions.py` | how an object is used, from agent type steps and HumanSim's interaction registry |
 | `prefill.py` | pre-filling the demand of objects nobody authored, by class and by proposal; who decided what |
+| `visit_fit.py` | fitting per-object `dwell` and `capacity` priors from pre-edit base-world interaction episodes (`by: visit_fitted`) |
 | `demand_classes.yaml` | the demand classes: their `humansim:` block, and the ASA kinds and name words of their assets |
 | `prefill_propose.py` | asking a model for the class of the models no class rule covers |
 | `demand_proposals.yaml` | the proposals, by model |

@@ -13,7 +13,8 @@ import attrs
 import yaml
 
 from .build import Duration, add_demand, add_uses
-from .edit import DEMAND_VERBS, INERT
+from .edit import DEMAND_VERBS, INERT, Edit
+from .visit_fit import VISIT_FITTED, VisitFit, apply_visit_fit
 
 if TYPE_CHECKING:
     from arena_simulation_setup.kg import Scene, Value
@@ -34,6 +35,8 @@ REVIEWED = "reviewed"
 #: The source of a fact without `by`
 AUTHORED = "authored"
 UNDECIDED = "undecided"
+#: Priority order of demand provenance tiers, from highest to lowest
+PROVENANCE_ORDER = (VISIT_FITTED, AUTHORED, "class", "llm")
 #: The tags of a model's asset: a list, empty for an annotation without tags, or None for an asset that does not resolve
 Tags = Callable[[str], Sequence[str] | None]
 
@@ -188,13 +191,57 @@ def objects(scene: Scene) -> list[str]:
 
 
 def source(scene: Scene, obj: str) -> str:
-    """Who decided the demand of `obj`: `authored`, `class`, `llm`, or `undecided` without demand and without `inert`."""
+    """Who decided the demand of `obj` in priority order (`visit_fitted`, `authored`, `class`, `llm`), or `undecided`."""
     facts = [f for f in scene.facts if f.subject == obj and (f.verb in DEMAND_VERBS or f.verb == INERT)]
     if not facts:
         return UNDECIDED
+    if any(f.params.get("by") == VISIT_FITTED for f in facts):
+        return VISIT_FITTED
     if any("by" not in f.params for f in facts):
         return AUTHORED
     return Stage.LLM.value if any(f.params["by"] == Stage.LLM for f in facts) else Stage.CLASS.value
+
+
+def class_priors(
+    scene: Scene,
+    tags: Tags,
+    classes: Mapping[str, Class] | None = None,
+    proposals: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    name_only: bool = False,
+) -> dict[str, tuple[float, int, str]]:
+    """Map object names in `scene` to `(dwell_mean, capacity, class_name)` from `demand_classes.yaml` for shrinkage/fallback."""
+    classes = classes if classes is not None else load_classes()
+    proposals = proposals if proposals is not None else load_proposals()
+    reviewed = {model for model, entry in proposals.items() if not proposed(entry)}
+    out: dict[str, tuple[float, int, str]] = {}
+    for obj in objects(scene):
+        model = model_of(scene, obj)
+        entry = proposals.get(model)
+        cls_name: str | None = None
+        if model in reviewed and entry is not None:
+            cls_name = str(entry["class"])
+        elif (classed := by_name(model, classes) if name_only else classify(model, tags(model), classes)) is not None:
+            cls_name = classed[0]
+        elif entry is not None and proposed(entry):
+            cls_name = str(entry["class"])
+        if cls_name is None or cls_name not in classes:
+            continue
+        cls = classes[cls_name]
+        if cls.block is None:
+            continue
+        cap = int(cls.block.get("capacity") or 1)
+        if isinstance(cls.dwell, Mapping):
+            dwell_mean = float(cls.dwell["mean"])
+        elif cls.dwell is not None:
+            dwell_mean = float(cls.dwell)
+        else:
+            existing = next((float(f.object) for f in scene.facts if f.subject == obj and f.verb == "dwells"), None)  # type: ignore[arg-type]
+            if existing is None:
+                continue
+            dwell_mean = existing
+        out[obj.partition(":")[2]] = (dwell_mean, max(1, cap), cls_name)
+    return out
 
 
 def undecided(scene: Scene) -> list[str]:
@@ -250,6 +297,11 @@ def prefill(
     proposals: Mapping[str, Mapping[str, Any]] | None = None,
     *,
     name_only: bool = False,
+    visit_fit: VisitFit | None = None,
+    world: str = "",
+    edits: Sequence[Edit] = (),
+    root: Path | None = None,
+    pool_shared_needs: bool = False,
 ) -> Scene:
     """Decide every undecided object of `scene`, in place, by the `stages` given.
 
@@ -290,6 +342,9 @@ def prefill(
         _fill(scene, obj, classes[name], mark, notes)
     if by_name_only:
         notes.append(f"name only: {len(by_name_only)} model(s) classed by name without their kind tags: {', '.join(sorted(by_name_only))}")
+    if visit_fit is not None:
+        target_world = world or (root.name if root is not None else "")
+        apply_visit_fit(scene, visit_fit, world=target_world, edits=edits, root=root, pool_shared_needs=pool_shared_needs)
     problems = [*scene.validate(), *check(scene)]
     if problems:
         raise ValueError("; ".join(problems))
@@ -310,7 +365,10 @@ class Row:
 def _decision(scene: Scene, obj: str) -> tuple[str, str]:
     """What `obj` is decided as (`inert`, its service type and needs, or `undecided`) and the `why` of the decision."""
     facts = [f for f in scene.facts if f.subject == obj and (f.verb in DEMAND_VERBS or f.verb == INERT)]
-    why = next((str(f.params["why"]) for f in facts if f.params.get("why")), "")
+    src = source(scene, obj)
+    why = next((str(f.params["why"]) for f in facts if f.params.get("by") == src and f.params.get("why")), "")
+    if not why:
+        why = next((str(f.params["why"]) for f in facts if f.params.get("why")), "")
     if any(f.verb == INERT for f in facts):
         return INERT, why
     service = next((str(f.object).partition(":")[2] for f in facts if f.verb == "serves"), "")

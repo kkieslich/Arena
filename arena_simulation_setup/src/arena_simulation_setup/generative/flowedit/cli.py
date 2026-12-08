@@ -20,6 +20,7 @@ from . import prefill as D
 from . import settings as S
 from . import split as SP
 from . import suite as SU
+from . import visit_fit as VF
 from .build import build
 from .edit import GRAPH, EditType, apply, dump_edits, open_site, save
 from .generate import controls, dump_manifest, generate
@@ -37,8 +38,18 @@ def _cmd_build(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"no scenario {args.scenario!r} at {scenario}")
     notes: list[str] = []
     scene = build(root, scenario, args.seed, notes)
-    if args.prefill:
-        D.prefill(scene, args.prefill, _no_tags if args.name_only else D.world_tags(root, scene), notes, name_only=args.name_only)
+    vfit = VF.load_visit_fit(args.visit_fit) if args.visit_fit is not None else None
+    if args.prefill or vfit is not None:
+        D.prefill(
+            scene,
+            args.prefill,
+            _no_tags if args.name_only else D.world_tags(root, scene),
+            notes,
+            name_only=args.name_only,
+            visit_fit=vfit,
+            world=root.name,
+            root=root,
+        )
     for note in notes:
         print(f"note: {note}", file=sys.stderr)
     if not args.write:
@@ -63,6 +74,14 @@ def _stages(text: str) -> list[D.Stage]:
         raise argparse.ArgumentTypeError(f"pre-fill stages are {', '.join(D.Stage)}, got {text!r}") from exc
 
 
+def _int_list(text: str) -> list[int]:
+    """Comma-separated integer seeds."""
+    try:
+        return [int(t.strip()) for t in text.split(",") if t.strip()]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected comma-separated integer seeds, got {text!r}") from exc
+
+
 def _cmd_demand(args: argparse.Namespace) -> int:
     from . import prefill_propose as DP
 
@@ -70,13 +89,54 @@ def _cmd_demand(args: argparse.Namespace) -> int:
     notes: list[str] = []
     classes = D.load_classes()
     path = args.proposals or D.proposals_path()
+    vfit: VF.VisitFit | None = None
+    if args.fit_runs is not None:
+        site0 = open_site(root, args.scenario, args.seed, [])
+        tags0 = _no_tags if args.name_only else D.world_tags(root, site0.graph)
+        base_name = root.name.split("__", 1)[0]
+        cat_priors = {base_name: D.class_priors(site0.graph, tags0, classes, D.load_proposals(path), name_only=args.name_only)}
+        eps = VF.discover_base_episodes(
+            args.fit_runs,
+            base_worlds=[base_name],
+            base_seeds=args.base_seeds or None,
+            scored_seeds=args.scored_seeds,
+            strict_grid=bool(args.base_seeds),
+        )
+        vfit = VF.fit_episodes(
+            eps,
+            base_worlds=[base_name],
+            base_seeds=args.base_seeds or None,
+            scored_seeds=args.scored_seeds,
+            strict_grid=bool(args.base_seeds),
+            shrinkage_k=args.shrinkage_k,
+            min_uses=args.min_uses,
+            world_category_priors=cat_priors if (args.shrinkage_k > 0.0 or args.min_uses > 1) else None,
+        )
+        if args.out is not None:
+            VF.save_visit_fit(vfit, args.out)
+            print(f"wrote {args.out}")
+    elif args.visit_fit is not None:
+        vfit = VF.load_visit_fit(args.visit_fit)
 
     def filled(path: Path) -> tuple[Scene, D.Tags]:
         notes.clear()
         # an edited world is read from its saved graph, which holds what its edits decided
-        scene = open_site(root, args.scenario, args.seed, notes).graph
+        site = open_site(root, args.scenario, args.seed, notes)
+        scene = site.graph
         tags = _no_tags if args.name_only else D.world_tags(root, scene)
-        D.prefill(scene, args.prefill, tags, notes, classes, D.load_proposals(path), name_only=args.name_only)
+        D.prefill(
+            scene,
+            args.prefill,
+            tags,
+            notes,
+            classes,
+            D.load_proposals(path),
+            name_only=args.name_only,
+            visit_fit=vfit,
+            world=root.name,
+            edits=site.edits,
+            root=root,
+        )
         return scene, tags
 
     scene, tags = filled(path)
@@ -112,8 +172,9 @@ def _cmd_demand(args: argparse.Namespace) -> int:
         print(f"note: {note}", file=sys.stderr)
     rows = D.coverage(scene)
     width = max((len(r.model) for r in rows), default=5)
+    s_width = max(9, max((len(r.source) for r in rows), default=9))
     for r in rows:
-        print(f"{r.count:4d}  {r.model:{width}s}  {r.source:9s}  {r.decision:24s}  {r.why}")
+        print(f"{r.count:4d}  {r.model:{width}s}  {r.source:{s_width}s}  {r.decision:24s}  {r.why}")
     by_source: dict[str, int] = {}
     for r in rows:
         by_source[r.source] = by_source.get(r.source, 0) + r.count
@@ -335,17 +396,25 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--worlds", type=Path, default=None, help="worlds root to read (default: the ARENA_WORLD_PATH roots, then $ARENA_DIR/arena_simulation_setup/worlds)")
     p.add_argument("--out", type=Path, default=None, help=f"file to write (default: {GRAPH} next to the scenario.yaml, or in the world without a scenario)")
     p.add_argument("--prefill", type=_stages, default=[], metavar="STAGE[,STAGE...]", help=f"pre-fill the demand of the objects nobody authored: `{D.Stage.CLASS}` by the class of their asset, `{D.Stage.LLM}` by a model's proposals in {D.PROPOSALS.name} (default: authored demand only)")
+    p.add_argument("--visit-fit", type=Path, default=None, metavar="FILE", help=f"apply pre-edit visit-fitted dwell and capacity priors (`by: {VF.VISIT_FITTED}`) from FILE")
     p.add_argument("--name-only", action="store_true", help="class the objects by the name of their model only, without resolving their assets' kind tags (default: refuse a model whose asset does not resolve)")
     p.add_argument("--write", action="store_true", help="write the graph (default: print it)")
     p.set_defaults(fn=_cmd_build)
     p = verbs.add_parser(
         "demand",
-        help="show who decided each object's demand, and ask a model about the rest",
-        description=f"build the graph of a world and scenario, or read an edited world's saved graph, with its demand pre-filled and print, per asset model, how many objects it has, what they are decided as and by whom ({D.AUTHORED}, {', '.join(D.Stage)}, {D.UNDECIDED}); exits 1 while an object is undecided. --propose prints the prompt for the undecided models that have no proposal yet, --propose --write asks the model and stores its answers",
+        help="show who decided each object's demand, fit visit priors, and ask a model about the rest",
+        description=f"build the graph of a world and scenario, or read an edited world's saved graph, with its demand pre-filled and print, per asset model, how many objects it has, what they are decided as and by whom ({VF.VISIT_FITTED}, {D.AUTHORED}, {', '.join(D.Stage)}, {D.UNDECIDED}); exits 1 while an object is undecided. --propose prints the prompt for the undecided models that have no proposal yet, --propose --write asks the model and stores its answers",
     )
     p.add_argument("world", help="the world to build from")
     p.add_argument("scenario", nargs="?", help="the scenario under the world's scenarios/ whose objects join the graph (default: world objects only)")
     p.add_argument("--prefill", type=_stages, default=list(D.Stage), metavar="STAGE[,STAGE...]", help=f"the pre-fill stages to count (default: {','.join(D.Stage)})")
+    p.add_argument("--visit-fit", type=Path, default=None, metavar="FILE", help=f"apply pre-edit visit-fitted dwell and capacity priors (`by: {VF.VISIT_FITTED}`) from FILE")
+    p.add_argument("--fit-runs", type=Path, default=None, metavar="DIR", help="fit visit priors from recorded pre-edit base-world episodes under DIR (enforces zero post-edit leakage)")
+    p.add_argument("--base-seeds", type=_int_list, default=[], metavar="SEED[,SEED...]", help="allowed pre-edit base seeds for --fit-runs")
+    p.add_argument("--scored-seeds", type=_int_list, default=[], metavar="SEED[,SEED...]", help="forbidden scored test seeds for --fit-runs")
+    p.add_argument("--shrinkage-k", type=float, default=0.0, help="empirical-Bayes shrinkage pseudocount toward class dwell prior (default 0.0)")
+    p.add_argument("--min-uses", type=int, default=1, help="minimum completed holds before falling back to class prior (default 1)")
+    p.add_argument("--out", type=Path, default=None, help="write the fitted visit-priors YAML/JSON file when --fit-runs is given")
     p.add_argument("--name-only", action="store_true", help="class the objects by the name of their model only, without resolving their assets' kind tags (default: refuse a model whose asset does not resolve)")
     p.add_argument("--propose", action="store_true", help="ask a model for the class of the undecided models (a dry run that prints the prompt without --write)")
     p.add_argument("--model", default=None, help="the model to ask (default: $ARENA_PROMPT_LLM, else utils/llm.py's DEFAULT_MODEL)")
