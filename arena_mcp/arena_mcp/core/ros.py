@@ -37,8 +37,8 @@ SENSOR = "sensor"
 SETTLE_S = 3.5
 PEER_MATCH_S = 0.3
 ACK_S = 1.0
-REPLAY_QUIET_S = 0.1
-REPLAY_CAP_S = 0.5
+REPLAY_QUIET_S = 0.25
+REPLAY_CAP_S = 1.5
 
 
 def profile(kind: str, depth: int) -> QoSProfile:

@@ -113,11 +113,19 @@ def route_phases(
     goal_tolerance: float,
     climbs: Collection[str] = (),
     walks: Collection[str] = (),
+    unavailable: Collection[str] = (),
 ) -> list[TaskPhase]:
     """Insert elevator rides and crossings of the stair kinds in `climbs` for a robot disc of `robot_radius` before GoTo phases in the abstract frame: explicit `via` hops, then the fewest-hop route to the goal level. Stair kinds in `walks` route without phases, the robot's planner crosses them."""
     current_level = world_manager.level_of_point(start.x, start.y) if start is not None else ""
     walked = frozenset(walks)
     climbed = frozenset(climbs) | walked
+    blocked = frozenset(unavailable)
+
+    def best_hops(from_level: str, to_level: str) -> list[LevelHop]:
+        hops = world_manager.level_hops(from_level, to_level, climbed, unavailable=blocked)
+        if not hops and blocked:
+            hops = world_manager.level_hops(from_level, to_level, climbed)
+        return hops
 
     def rides(hops: Sequence[LevelHop], orientation: Orientation) -> list[GoToPhase]:
         routed: list[GoToPhase] = []
@@ -144,12 +152,12 @@ def route_phases(
                 name, to = parse_via(entry)
                 hop = world_manager.via_hop(name, to=to, toward=_via_toward(world_manager, phase.via, index, goal), climbs=climbed)
                 if current_level and hop.board_level != current_level:
-                    routed.extend(rides(world_manager.level_hops(current_level, hop.board_level, climbed), orientation))
+                    routed.extend(rides(best_hops(current_level, hop.board_level), orientation))
                 routed.extend(rides([hop], orientation))
                 current_level = hop.dest_level
             goal_level = world_manager.level_of_point(goal.x, goal.y)
             if current_level and goal_level and goal_level != current_level:
-                routed.extend(rides(world_manager.level_hops(current_level, goal_level, climbed), orientation))
+                routed.extend(rides(best_hops(current_level, goal_level), orientation))
             if goal_level:
                 current_level = goal_level
             routed.append(attrs.evolve(phase, via=()) if phase.via else phase)

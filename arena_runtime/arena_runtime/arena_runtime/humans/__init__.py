@@ -978,12 +978,18 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
         futures: list[typing.Awaitable] = []
         to_register: list[KnownObstacle[Obstacle]] = []
         to_move: list[Obstacle] = []
+        to_refresh_human: list[Obstacle] = []
 
         for obstacle in obstacles:
             if (known := self._known_obstacles.get(obstacle.name)) is not None:
+                prev_obstacle = known.obstacle
+                was_spawned = known.spawned
                 known.obstacle = obstacle
                 to_move.append(known.obstacle)
                 known.layer = layer
+                if not was_spawned or prev_obstacle != obstacle:
+                    to_refresh_human.append(prev_obstacle)
+                    known.spawned = False
             else:
                 known = self._known_obstacles.create_or_get(
                     name=obstacle.name,
@@ -991,6 +997,8 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
                 )
             if not known.spawned:
                 to_register.append(known)
+        if to_refresh_human:
+            await self._remove_obstacles_impl(to_refresh_human)
         # a target-only object (empty model) lives in the human simulator alone
         to_move = [obstacle for obstacle in to_move if not obstacle.target_only]
         if to_move:

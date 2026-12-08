@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("arena_runtime.shared")
 pytest.importorskip("arena_runtime.sim._mechanism_shim")
 
+from arena_runtime.shared import Door, Elevator  # noqa: E402
 from arena_runtime.sim._mechanism_shim import (  # noqa: E402
     TELEPORT_GRACE,
     _advance_state,
@@ -37,7 +38,6 @@ from arena_runtime.sim._mechanism_shim import (  # noqa: E402
 from arena_runtime.sim._semantics import GateSemantics, SemanticsManager  # noqa: E402
 from arena_simulation_setup.shared.semantics import SemanticCfg  # noqa: E402
 from arena_simulation_setup.utils.geometry import Orientation, Pose, Position  # noqa: E402
-from arena_runtime.shared import Door, Elevator  # noqa: E402
 
 DT = 1.0 / 30.0
 
@@ -938,3 +938,25 @@ def test_two_open_doors_in_a_group_are_reported_once():
     incidents = asyncio.run(scenario())
     assert len(incidents) == 1
     assert "'a'" in incidents[0] and "'b'" in incidents[0]
+
+
+def test_locked_elevator_gate_attaches_and_blocks_hall_calls_until_unlocked():
+    from arena_simulation_setup.shared import SemanticCfg
+
+    async def scenario():
+        mech = _Mech()
+        mech._semantics.set_sim("flatsim")
+        await _spawn_elevators(mech, _elevator("a", (0.0, 0.0), "b"), _elevator("b", (10.0, 0.0), "a"))
+        attached = mech._semantics.attach("gate", "a", [SemanticCfg(role="predicate", name="locked", value=True)])
+        assert attached is True
+        mech._robots = {"r1": (1.6, 0.0)}  # outside cabin 'a' door (+x face at x=1.0)
+        await _run(mech, 3.0)
+        closed_while_locked = mech._door_runtime["a/door"].state
+        assert mech._semantics.set_value("a", "locked", "false") is True
+        await _run(mech, 3.0)
+        open_after_unlock = mech._door_runtime["a/door"].state
+        return closed_while_locked, open_after_unlock
+
+    closed_state, open_state = asyncio.run(scenario())
+    assert closed_state == _DoorState.CLOSED
+    assert open_state == _DoorState.OPEN

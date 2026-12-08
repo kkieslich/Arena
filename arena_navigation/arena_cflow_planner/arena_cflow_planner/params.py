@@ -19,6 +19,11 @@ FLOW_TOPIC = Param[str](
     "flow_grid",
     "Latched Float32MultiArray topic consumed by DirectionalFlowPlanner.",
 )
+ENV_NAMESPACE = Param[str](
+    "env_namespace",
+    "",
+    "Optional environment namespace prefix (e.g. /arena/env_0) for multi-env flow_grid publishing.",
+)
 T_BASE = Param[float](
     "t_base",
     -1.0,

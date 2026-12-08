@@ -172,6 +172,8 @@ class EnvironmentManager(NodeInterface):
         self._human_simulator.on_held_seats_change(self._publish_affordance_markers)
         self._attached_semantic_entities: set[str] = set()
         self._world_objects: dict[str, Obstacle] = {}
+        self._world_object_polygons: dict[str, shapely.Polygon] = {}
+        self._static_polygons_listeners: list[Callable[[], typing.Awaitable[None] | None]] = []
         self._taken_over: set[str] = set()
         self._withdrawn: set[str] = set()
         self._held: set[str] | None = None
@@ -285,6 +287,20 @@ class EnvironmentManager(NodeInterface):
         episode-spawned obstacles. Pedestrians are not included, consumers should
         read those from the `arena_peds` topic."""
         return self._static_polygons
+
+    def overridden_world_polygons(self) -> list[shapely.Polygon]:
+        """Original map-frame footprints of world objects currently taken over or withdrawn by an episode."""
+        overridden = self._taken_over | self._withdrawn
+        return [poly for name, poly in self._world_object_polygons.items() if name in overridden and not poly.is_empty]
+
+    def on_static_polygons_change(self, callback: Callable[[], typing.Awaitable[None] | None]) -> None:
+        self._static_polygons_listeners.append(callback)
+
+    async def _notify_static_polygons_changed(self) -> None:
+        for listener in self._static_polygons_listeners:
+            maybe_coro = listener()
+            if maybe_coro is not None:
+                await maybe_coro
 
     async def _cache_polygons(self, obstacles: Sequence[Obstacle]) -> None:
         polys = await asyncio.gather(*(o.footprint() for o in obstacles))
@@ -480,6 +496,8 @@ class EnvironmentManager(NodeInterface):
         if self._skip_obstacles:
             statics = ()
         self._world_objects.update({static.name.removeprefix(WORLD_ENTITY_PREFIX): static for static in statics})
+        world_polys = await asyncio.gather(*(s.footprint() for s in statics))
+        self._world_object_polygons = {s.name.removeprefix(WORLD_ENTITY_PREFIX): poly for s, poly in zip(statics, world_polys, strict=True) if poly is not None}
         statics = tuple(static for static in statics if static.name.removeprefix(WORLD_ENTITY_PREFIX) not in self._withdrawn)
         for static in statics:
             self.node._register_semantic_entity(static.name.removeprefix(WORLD_ENTITY_PREFIX), self._realizer.prefix(static.name))
@@ -517,6 +535,7 @@ class EnvironmentManager(NodeInterface):
         for kind, entity, cfgs, polygon in pending:
             self._simulator.attach_semantics(kind, entity, cfgs, polygon=polygon)
             self._attached_semantic_entities.add(entity)
+        await self._notify_static_polygons_changed()
 
     async def _spawn_elevators(self, elevators: Sequence[Elevator]) -> None:
         """Hand the cabins to the human simulator, then to the physics sim."""
@@ -550,7 +569,7 @@ class EnvironmentManager(NodeInterface):
             if self._held is not None:
                 self._held.add(obstacle.name)
             if obstacle.name not in self._withdrawn and (obstacle.model.name, obstacle.scale) == (world.model.name, world.scale):
-                worn.append(attrs.evolve(obstacle, name=world.name))
+                worn.append(attrs.evolve(obstacle, name=world.name, extra={**obstacle.extra, "sim_path": world.sim_path}))
                 continue
             if obstacle.name not in self._withdrawn:
                 self._withdrawn.add(obstacle.name)
@@ -570,6 +589,8 @@ class EnvironmentManager(NodeInterface):
             await self._human_simulator.spawn_obstacles(worn, layer=ObstacleLayer.WORLD)
         worn_names = {obstacle.name.removeprefix(WORLD_ENTITY_PREFIX) for obstacle in worn}
         await self._spawn_episode_lights([setup for setup in setups if setup.name not in worn_names])
+        if self._held is None:
+            await self._notify_static_polygons_changed()
 
     async def _release_world_objects(self, held: Collection[str]) -> None:
         """Put the world objects whose authored name no episode obstacle holds any more back at their world pose and joints."""
@@ -659,6 +680,7 @@ class EnvironmentManager(NodeInterface):
         """Moves already spawned static obstacles and rebuilds the collision grid without their old footprints."""
         await self.spawn_obstacles(setups)
         self._sync_static_polygons()
+        await self._notify_static_polygons_changed()
 
     async def notify_stimulus(self, agent: int | str, stimulus: str, intensity: float) -> bool:
         return await self._human_simulator.notify_stimulus(agent, stimulus, intensity)
@@ -733,6 +755,7 @@ class EnvironmentManager(NodeInterface):
         await self._human_simulator.remove_obstacles(purge=ObstacleLayer.UNUSED)
         await self._release_world_objects(held)
         self._sync_static_polygons()
+        await self._notify_static_polygons_changed()
 
     async def respawn_world(self, world: World, detected_walls: dict[str, Sequence[Wall]] | None = None):
         """
@@ -794,6 +817,7 @@ class EnvironmentManager(NodeInterface):
         await self._remove_episode_lights(list(self._episode_lights))
         if purge >= ObstacleLayer.WORLD:
             self._world_objects = {}
+            self._world_object_polygons = {}
             self._taken_over = set()
             self._withdrawn = set()
         else:
@@ -801,6 +825,8 @@ class EnvironmentManager(NodeInterface):
         self._sync_static_polygons()
         if purge >= ObstacleLayer.WORLD:
             self._collision_grid = None
+        else:
+            await self._notify_static_polygons_changed()
 
     async def step(self, n: int = 1) -> bool:
         return await self._simulator.step(n)

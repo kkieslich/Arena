@@ -10,20 +10,19 @@ import pytest
 
 try:
     from arena_rclpy_mixins.Time import Time
-    from arena_simulation_setup.shared import Elevator, Stairs
-    from arena_simulation_setup.shared.judge import PhaseMonitor, Sample, zone_polygons
-    from arena_simulation_setup.shared.task import TaskPhase
-    from arena_simulation_setup.tree.World.Scenario import RobotGoal
-    from arena_simulation_setup.tree.World import Level, World, Zone
-    from arena_simulation_setup.utils.geometry import Orientation, Pose
-    from arena_simulation_setup.utils.geometry import Position as GeoPosition
-
-    from arena_runtime.env.robot_manager.elevator_routing import STAIRS_ALIGN_TOLERANCE, STAIRS_APPROACH_TOLERANCE, MIN_RIDE_TOLERANCE, parse_via, ride_phase, route_phases
+    from arena_runtime.env.request import ElevatorLegPhase, ElevatorRidePhase, GoToPhase, PlayGesturePhase, StairsLegPhase, StairsRidePhase, TaskRequest
+    from arena_runtime.env.robot_manager.elevator_routing import MIN_RIDE_TOLERANCE, STAIRS_ALIGN_TOLERANCE, STAIRS_APPROACH_TOLERANCE, parse_via, ride_phase, route_phases
     from arena_runtime.env.robot_manager.task_runner import TaskRunner
     from arena_runtime.env.world_manager.utils import WorldLayers, WorldMap, WorldOccupancy
     from arena_runtime.env.world_manager.world_manager import WorldManager
     from arena_runtime.shared import Position
-    from arena_runtime.env.request import ElevatorLegPhase, ElevatorRidePhase, StairsLegPhase, StairsRidePhase, GoToPhase, PlayGesturePhase, TaskRequest
+    from arena_simulation_setup.shared import Elevator, Stairs
+    from arena_simulation_setup.shared.judge import PhaseMonitor, Sample, zone_polygons
+    from arena_simulation_setup.shared.task import TaskPhase
+    from arena_simulation_setup.tree.World import Level, World, Zone
+    from arena_simulation_setup.tree.World.Scenario import RobotGoal
+    from arena_simulation_setup.utils.geometry import Orientation, Pose
+    from arena_simulation_setup.utils.geometry import Position as GeoPosition
 except ImportError:
     pytestmark = pytest.mark.skip(reason="ROS2 not available")
 
@@ -391,8 +390,8 @@ class _Logger:
 
 
 def _robot_manager(wm: WorldManager, env_offset: tuple[float, float] = (100.0, 0.0), climbs: tuple[str, ...] = (), adapter_cls: type[_FakeAdapter] = _FakeAdapter):
-    from arena_runtime.env.robot_manager.robot_manager import RobotManager
     from arena_runtime.env.request import TaskKind
+    from arena_runtime.env.robot_manager.robot_manager import RobotManager
 
     writes: list[tuple[str, str, str]] = []
     robot_conf = SimpleNamespace(
@@ -585,8 +584,8 @@ def test_scenario_via_parsing():
 
 def test_hop_target_tokens_resolve_in_runtime_elevator():
     """Hop `target` tokens are accepted by the runtime elevator resolver."""
-    from arena_runtime.sim._mechanism_shim import _ElevatorRuntime
     from arena_runtime.env.realizer import Realizer
+    from arena_runtime.sim._mechanism_shim import _ElevatorRuntime
 
     wm = _wm(
         {"0": [_zone("hall", 0, 0, 40, 40, [_elev("hub", 5, 5, "east", "west"), _elev("east", 35, 5, "hub"), _elev("west", 5, 35, "hub")])]},
@@ -924,3 +923,56 @@ def test_nav2_navigation_reset_clears_the_global_and_the_local_costmap():
     nav2._clear_costmap = clear
     asyncio.run(nav2.on_navigation_reset(SimpleNamespace()))
     assert cleared == ["global", "local"]
+
+
+def test_two_floor_outage_reroutes_around_locked_elevator_and_stopped_escalator():
+    """Blind Spot #2 (#218): On a 2-floor world, a locked/out-of-service elevator or stopped escalator
+    is bypassed automatically in favor of a working alternate vertical connector."""
+    from arena_simulation_setup.shared import SemanticCfg
+
+    e0_outage = Elevator(
+        name="e0_broken",
+        position=GeoPosition(4.0, 5.0, 0.0),
+        destinations=["e1_broken"],
+        semantics=[SemanticCfg(role="predicate", name="locked", value=True)],
+    )
+    e1_outage = Elevator(name="e1_broken", position=GeoPosition(4.0, 5.0, 0.0), destinations=["e0_broken"])
+    e0_live = Elevator(name="e0_working", position=GeoPosition(12.0, 5.0, 0.0), destinations=["e1_working"])
+    e1_live = Elevator(name="e1_working", position=GeoPosition(12.0, 5.0, 0.0), destinations=["e0_working"])
+
+    esc_stopped_0 = Stairs(name="esc_0", position=GeoPosition(8.0, 5.0, 0.0), to="esc_1", kind="escalator", speed=0.0)
+    esc_stopped_1 = Stairs(name="esc_1", position=GeoPosition(8.0, 5.0, 0.0), to="esc_0", kind="escalator", top=True, speed=0.0)
+
+    wm = WorldManager.__new__(WorldManager)
+    wm._world = World(
+        levels={
+            "0": Level(
+                id="0",
+                zones=[Zone(name="lobby", polygon=[GeoPosition(0, 0), GeoPosition(20, 0), GeoPosition(20, 20), GeoPosition(0, 20)])],
+                elevators=[e0_outage, e0_live],
+                stairs=[esc_stopped_0],
+            ),
+            "1": Level(
+                id="1",
+                zones=[Zone(name="upper", polygon=[GeoPosition(0, 0), GeoPosition(20, 0), GeoPosition(20, 20), GeoPosition(0, 20)])],
+                elevators=[e1_outage, e1_live],
+                stairs=[esc_stopped_1],
+            ),
+        }
+    )
+    wm._map = WorldMap(
+        occupancy=WorldLayers(walls=WorldOccupancy(np.full((1, 1), WorldOccupancy.EMPTY, dtype=np.uint8))),
+        origin=Position(x=0.0, y=0.0),
+        resolution=0.05,
+        time=Time(),
+        level_origins={"0": (0.0, 0.0), "1": (50.0, 0.0)},
+    )
+    wm._multi_map = None
+
+    rm, _, _ = _robot_manager(wm, climbs=frozenset({"escalator"}))
+    asyncio.run(rm.submit_task(TaskRequest(phases=[GoToPhase(pose=_pose(60.0, 10.0))]), _pose(2.0, 2.0)))
+
+    ride_phases_submitted = [s.phase for s in rm._runner.phases if isinstance(s.phase, ElevatorRidePhase)]
+    assert len(ride_phases_submitted) == 1
+    assert ride_phases_submitted[0].target == "e0_working"
+    assert ride_phases_submitted[0].exit_cabin == "e1_working"

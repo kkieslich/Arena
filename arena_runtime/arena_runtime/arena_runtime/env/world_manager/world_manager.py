@@ -1,7 +1,7 @@
 import heapq
 import itertools
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 
 import attrs
 import numpy as np
@@ -301,25 +301,38 @@ class WorldManager(NodeInterface):
         inset = max(0.0, half_depth - max(_CABIN_BACK_CLEARANCE, robot_radius + _CABIN_ROBOT_MARGIN))
         return Position(x=centre.x - ox * inset, y=centre.y - oy * inset, z=centre.z)
 
-    def _hops_from(self, level_id: str, climbs: frozenset[str]) -> list[LevelHop]:
-        """Every hop leaving a level, crossings of stairs the robot climbs first, then elevator rides."""
+    def _hops_from(self, level_id: str, climbs: frozenset[str], unavailable: frozenset[str] = frozenset()) -> list[LevelHop]:
+        """Every hop leaving a level, crossings of stairs the robot climbs first, then elevator rides, skipping `unavailable` connectors."""
         level = self._world.get_level(level_id)
         if level is None:
             return []
         hops: list[LevelHop] = []
         for stair in level.stairs:
+            if stair.name in unavailable or stair.to in unavailable:
+                continue
             hop = self._stair_hop(level_id, stair)
             if hop is not None and hop.kind in climbs:
                 hops.append(hop)
         for elevator in level.elevators:
-            destinations = self.elevator_destinations(elevator)
-            hops.extend(self._hop(level_id, elevator, destination, len(destinations)) for destination in destinations)
+            if elevator.name in unavailable:
+                continue
+            all_destinations = self.elevator_destinations(elevator)
+            destinations = [d for d in all_destinations if d[1] not in unavailable]
+            hops.extend(self._hop(level_id, elevator, destination, len(all_destinations)) for destination in destinations)
         return hops
 
-    def level_hops(self, from_level: str, to_level: str, climbs: frozenset[str] = frozenset()) -> list[LevelHop]:
+    def level_hops(
+        self,
+        from_level: str,
+        to_level: str,
+        climbs: frozenset[str] = frozenset(),
+        *,
+        unavailable: Collection[str] = (),
+    ) -> list[LevelHop]:
         """Fewest hops (map frame) from from_level to to_level over elevators and the stairs whose kind is in `climbs`, stairs winning ties, empty if none connect them."""
         if not from_level or not to_level or from_level == to_level:
             return []
+        blocked = frozenset(unavailable)
         best: dict[str, tuple[int, int]] = {from_level: (0, 0)}
         prev: dict[str, LevelHop] = {}
         order = itertools.count()
@@ -330,7 +343,7 @@ class WorldManager(NodeInterface):
                 continue
             if level_id == to_level:
                 break
-            for hop in self._hops_from(level_id, climbs):
+            for hop in self._hops_from(level_id, climbs, blocked):
                 reached = (cost[0] + 1, cost[1] + isinstance(hop, ElevatorHop))
                 if hop.dest_level not in best or reached < best[hop.dest_level]:
                     best[hop.dest_level] = reached
@@ -521,6 +534,23 @@ class WorldManager(NodeInterface):
             level_map = self.level_maps.get_map(level_id)
             if level_map is not None:
                 level_map.occupancy.obstacle_occupy(level_map.tf_poly2mask(footprint))
+
+    def sync_static_obstacles(self, unshifted_polygons: Iterable[shapely.Polygon]) -> None:
+        """Replace the static-obstacle occupancy layer on `self.map` (and per-level maps) with `unshifted_polygons`."""
+        polys = [poly for poly in unshifted_polygons if not poly.is_empty]
+        self.map.occupancy.obstacle_clear()
+        for poly in polys:
+            self.map.occupancy.obstacle_occupy(self.map.tf_poly2mask(poly))
+        if self._multi_map is not None:
+            for level_id in self._multi_map.level_ids:
+                level_map = self._multi_map.get_map(level_id)
+                if level_map is None:
+                    continue
+                level_map.occupancy.obstacle_clear()
+                ox, oy = self.map.level_origins.get(level_id, (0.0, 0.0))
+                for poly in polys:
+                    local_poly = shapely.affinity.translate(poly, xoff=-ox, yoff=-oy)
+                    level_map.occupancy.obstacle_occupy(level_map.tf_poly2mask(local_poly))
 
     def forbid(self, forbidden_zones: list[PositionRadius], level_id: str = ""):
         world_map = self.map_for_floor(level_id)

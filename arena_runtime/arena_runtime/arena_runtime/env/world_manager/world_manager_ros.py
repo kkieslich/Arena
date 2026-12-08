@@ -23,6 +23,7 @@ import PIL.Image
 import rclpy.logging
 import rclpy.qos
 import shapely
+import shapely.affinity
 import visualization_msgs.msg
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -133,6 +134,8 @@ class WorldManagerROS(MapServerHandler, WorldManager):
     _map_render_memo: dict[str, tuple[bytes, str]]
     _static_markers: list[visualization_msgs.msg.Marker] | None
     _served_map: tuple[bytes, str, Level] | None
+    _served_is_disk: bool
+    _statics_served: frozenset[tuple[str, tuple[tuple[float, float], ...]]]
     _mechanism_map_enabled: bool
     _mechanism_agents: tuple[str, ...]
     _mechanism_blocked: frozenset[str]
@@ -218,7 +221,7 @@ class WorldManagerROS(MapServerHandler, WorldManager):
                 description.render_map_files,
                 level_origins=level_origins,
                 resolution=_DEFAULT_RESOLUTION,
-                asset_color="black",
+                asset_color=None,
             )
             self._map_render_memo[world_name] = cached
         return cached
@@ -300,6 +303,8 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         self.update_world(world_map=world_map, world_description=world, multi_level_map=multi_level_map, static_footprints=static_footprints)
         self._mechanism_blocked = frozenset()
         self._mechanism_served = frozenset()
+        self._statics_served = frozenset()
+        self._served_map = None
 
         self._world_name = world_name
         self._world_mtime = world_view.mtime(world.sources)
@@ -308,15 +313,15 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         self._static_markers = None
         self.node.rosparam[str].set('world', world_name)
 
-        if self._map_server_present:
-            await self._push_map_source(world_view, world.level_ids, compacted_description, level_origins)
-
         await self._environment_manager.reset(purge=ObstacleLayer.WORLD)
         detected_walls: dict[str, Sequence[Wall]] = {}
         if disk_map is not None:
             if any(level.pedestrian_walls for level in world.all_levels):
                 detected_walls = {disk_level: tuple(disk_map.detect_walls())}
         await self._environment_manager.spawn_world_obstacles(self._world, detected_walls=detected_walls, world_map=world_map)
+
+        if self._map_server_present:
+            await self._push_map_source(world_view, world.level_ids, compacted_description, level_origins)
         self.node._publish_semantics_snapshot()
 
         return True
@@ -356,11 +361,68 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         if response.result > 0:
             raise RuntimeError(f'failed to load map for world {self._world_name}: status code {response.result}')
 
-    async def _load_map_to_server(self, png_bytes: bytes, map_yaml_text: str, description: Level) -> None:
-        """Shift+LoadMap+door-mask. Caller guarantees map_server is present. Applies the mechanism map if enabled."""
-        self._served_map = (png_bytes, map_yaml_text, description)
+    def _unshifted_static_polygons(self) -> dict[str, shapely.Polygon]:
+        cfg = self.node._realizer.get_config()
+        return {name: shapely.affinity.translate(poly, xoff=-cfg.x, yoff=-cfg.y) for name, poly in self._environment_manager.static_polygons.items() if not poly.is_empty}
+
+    def _unshifted_overridden_world_polygons(self) -> list[shapely.Polygon]:
+        cfg = self.node._realizer.get_config()
+        return [shapely.affinity.translate(poly, xoff=-cfg.x, yoff=-cfg.y) for poly in self._environment_manager.overridden_world_polygons() if not poly.is_empty]
+
+    @staticmethod
+    def _static_signature(polys: dict[str, shapely.Polygon]) -> frozenset[tuple[str, tuple[tuple[float, float], ...]]]:
+        return frozenset((name, tuple((round(float(c[0]), 4), round(float(c[1]), 4)) for c in poly.exterior.coords)) for name, poly in polys.items())
+
+    def _compose_served_png(
+        self,
+        png_bytes: bytes,
+        map_yaml_text: str,
+        description: Level,
+        blocked: frozenset[str],
+        static_polys: Sequence[shapely.Polygon],
+        *,
+        is_disk: bool,
+    ) -> bytes:
+        cleared = self._unshifted_overridden_world_polygons() if is_disk else ()
+        walls = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in description.all_walls] if cleared else ()
+        painted = mechanism_map.paint_polygons(
+            png_bytes,
+            map_yaml_text,
+            static_polys,
+            cleared_polygons=cleared,
+            wall_lines=walls,
+        )
+        return self._paint_blocked(painted, map_yaml_text, blocked)
+
+    async def _on_static_polygons_changed(self) -> None:
+        unshifted = self._unshifted_static_polygons()
+        if self._world_name:
+            self.sync_static_obstacles(unshifted.values())
+        if not self._map_server_present or self._served_map is None:
+            return
+        sig = self._static_signature(unshifted)
         blocked = self._mechanism_blocked if self._mechanism_map_enabled else frozenset()
-        await self._load_png_to_server(self._paint_blocked(png_bytes, map_yaml_text, blocked), map_yaml_text)
+        if sig == self._statics_served and blocked == self._mechanism_served:
+            return
+        png_bytes, map_yaml_text, description = self._served_map
+        is_disk = self._served_is_disk
+        composed = self._compose_served_png(png_bytes, map_yaml_text, description, blocked, tuple(unshifted.values()), is_disk=is_disk)
+        async with self._map_server_lock:
+            await self._load_png_to_server(composed, map_yaml_text)
+        self._statics_served = sig
+        self._mechanism_served = blocked
+        self._publish_door_mask(description, png_bytes, map_yaml_text)
+
+    async def _load_map_to_server(self, png_bytes: bytes, map_yaml_text: str, description: Level, *, is_disk: bool = False) -> None:
+        """Shift+LoadMap+door-mask. Caller guarantees map_server is present. Applies live static obstacles and mechanism map."""
+        self._served_map = (png_bytes, map_yaml_text, description)
+        self._served_is_disk = is_disk
+        unshifted = self._unshifted_static_polygons()
+        sig = self._static_signature(unshifted)
+        blocked = self._mechanism_blocked if self._mechanism_map_enabled else frozenset()
+        composed = self._compose_served_png(png_bytes, map_yaml_text, description, blocked, tuple(unshifted.values()), is_disk=is_disk)
+        await self._load_png_to_server(composed, map_yaml_text)
+        self._statics_served = sig
         self._mechanism_served = blocked
         self._publish_door_mask(description, png_bytes, map_yaml_text)
 
@@ -422,8 +484,13 @@ class WorldManagerROS(MapServerHandler, WorldManager):
             while self._served_map is not None and self._mechanism_served != self._mechanism_blocked:
                 blocked = self._mechanism_blocked
                 png_bytes, map_yaml_text, description = self._served_map
+                is_disk = self._served_is_disk
+                unshifted = self._unshifted_static_polygons()
+                sig = self._static_signature(unshifted)
+                composed = self._compose_served_png(png_bytes, map_yaml_text, description, blocked, tuple(unshifted.values()), is_disk=is_disk)
                 async with self._map_server_lock:
-                    await self._load_png_to_server(self._paint_blocked(png_bytes, map_yaml_text, blocked), map_yaml_text)
+                    await self._load_png_to_server(composed, map_yaml_text)
+                self._statics_served = sig
                 self._mechanism_served = blocked
                 self._publish_door_mask(description, png_bytes, map_yaml_text)
                 self._logger.info(f'mechanism map: {len(blocked)} door(s) served as occupied: {sorted(blocked)}')
@@ -439,7 +506,7 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         """Load an on-disk preview map and the image it names. Caller guarantees map_server is present."""
         map_yaml_text = map_yaml.read_text()
         png_bytes = (map_yaml.parent / yaml.safe_load(map_yaml_text)['image']).read_bytes()
-        await self._load_map_to_server(png_bytes, map_yaml_text, description)
+        await self._load_map_to_server(png_bytes, map_yaml_text, description, is_disk=True)
 
     async def _push_map_source(self, world_view: WorldView, level_ids: Sequence[str], description: Level | None, level_origins: dict[str, tuple[float, float]] | None) -> None:
         """Serve the map `debug.map_source` selects. Caller guarantees map_server is present."""
@@ -546,11 +613,14 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         self._map_render_memo = {}
         self._static_markers = None
         self._served_map = None
+        self._served_is_disk = False
+        self._statics_served = frozenset()
         self._mechanism_map_enabled = False
         self._mechanism_agents = ()
         self._mechanism_blocked = frozenset()
         self._mechanism_served = frozenset()
         self._mechanism_task = None
+        self._environment_manager.on_static_polygons_change(self._on_static_polygons_changed)
         self._world_markers_pub = self.node.create_publisher(
             visualization_msgs.msg.MarkerArray,
             'world_markers',

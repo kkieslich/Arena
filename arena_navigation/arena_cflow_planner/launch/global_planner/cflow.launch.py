@@ -10,7 +10,7 @@ from arena_rclpy_mixins.launch_argument import LaunchArgument
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
@@ -24,6 +24,11 @@ def generate_launch_description() -> LaunchDescription:
         "arena_env_node",
         default_value="",
         description="Name of the env node whose map and services the robot uses.",
+    )
+    env_namespace = LaunchArgument(
+        "env_namespace",
+        default_value="",
+        description="ROS namespace of the env the robot belongs to.",
     )
     namespace = LaunchArgument("namespace", description="ROS namespace of the robot.")
     frame = LaunchArgument("frame", description="Frame prefix of the robot.")
@@ -43,9 +48,7 @@ def generate_launch_description() -> LaunchDescription:
         description="DirectionalFlowPlanner variant ('directional' or 'isotropic').",
     )
 
-    planner_name = PythonExpression(
-        ['"cflow_isotropic" if "', kind.substitution, '" == "isotropic" else "cflow"']
-    )
+    planner_name = PythonExpression(['"cflow_isotropic" if "', kind.substitution, '" == "isotropic" else "cflow"'])
 
     nav2_launch = PathJoinSubstitution(
         [
@@ -71,6 +74,7 @@ def generate_launch_description() -> LaunchDescription:
             "train_mode": "true",
             "planner_only": "true",
             "arena_env_node": arena_env_node.substitution,
+            "env_namespace": LaunchConfiguration("env_namespace", default=""),
             "mobile_caps": mobile_caps.substitution,
             "sensors_json": sensors_json.substitution,
         }.items(),

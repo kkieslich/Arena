@@ -675,6 +675,10 @@ class GateSemantics(SemanticKind):
                 mech.node.get_logger().info(f"gate {entity!r} authored without `locked`, starting locked (default). Set params.locked to be explicit.")
         runtime = mech._door_runtime.get(entity)
         if runtime is None:
+            door_name = mech._elevator_doors.get(entity)
+            if door_name is not None:
+                runtime = mech._door_runtime.get(door_name)
+        if runtime is None:
             raise SemanticAttachError(f"gate {entity!r} has no door runtime")
         return cls(mech, entity, runtime.door, authorized, initial, params.get('unlock_on'), discrete, continuous, predicates)
 

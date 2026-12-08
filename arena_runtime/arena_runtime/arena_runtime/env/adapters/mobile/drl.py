@@ -190,6 +190,7 @@ class DrlAdapter(MobileAdapter):
                     use_sim_time=ctx.use_sim_time,
                     frame=ctx.frame,
                     arena_env_node=ctx.arena_env_node,
+                    env_namespace=ctx.env_namespace,
                     global_planner=self._global_planner if self._depends_global_plan else "none",
                     **kwargs,
                 ),

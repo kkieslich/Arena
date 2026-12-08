@@ -2,15 +2,57 @@
 
 #include <cmath>
 #include <cstring>
+#include <regex>
 #include <stdexcept>
 #include <utility>
 
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
 #include "tf2/LinearMath/Quaternion.h"
+#include "tf2/time.h"
 
 namespace arena_cflow_planner
 {
+
+namespace
+{
+
+std::string normalizeTopicPath(const std::string & raw)
+{
+  if (raw.empty()) {
+    return "";
+  }
+  std::string out;
+  out.reserve(raw.size());
+  bool prev_slash = false;
+  for (char ch : raw) {
+    if (ch == '/') {
+      if (!prev_slash) {
+        out.push_back(ch);
+      }
+      prev_slash = true;
+    } else {
+      out.push_back(ch);
+      prev_slash = false;
+    }
+  }
+  if (out.size() > 1U && out.back() == '/') {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string inferEnvMapFrameFromTopic(const std::string & topic)
+{
+  static const std::regex env_re(R"((?:^|/)(env_[0-9A-Za-z_]+)(?:/|$))");
+  std::smatch m;
+  if (std::regex_search(topic, m, env_re)) {
+    return m[1].str() + "/map";
+  }
+  return "";
+}
+
+}  // namespace
 
 void DirectionalFlowPlanner::configure(
   const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
@@ -36,6 +78,12 @@ void DirectionalFlowPlanner::configure(
     node, name_ + ".flow_key", rclcpp::ParameterValue(std::string("p_hat")));
   nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".flow_topic", rclcpp::ParameterValue(std::string("flow_grid")));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".env_map_frame", rclcpp::ParameterValue(std::string("")));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".env_offset_x", rclcpp::ParameterValue(0.0));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".env_offset_y", rclcpp::ParameterValue(0.0));
   nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".flow_topic_transient_local", rclcpp::ParameterValue(true));
   nav2_util::declare_parameter_if_not_declared(
@@ -68,12 +116,31 @@ void DirectionalFlowPlanner::configure(
     node, name_ + ".tolerance", rclcpp::ParameterValue(0.5));
   nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".orient_to_path", rclcpp::ParameterValue(true));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".enable_branch_hysteresis", rclcpp::ParameterValue(true));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".branch_separation_m", rclcpp::ParameterValue(1.5));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".corridor_tube_radius_m", rclcpp::ParameterValue(2.0));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".hysteresis_abs_margin", rclcpp::ParameterValue(0.75));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".hysteresis_rel_margin", rclcpp::ParameterValue(0.10));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".hysteresis_uturn_margin", rclcpp::ParameterValue(1.0));
+  nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".goal_reset_distance_m", rclcpp::ParameterValue(0.5));
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     node->get_parameter(name_ + ".flow_map_path", flow_map_path_);
     node->get_parameter(name_ + ".flow_key", flow_key_);
-    node->get_parameter(name_ + ".flow_topic", flow_topic_);
+    std::string raw_topic;
+    node->get_parameter(name_ + ".flow_topic", raw_topic);
+    flow_topic_ = normalizeTopicPath(raw_topic);
+    node->get_parameter(name_ + ".env_map_frame", env_map_frame_);
+    node->get_parameter(name_ + ".env_offset_x", params_.env_offset_x);
+    node->get_parameter(name_ + ".env_offset_y", params_.env_offset_y);
     node->get_parameter(name_ + ".flow_topic_transient_local", flow_topic_transient_local_);
     node->get_parameter(name_ + ".t_base", override_t_base_);
     node->get_parameter(name_ + ".duration", override_duration_);
@@ -90,6 +157,16 @@ void DirectionalFlowPlanner::configure(
     node->get_parameter(name_ + ".prevent_corner_cutting", params_.prevent_corner_cutting);
     node->get_parameter(name_ + ".tolerance", params_.tolerance);
     node->get_parameter(name_ + ".orient_to_path", orient_to_path_);
+    node->get_parameter(name_ + ".enable_branch_hysteresis", params_.enable_branch_hysteresis);
+    node->get_parameter(name_ + ".branch_separation_m", params_.branch_separation_m);
+    node->get_parameter(name_ + ".corridor_tube_radius_m", params_.corridor_tube_radius_m);
+    node->get_parameter(name_ + ".hysteresis_abs_margin", params_.hysteresis_abs_margin);
+    node->get_parameter(name_ + ".hysteresis_rel_margin", params_.hysteresis_rel_margin);
+    node->get_parameter(name_ + ".hysteresis_uturn_margin", params_.hysteresis_uturn_margin);
+    node->get_parameter(name_ + ".goal_reset_distance_m", params_.goal_reset_distance_m);
+
+    previous_cells_.clear();
+    has_previous_goal_ = false;
 
     if (!flow_map_path_.empty()) {
       std::string err;
@@ -104,9 +181,9 @@ void DirectionalFlowPlanner::configure(
   subscribeFlowTopic(node);
   RCLCPP_INFO(
     logger_,
-    "Configured DirectionalFlowPlanner '%s' (alpha_par=%.2f, alpha_opp=%.2f, alpha_s=%.2f, isotropic=%s, topic='%s')",
+    "Configured DirectionalFlowPlanner '%s' (alpha_par=%.2f, alpha_opp=%.2f, alpha_s=%.2f, isotropic=%s, topic='%s', env_frame='%s')",
     name_.c_str(), params_.alpha_parallel, params_.alpha_opposing, params_.alpha_standing,
-    params_.isotropic_mode ? "true" : "false", flow_topic_.c_str());
+    params_.isotropic_mode ? "true" : "false", flow_topic_.c_str(), env_map_frame_.c_str());
 }
 
 void DirectionalFlowPlanner::subscribeFlowTopic(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
@@ -172,6 +249,50 @@ bool DirectionalFlowPlanner::reloadFlowFileLocked(
   }
 }
 
+std::pair<double, double> DirectionalFlowPlanner::resolveEnvOffset(
+  double costmap_origin_x,
+  double costmap_origin_y,
+  const FlowGrid * flow,
+  const std::string & env_map_frame,
+  const std::string & flow_topic,
+  double manual_off_x,
+  double manual_off_y) const
+{
+  if (flow != nullptr && flow->frame_is_global) {
+    return {0.0, 0.0};
+  }
+
+  // 1. Authoritative runtime anchor TF published by WorldManagerROS after ConfirmWorld: `map` -> `<env_N>/map`.
+  std::string candidate_frame = env_map_frame;
+  while (!candidate_frame.empty() && candidate_frame.front() == '/') {
+    candidate_frame.erase(candidate_frame.begin());
+  }
+  if (candidate_frame.empty()) {
+    candidate_frame = inferEnvMapFrameFromTopic(flow_topic);
+  }
+  if (!candidate_frame.empty() && candidate_frame != global_frame_ && tf_ != nullptr) {
+    try {
+      if (tf_->canTransform(global_frame_, candidate_frame, tf2::TimePointZero)) {
+        const auto tf_msg = tf_->lookupTransform(global_frame_, candidate_frame, tf2::TimePointZero);
+        return {tf_msg.transform.translation.x, tf_msg.transform.translation.y};
+      }
+    } catch (const tf2::TransformException &) {
+      // Fall through to authored-map-origin or manual offset.
+    }
+  }
+
+  // 2. Exact runtime vs authored map origin delta (`shifted_map_origin - authored_map_origin`).
+  if (flow != nullptr && flow->has_authored_map_origin) {
+    return {
+      costmap_origin_x - flow->authored_map_origin_x,
+      costmap_origin_y - flow->authored_map_origin_y
+    };
+  }
+
+  // 3. Explicit parameter offset (0, 0 by default).
+  return {manual_off_x, manual_off_y};
+}
+
 void DirectionalFlowPlanner::activate()
 {
   auto node = node_.lock();
@@ -196,7 +317,8 @@ void DirectionalFlowPlanner::cleanup()
   flow_sub_.reset();
   std::lock_guard<std::mutex> lock(mutex_);
   flow_grid_.reset();
-  costmap_buffer_.clear();
+  previous_cells_.clear();
+  has_previous_goal_ = false;
 }
 
 rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParametersCallback(
@@ -265,6 +387,26 @@ rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParamete
         params_.tolerance = param.as_double();
       } else if (key == "orient_to_path") {
         orient_to_path_ = param.as_bool();
+      } else if (key == "env_map_frame") {
+        env_map_frame_ = param.as_string();
+      } else if (key == "env_offset_x") {
+        params_.env_offset_x = param.as_double();
+      } else if (key == "env_offset_y") {
+        params_.env_offset_y = param.as_double();
+      } else if (key == "enable_branch_hysteresis") {
+        params_.enable_branch_hysteresis = param.as_bool();
+      } else if (key == "branch_separation_m") {
+        params_.branch_separation_m = param.as_double();
+      } else if (key == "corridor_tube_radius_m") {
+        params_.corridor_tube_radius_m = param.as_double();
+      } else if (key == "hysteresis_abs_margin") {
+        params_.hysteresis_abs_margin = param.as_double();
+      } else if (key == "hysteresis_rel_margin") {
+        params_.hysteresis_rel_margin = param.as_double();
+      } else if (key == "hysteresis_uturn_margin") {
+        params_.hysteresis_uturn_margin = param.as_double();
+      } else if (key == "goal_reset_distance_m") {
+        params_.goal_reset_distance_m = param.as_double();
       } else if (key == "t_base") {
         override_t_base_ = param.as_double();
         reload_file = !next_path.empty();
@@ -278,7 +420,7 @@ rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParamete
         next_key = param.as_string();
         reload_file = !next_path.empty();
       } else if (key == "flow_topic") {
-        flow_topic_ = param.as_string();
+        flow_topic_ = normalizeTopicPath(param.as_string());
         resubscribe_topic = true;
       } else if (key == "flow_topic_transient_local") {
         flow_topic_transient_local_ = param.as_bool();
@@ -341,13 +483,24 @@ nav_msgs::msg::Path DirectionalFlowPlanner::createPlan(
 
   FlowParams params_snapshot;
   std::shared_ptr<const FlowGrid> flow_snapshot;
+  std::string env_frame_snapshot;
+  std::string flow_topic_snapshot;
+  std::vector<std::pair<int, int>> prev_cells_snapshot;
   bool orient_path = true;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     params_snapshot = params_;
     flow_snapshot = flow_grid_;
+    env_frame_snapshot = env_map_frame_;
+    flow_topic_snapshot = flow_topic_;
     orient_path = orient_to_path_;
+    if (has_previous_goal_ &&
+      std::hypot(goal.pose.position.x - previous_goal_x_, goal.pose.position.y - previous_goal_y_) <=
+      params_snapshot.goal_reset_distance_m)
+    {
+      prev_cells_snapshot = previous_cells_;
+    }
   }
 
   std::vector<unsigned char> local_costmap;
@@ -369,15 +522,22 @@ nav_msgs::msg::Path DirectionalFlowPlanner::createPlan(
     return global_path;
   }
 
+  const auto [resolved_off_x, resolved_off_y] = resolveEnvOffset(
+    origin_x, origin_y, flow_snapshot.get(),
+    env_frame_snapshot, flow_topic_snapshot,
+    params_snapshot.env_offset_x, params_snapshot.env_offset_y);
+  params_snapshot.env_offset_x = resolved_off_x;
+  params_snapshot.env_offset_y = resolved_off_y;
+
   const int start_mx = static_cast<int>(std::floor((start.pose.position.x - origin_x) / res));
   const int start_my = static_cast<int>(std::floor((start.pose.position.y - origin_y) / res));
   const int goal_mx = static_cast<int>(std::floor((goal.pose.position.x - origin_x) / res));
   const int goal_my = static_cast<int>(std::floor((goal.pose.position.y - origin_y) / res));
 
-  const PlanResult plan = planOnCostmap(
+  const PlanResult plan = planOnCostmapWithHysteresis(
     local_costmap.data(), size_x, size_y, res, origin_x, origin_y,
     start_mx, start_my, goal_mx, goal_my,
-    flow_snapshot.get(), params_snapshot, cancel_checker);
+    flow_snapshot.get(), params_snapshot, prev_cells_snapshot, cancel_checker);
 
   if (!plan.success || plan.cells.empty()) {
     RCLCPP_WARN(
@@ -391,6 +551,10 @@ nav_msgs::msg::Path DirectionalFlowPlanner::createPlan(
     std::lock_guard<std::mutex> lock(mutex_);
     last_lambdas_ = plan.lambdas;
     last_cost_ = plan.total_cost;
+    previous_cells_ = plan.cells;
+    has_previous_goal_ = true;
+    previous_goal_x_ = goal.pose.position.x;
+    previous_goal_y_ = goal.pose.position.y;
   }
 
   global_path.poses.reserve(plan.cells.size());

@@ -1,10 +1,12 @@
+global_costmap_plugins: ['static_layer', 'mask_overlay_layer', 'inflation_layer']
 planner_plugins: ['GridBased']
 planner_plugins_dict:
   GridBased:
     plugin: 'arena_cflow_planner::DirectionalFlowPlanner'
     flow_map_path: ''
     flow_key: 'p_hat'
-    flow_topic: '${env_namespace}/flow_grid'
+    flow_topic: '${flow_topic:-flow_grid}'
+    env_map_frame: '${env_map_frame:-}'
     flow_topic_transient_local: true
     alpha_parallel: 5.0
     alpha_opposing: 5.0
@@ -19,3 +21,10 @@ planner_plugins_dict:
     prevent_corner_cutting: false
     tolerance: 0.5
     orient_to_path: true
+    enable_branch_hysteresis: true
+    branch_separation_m: 1.5
+    corridor_tube_radius_m: 2.0
+    hysteresis_abs_margin: 0.75
+    hysteresis_rel_margin: 0.10
+    hysteresis_uturn_margin: 1.0
+    goal_reset_distance_m: 0.5
