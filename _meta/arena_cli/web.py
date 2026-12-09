@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -45,6 +46,9 @@ LAUNCH_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:=")
 SSH_SPEC_RE = re.compile(r"^(?:(?P<name>[^=:\s]+)=)?(?P<host>\[[^\]]+\]|[^=:\s]+)(?::(?P<remote>\S+))?$")
 MAX_BODY_BYTES = 65536
 MAX_HEADER_BYTES = 131072
+MAX_DOMAIN_ID = 232
+RERUN_GRPC_SERVICE = "rerun.sdk_comms.v1alpha1.MessageProxyService"
+RERUN_HUB_COOKIE = "arena_rerun_hub"
 
 
 def _default_page(repo_root: pathlib.Path | None = None) -> pathlib.Path:
@@ -785,6 +789,79 @@ def _decode_chunked(data: bytes) -> bytes:
     return bytes(out)
 
 
+def _match_rerun_grpc_parts(parts: list[str]) -> list[str] | None:
+    if len(parts) == 2 and parts[0] == RERUN_GRPC_SERVICE:
+        return parts
+    if len(parts) == 3 and parts[0] == "proxy" and parts[1] == RERUN_GRPC_SERVICE:
+        return parts[1:]
+    if parts == ["proxy"]:
+        return parts
+    return None
+
+
+def _cookie_value(cookie_header: str | None, name: str) -> str | None:
+    if not cookie_header:
+        return None
+    for item in cookie_header.split(";"):
+        if "=" not in item:
+            continue
+        key, val = item.split("=", 1)
+        if key.strip() == name:
+            return val.strip()
+    return None
+
+
+def _parse_live_ids(dom_raw: str, env_raw: str) -> tuple[int, int] | None:
+    if not (dom_raw.isdigit() and env_raw.isdigit()):
+        return None
+    dom, env = int(dom_raw), int(env_raw)
+    return (dom, env) if 0 <= dom <= MAX_DOMAIN_ID and env >= 0 else None
+
+
+def _hub_viewer_cookie(container: str, rest: list[str], query: str) -> str | None:
+    if not query or rest[:3] != ["api", "rerun", "viewer"] or rest[3:] not in ([], ["index.html"]):
+        return None
+    qs = urllib.parse.parse_qs(query)
+    dom_vals, env_vals = qs.get("domain_id"), qs.get("env_id")
+    if not dom_vals or not env_vals or (ids := _parse_live_ids(dom_vals[0], env_vals[0])) is None:
+        return None
+    return f"{RERUN_HUB_COOKIE}={urllib.parse.quote(container, safe='')}:{ids[0]}:{ids[1]}; Path=/; HttpOnly; SameSite=Lax"
+
+
+def _resolve_rerun_hub_route(
+    raw_path: str,
+    *,
+    referer: str | None,
+    cookie: str | None,
+    prefix: str,
+) -> tuple[str, int, int]:
+    split = urllib.parse.urlsplit(raw_path)
+    if split.query:
+        qs = urllib.parse.parse_qs(split.query)
+        tgt_vals, dom_vals, env_vals = qs.get("target"), qs.get("domain_id"), qs.get("env_id")
+        if tgt_vals and tgt_vals[0] and dom_vals and env_vals and (ids := _parse_live_ids(dom_vals[0], env_vals[0])) is not None:
+            return tgt_vals[0], ids[0], ids[1]
+    if referer:
+        ref = urllib.parse.urlsplit(referer)
+        ref_parts = [urllib.parse.unquote(part) for part in ref.path.split("/") if part]
+        if prefix:
+            mounted = [part for part in prefix.split("/") if part]
+            if ref_parts[: len(mounted)] == mounted:
+                ref_parts = ref_parts[len(mounted) :]
+        if ref_parts[:1] == ["t"] and len(ref_parts) >= 2 and ref_parts[1]:
+            ref_qs = urllib.parse.parse_qs(ref.query)
+            dom_vals, env_vals = ref_qs.get("domain_id"), ref_qs.get("env_id")
+            if dom_vals and env_vals and (ids := _parse_live_ids(dom_vals[0], env_vals[0])) is not None:
+                return ref_parts[1], ids[0], ids[1]
+    cookie_raw = _cookie_value(cookie, RERUN_HUB_COOKIE)
+    if cookie_raw and cookie_raw.count(":") >= 2:
+        tgt_enc, dom_part, env_part = cookie_raw.rsplit(":", 2)
+        tgt = urllib.parse.unquote(tgt_enc)
+        if tgt and (ids := _parse_live_ids(dom_part, env_part)) is not None:
+            return tgt, ids[0], ids[1]
+    raise HubError(400, "missing Rerun live stream route (target, domain_id, env_id)", "open Watch Live from a target dashboard")
+
+
 def _launch_tokens(args: object) -> list[str]:
     """key:=value launch arguments from a free-text field, one per whitespace-separated (shell-quoted) token."""
     if not isinstance(args, str):
@@ -861,14 +938,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         self.close_connection = True
         parts = [urllib.parse.unquote(part) for part in urllib.parse.urlsplit(self.path).path.split("/") if part]
-        if self.prefix:
+        grpc_parts = _match_rerun_grpc_parts(parts)
+        if grpc_parts is None and self.prefix:
             mounted = [part for part in self.prefix.split("/") if part]
             if parts[: len(mounted)] != mounted:
                 self._json({"error": f"this hub is served under {self.prefix}", "hint": f"open {self.prefix}/"}, 404)
                 return
             parts = parts[len(mounted) :]
+            grpc_parts = _match_rerun_grpc_parts(parts)
         try:
-            if parts[:1] == ["t"] and len(parts) >= 2:
+            if grpc_parts is not None:
+                container, dom_id, env_id = _resolve_rerun_hub_route(
+                    self.path,
+                    referer=self.headers.get("Referer"),
+                    cookie=self.headers.get("Cookie"),
+                    prefix=self.prefix,
+                )
+                self._proxy(method, container, ["api", "rerun", "live", str(dom_id), str(env_id), *grpc_parts], include_query=False)
+            elif parts[:1] == ["t"] and len(parts) >= 2:
                 self._proxy(method, parts[1], parts[2:])
             elif method in ("GET", "HEAD") and not parts:
                 self._page()
@@ -916,17 +1003,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         else:
             raise HubError(404, f"no hub endpoint {method} /hub/{'/'.join(rest)}")
 
-    def _proxy(self, method: str, container: str, rest: list[str]) -> None:
+    def _proxy(self, method: str, container: str, rest: list[str], *, include_query: bool = True) -> None:
         hub = self.hub
         target = hub.target(container)
         port = hub.connect(target)
-        raw_path = urllib.parse.urlsplit(self.path).path
+        split_url = urllib.parse.urlsplit(self.path)
+        raw_path, raw_query = split_url.path, split_url.query
         encoded_rest = "/".join(urllib.parse.quote(part, safe="@:=+,~-._") for part in rest)
         if encoded_rest and raw_path.endswith("/"):
             encoded_rest += "/"
         upstream = f"{target.base_path}/{encoded_rest}" if encoded_rest else (f"{target.base_path}/" if target.base_path else "/")
-        if query := urllib.parse.urlsplit(self.path).query:
-            upstream += f"?{query}"
+        if include_query and raw_query:
+            upstream += f"?{raw_query}"
         req_length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(req_length) if req_length > 0 else b""
         req_lines = [f"{method} {upstream} HTTP/1.1", f"Host: {target.host}:{port}", "Connection: close"]
@@ -969,17 +1057,47 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     for hname, hval in resp_headers:
                         if hname.lower() not in STRIP_RESPONSE_HEADERS:
                             self.send_header(hname, hval)
+                    if method in ("GET", "HEAD") and (hub_cookie := _hub_viewer_cookie(container, rest, raw_query)) is not None:
+                        self.send_header("Set-Cookie", hub_cookie)
+                    is_stream = content_type.lower().startswith(("text/event-stream", "application/grpc-web"))
                     if content_type.lower().startswith("text/event-stream") and "cache-control" not in header_map:
                         self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     if method != "HEAD":
+                        with contextlib.suppress(OSError):
+                            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         if remainder:
                             self.wfile.write(remainder)
                             self.wfile.flush()
-                        while body_chunk := sock.recv(65536):
-                            self.wfile.write(body_chunk)
-                            self.wfile.flush()
+                        if is_stream:
+                            sock.setblocking(False)
+                            client_sock = self.connection
+                            watch_client = True
+                            while not hub.halt.is_set():
+                                watched = [sock, client_sock] if watch_client else [sock]
+                                readable, _, _ = select.select(watched, [], [], 0.5)
+                                if sock in readable:
+                                    try:
+                                        body_chunk = sock.recv(65536)
+                                    except BlockingIOError:
+                                        body_chunk = None
+                                    if body_chunk == b"":
+                                        break
+                                    if body_chunk:
+                                        self.wfile.write(body_chunk)
+                                        self.wfile.flush()
+                                if watch_client and client_sock in readable:
+                                    try:
+                                        if not client_sock.recv(1, socket.MSG_PEEK):
+                                            break
+                                        watch_client = False
+                                    except BlockingIOError:
+                                        pass
+                        else:
+                            while body_chunk := sock.recv(65536):
+                                self.wfile.write(body_chunk)
+                                self.wfile.flush()
                     return
         except OSError as exc:
             if not headers_received:

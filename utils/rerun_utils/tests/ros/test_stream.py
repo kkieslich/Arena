@@ -131,3 +131,57 @@ def test_the_layout_adds_side_views_only_for_cameras_and_series() -> None:
     side = root.contents[1]
     assert [type(view).__name__ for view in side.contents] == ["Spatial2DView", "TimeSeriesView"]
     assert [type(view).__name__ for view in blueprint(displays[:1]).root_container.contents] == ["Spatial3DView"]
+
+
+def test_live_tf_mirror_settles_transient_roots_before_emitting_static_root_ties(tmp_path: Path) -> None:
+    from typing import Any, cast
+
+    from geometry_msgs.msg import TransformStamped
+    from tf2_msgs.msg import TFMessage
+
+    from rerun_utils.renderers._registry import BridgeNode
+    from rerun_utils.tf_mirror import TFMirror
+
+    class _StubNode:
+        def create_subscription(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    def _tf(parent: str, child: str) -> TransformStamped:
+        t = TransformStamped()
+        t.header.frame_id = parent
+        t.child_frame_id = child
+        t.transform.rotation.w = 1.0
+        return t
+
+    clock = Clock()
+    path = tmp_path / "live_tf.rrd"
+    rec = _recording(path)
+    stream = Stream(rec, max_rate_hz=0.0, sim_now=lambda: 1.0, clock=clock)
+    mirror = TFMirror(
+        cast("BridgeNode", cast("Any", _StubNode())),
+        stream,
+        env_id=0,
+        clock=clock,
+        root_settle_s=0.3,
+    )
+
+    mirror.on_tf(TFMessage(transforms=[_tf("map", "env_0/jackal/odom")]))
+    clock.now = 0.05
+    mirror.on_tf_static(
+        TFMessage(
+            transforms=[
+                _tf("env_0/jackal/mid_mount", "env_0/jackal/front_mount"),
+                _tf("env_0/jackal/chassis_link", "env_0/jackal/mid_mount"),
+                _tf("env_0/jackal/odom", "env_0/jackal/chassis_link"),
+                _tf("world", "map"),
+            ]
+        )
+    )
+    clock.now = 0.35
+    mirror.on_tf(TFMessage(transforms=[_tf("map", "env_0/jackal/odom")]))
+
+    chunks = _chunks(rec, path)
+    assert "/env_0/tf_roots/world" in chunks
+    assert "/env_0/tf_roots/map" not in chunks
+    assert "/env_0/tf_roots/env_0/jackal/mid_mount" not in chunks
+    assert "/env_0/tf_roots/env_0/jackal/chassis_link" not in chunks

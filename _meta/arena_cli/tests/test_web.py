@@ -1163,3 +1163,127 @@ else:
         server.shutdown()
         server.server_close()
         state.close()
+
+
+def test_hub_routes_root_rerun_grpc_web_streams_by_referer_cookie_and_prefix(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    seen: list[tuple[str, str, bytes]] = []
+
+    def _make_target_dashboard(tag: str) -> http.server.ThreadingHTTPServer:
+        class _DashHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/rerun/viewer/"):
+                    body = b"<!doctype html><html><body>viewer</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                payload = json.dumps({"app": "arena-evaluation", "data_root": f"/{tag}", "runtime": False, "runs": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((tag, self.path, raw))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/grpc-web+proto")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                msg = f"{tag}:{self.path}".encode()
+                for chunk in (b"\x00" + len(msg).to_bytes(4, "big") + msg, b"\x80\x00\x00\x00\x0fgrpc-status: 0\r\n"):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DashHandler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        return srv
+
+    dash_a = _make_target_dashboard("w_a")
+    dash_b = _make_target_dashboard("w_b")
+    state = web.Hub(
+        web.SERVE_COMMAND,
+        None,
+        urls=[
+            f"w_a=http://127.0.0.1:{dash_a.server_address[1]}",
+            f"w_b=http://127.0.0.1:{dash_b.server_address[1]}",
+        ],
+    )
+    server = web.HubServer(("127.0.0.1", 0), state, prefix="/arena")
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    host_base = f"http://127.0.0.1:{server.server_address[1]}"
+    grpc_url = f"{host_base}/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages"
+    try:
+        unrouted = urllib.request.Request(
+            grpc_url,
+            data=b"\x00\x00\x00\x00\x00",
+            headers={"Content-Type": "application/grpc-web+proto", "X-Grpc-Web": "1"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unrouted, timeout=5)
+        assert exc_info.value.code == 400
+
+        with urllib.request.urlopen(f"{host_base}/arena/t/w_a/api/rerun/viewer/?url=rerun%2Bhttp%3A%2F%2Flocalhost%2Fproxy&domain_id=90&env_id=0", timeout=5) as viewer_resp:
+            assert viewer_resp.status == 200
+            set_cookie = viewer_resp.headers.get("Set-Cookie") or ""
+            assert "arena_rerun_hub=w_a:90:0" in set_cookie
+
+        req_a = urllib.request.Request(
+            grpc_url,
+            data=b"\x00\x00\x00\x00\x00",
+            headers={
+                "Content-Type": "application/grpc-web+proto",
+                "X-Grpc-Web": "1",
+                "Referer": f"{host_base}/arena/t/w_a/api/rerun/viewer/?url=rerun%2Bhttp%3A%2F%2Flocalhost%2Fproxy&domain_id=90&env_id=0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req_a, timeout=5) as resp_a:
+            assert resp_a.status == 200
+            assert resp_a.headers.get("Content-Type") == "application/grpc-web+proto"
+            assert b"w_a:/api/rerun/live/90/0/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages" in resp_a.read()
+
+        req_b_cookie = urllib.request.Request(
+            grpc_url,
+            data=b"\x00\x00\x00\x00\x00",
+            headers={
+                "Content-Type": "application/grpc-web+proto",
+                "X-Grpc-Web": "1",
+                "Cookie": "arena_rerun_hub=w_b:91:2",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req_b_cookie, timeout=5) as resp_b:
+            assert resp_b.status == 200
+            assert b"w_b:/api/rerun/live/91/2/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages" in resp_b.read()
+
+        assert seen == [
+            ("w_a", "/api/rerun/live/90/0/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages", b"\x00\x00\x00\x00\x00"),
+            ("w_b", "/api/rerun/live/91/2/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages", b"\x00\x00\x00\x00\x00"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+        dash_a.shutdown()
+        dash_a.server_close()
+        dash_b.shutdown()
+        dash_b.server_close()
