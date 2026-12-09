@@ -109,44 +109,57 @@ def _split_data_fragment(spec: str, flag: str) -> tuple[str, str]:
 
 
 def remote_exec_script(remote: str, script: str, data_dir: str = "") -> str:
-    """Shell snippet for `--ssh` hosts: resolve container, bare-metal ROS 2 workspace, or local venv, then run `script`."""
-    inner = shlex.quote(f'_d="$ARENA_DATA_DIR"; {SOURCED}; export ARENA_DATA_DIR="$_d"; {script}' if data_dir else f"{SOURCED}; {script}")
-    data_init = f"D={shlex.quote(data_dir)}; " + 'case "$D" in "~") D="$HOME" ;; "~/"*) D="$HOME/${D#\\~/}" ;; esac; ' if data_dir else ""
-    exec_env = '-e "ARENA_DATA_DIR=$D" ' if data_dir else ""
-    bare_env = 'export ARENA_DATA_DIR="$D"; ' if data_dir else ""
-    py_data = 'ARENA_DATA_DIR="$D"' if data_dir else 'ARENA_DATA_DIR="${ARENA_DATA_DIR:-$ws/data}"'
-    run_cmd = (
-        f'DMOUNT=(); [ -d "$D" ] && [ "$D" != "$WS" ] && DMOUNT=(-v "$D:$D"); exec "$ENG" run --rm -i --network=host -e "ARENA_DATA_DIR=$D" "${{DMOUNT[@]}}" -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}'
-        if data_dir
-        else f'exec "$ENG" run --rm -i --network=host -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}'
-    )
+    """Shell snippet for `--ssh` hosts: resolve persistent dev container, ephemeral image, bare-metal ROS 2 workspace, or local venv, then run `script`."""
+    is_serve = "evaluation_cli serve" in script
+    inner = shlex.quote(f'_b="$ARENA_BENCHMARKS_ROOT"; {SOURCED}; export ARENA_BENCHMARKS_ROOT="$_b"; {script}{" --data-root \"$_b\"" if is_serve else ""}' if data_dir else f"{SOURCED}; {script}")
+    data_init = f"D={shlex.quote(data_dir)}; case \"$D\" in \"~\") D=\"$HOME\" ;; \"~/\"*) D=\"$HOME/${{D#\\~/}}\" ;; esac; if [ -d \"$D\" ]; then D=$(cd \"$D\" 2>/dev/null && pwd -P || printf \"%s\" \"$D\"); fi; " if data_dir else ""
+    exec_env = '-e "ARENA_BENCHMARKS_ROOT=$D" ' if data_dir else ""
+    bare_cmd = f'export ARENA_BENCHMARKS_ROOT="$D"; {script}{" --data-root \"$D\"" if is_serve else ""}' if data_dir else script
+    py_env = 'ARENA_BENCHMARKS_ROOT="$D"' if data_dir else 'ARENA_DATA_DIR="${ARENA_DATA_DIR:-$ws/data}"'
+    py_flag = ' --data-root "$D"' if data_dir else ""
     py_fallback = (
         'for ws in "${WS:-}" "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$ws" ] && [ -d "$ws/src/Arena/arena_evaluation/arena_evaluation" ] && { '
         'py="$ws/src/Arena/.venv/bin/python3"; [ -x "$py" ] || py=python3; '
-        f'{py_data} PYTHONPATH="$ws/src/Arena/arena_evaluation/arena_evaluation${{PYTHONPATH:+:$PYTHONPATH}}" '
-        'exec "$py" -m arena_evaluation.benchmark.cli serve --port 0 --exit-on-eof; }; done; '
-        if "evaluation_cli serve" in script
+        f'{py_env} PYTHONPATH="$ws/src/Arena/arena_evaluation/arena_evaluation${{PYTHONPATH:+:$PYTHONPATH}}" '
+        f'exec "$py" -m arena_evaluation.benchmark.cli serve --port 0 --exit-on-eof{py_flag}; }}; done; '
+        if is_serve
         else ""
+    )
+    dev_filter = (
+        '_is_dev() { local ins; ins=$("$ENG" inspect "$1" 2>/dev/null | tr -d " \\t\\n") || return 1; '
+        'case "$ins" in *"\\"AutoRemove\\":true"*|*"\\"ARENA_LANE="*|*"\\"ARENA_ROLE=lane\\""*) return 1 ;; esac; '
+        'printf "%s" "$ins" | grep -Eq "\\"ARENA_FORK=[^\\"]+" && return 1; '
+        'if printf "%s" "$ins" | grep -Fq "\\"Cmd\\":["; then '
+        'printf "%s" "$ins" | grep -Eq "\\"Cmd\\":\\[(\\"(/bin/)?(ba|z)?sh\\"|[^\\]]*sleep(\\",\\"|)?infinity[^\\]]*)\\]" || return 1; fi; '
+        "return 0; }; "
+    )
+    explicit_branch = (
+        f'WS=""; if [ -n "$T" ] && [ ! -d "$T" ]; then [ -n "$ENG" ] || {{ echo "no docker or podman on remote host for container $T" >&2; exit 1; }}; if [ -z "$D" ] || "$ENG" exec "$T" test -d "$D" >/dev/null 2>&1; then exec "$ENG" exec -i {exec_env}"$T" /entrypoint.sh bash --norc -c {inner}; fi; else WS="$T"; fi; '
+    )
+    ephemeral_run = (
+        'if [ -z "$WS" ]; then for cand in "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$cand" ] && [ -d "$cand" ] && { WS="$cand"; break; }; done; fi; '
+        'if [ -n "$WS" ] || [ -n "$D" ]; then IMG=$("$ENG" images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -E "(^|/)arena:" | grep -v "<none>" | head -n 1); '
+        'if [ -n "$IMG" ]; then VMOUNTS=(); [ -n "$WS" ] && VMOUNTS+=(-v "$WS:/opt/arena_ws"); [ -n "$D" ] && [ "$D" != "$WS" ] && VMOUNTS+=(-v "$D:$D"); '
+        f'exec "$ENG" run --rm -i --network=host {exec_env}"${{VMOUNTS[@]}}" "$IMG" /entrypoint.sh bash --norc -c {inner}; fi; fi; '
     )
     return (
         f"{data_init}T={shlex.quote(remote)}; "
         'case "$T" in "~") T="$HOME" ;; "~/"*) T="$HOME/${T#\\~/}" ;; esac; '
         'ENG=""; if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ENG=docker; '
         "elif command -v podman >/dev/null 2>&1; then ENG=podman; elif command -v docker >/dev/null 2>&1; then ENG=docker; fi; "
-        'if [ -n "$T" ] && [ ! -d "$T" ]; then [ -n "$ENG" ] || { echo "no docker or podman on remote host for container $T" >&2; exit 1; }; '
-        f'exec "$ENG" exec -i {exec_env}"$T" /entrypoint.sh bash --norc -c {inner}; fi; '
-        'WS="$T"; if [ -n "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ] && [ -f "$WS/install/setup.bash" ]; then '
-        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$WS/install/setup.bash" >/dev/null 2>&1; {bare_env}{script}; exit $?; fi; '
+        f"{dev_filter}{explicit_branch}"
+        'if [ -n "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ] && [ -f "$WS/install/setup.bash" ]; then '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$WS/install/setup.bash" >/dev/null 2>&1; {bare_cmd}; exit $?; fi; '
         'if [ -n "$ENG" ]; then CID=""; '
         'if [ -n "$WS" ]; then RWS=$(cd "$WS" 2>/dev/null && pwd -P || printf "%s" "$WS"); '
-        'for id in $("$ENG" ps -q 2>/dev/null); do "$ENG" inspect "$id" 2>/dev/null | tr -d " \\t" | grep -Fq "\\"Source\\":\\"$RWS\\"" && { CID="$id"; break; }; done; '
-        f'else for id in $("$ENG" ps -q --filter label={SERVICE_LABEL} 2>/dev/null); do [ -z "$CID" ] && CID="$id"; "$ENG" inspect "$id" 2>/dev/null | grep -Fq "\\"ARENA_FORK=" || {{ CID="$id"; break; }}; done; '
-        '[ -z "$CID" ] && CID=$("$ENG" ps --format "{{.ID}} {{.Image}}" 2>/dev/null | awk \'$2 ~ /(^|\\/)arena:/ {print $1; exit}\'); fi; '
+        'for id in $("$ENG" ps -q 2>/dev/null); do _is_dev "$id" && "$ENG" inspect "$id" 2>/dev/null | tr -d " \\t" | grep -Fq "\\"Source\\":\\"$RWS\\"" && { CID="$id"; break; }; done; '
+        f'elif [ -z "$T" ]; then for id in $("$ENG" ps -q --filter label={SERVICE_LABEL} 2>/dev/null); do _is_dev "$id" && {{ CID="$id"; break; }}; done; '
+        '[ -z "$CID" ] && for id in $("$ENG" ps --format "{{.ID}} {{.Image}}" 2>/dev/null | awk \'$2 ~ /(^|\\/)arena:/ {print $1}\'); do _is_dev "$id" && { CID="$id"; break; }; done; fi; '
+        'if [ -n "$CID" ] && [ -n "$D" ]; then "$ENG" exec "$CID" test -d "$D" >/dev/null 2>&1 || CID=""; fi; '
         f'[ -n "$CID" ] && exec "$ENG" exec -i {exec_env}"$CID" /entrypoint.sh bash --norc -c {inner}; '
-        'if [ -n "$WS" ]; then IMG=$("$ENG" images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -E "(^|/)arena:" | grep -v "<none>" | head -n 1); '
-        f'[ -n "$IMG" ] && {{ {run_cmd}; }}; fi; fi; '
-        'if [ -z "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ]; then for cand in "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$cand" ] && [ -f "$cand/install/setup.bash" ] && { '
-        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$cand/install/setup.bash" >/dev/null 2>&1; {bare_env}{script}; exit $?; }}; done; fi; '
+        f"{ephemeral_run}fi; "
+        'if [ -z "$T" ] && [ -f /opt/ros/jazzy/setup.bash ]; then for cand in "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$cand" ] && [ -f "$cand/install/setup.bash" ] && { '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$cand/install/setup.bash" >/dev/null 2>&1; {bare_cmd}; exit $?; }}; done; fi; '
         f'{py_fallback}echo "no running Arena container or workspace found on remote host" >&2; exit 1'
     )
 
@@ -189,7 +202,8 @@ class Target:
         if self.kind == "ssh":
             return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.ssh_host, f"bash --norc --noprofile -c {shlex.quote(remote_exec_script(self.remote, script, self.data_dir))}"]
         if self.data_dir:
-            return [self.engine, "exec", *(["-i"] if stdin else []), "-e", f"ARENA_DATA_DIR={self.data_dir}", self.container, "/entrypoint.sh", "bash", "--norc", "-c", f'_d="$ARENA_DATA_DIR"; {SOURCED}; export ARENA_DATA_DIR="$_d"; {script}']
+            flag = ' --data-root "$_b"' if "evaluation_cli serve" in script else ""
+            return [self.engine, "exec", *(["-i"] if stdin else []), "-e", f"ARENA_BENCHMARKS_ROOT={self.data_dir}", self.container, "/entrypoint.sh", "bash", "--norc", "-c", f'_b="$ARENA_BENCHMARKS_ROOT"; {SOURCED}; export ARENA_BENCHMARKS_ROOT="$_b"; {script}{flag}']
         return [self.engine, "exec", *(["-i"] if stdin else []), self.container, "/entrypoint.sh", "bash", "--norc", "-c", f"{SOURCED}; {script}"]
 
     def dashboard_state(self) -> str:
@@ -1033,18 +1047,19 @@ def main(argv: list[str] | None = None) -> int:
         description="One web hub over Arena runtimes and benchmark dashboards: local Docker/Podman containers, SSH hosts, and URLs. Runs until Ctrl-C.",
         epilog=(
             "Data roots & run layout:\n"
-            "  By convention, keep runs under <ws>/data (resolved via $ARENA_DATA_DIR/benchmarks/<run_id>)\n"
-            "  and label study intent with `--meta purpose=...` on `arena evaluation benchmark`.\n"
-            "  When a campaign lives outside <ws>/data, append `#data=DATA_ROOT` to `--ssh` or `--container`\n"
-            "  (sets ARENA_DATA_DIR on the target); use distinct `NAME=` prefixes for multiple roots on one host."
+            "  By convention, runs live under <ws>/data/benchmarks/<run_id> ($ARENA_DATA_DIR/benchmarks/<run_id>)\n"
+            "  and study intent is tagged with `--meta purpose=...` on `arena evaluation benchmark`.\n"
+            "  When a study/campaign stores run folders directly under <ROOT>/<run_id> outside <ws>/data/benchmarks,\n"
+            "  append `#data=ROOT` to `--ssh` or `--container` (passes ROOT as the explicit benchmarks root via\n"
+            "  ARENA_BENCHMARKS_ROOT / --data-root); use distinct `NAME=` prefixes for multiple roots on one host."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to listen on (default {DEFAULT_PORT})")
     parser.add_argument("--engine", choices=ENGINES, default="auto", help="local container engine (default auto: docker, else podman)")
-    parser.add_argument("--container", action="append", default=[], metavar="[NAME=]CONTAINER[#data=DATA_ROOT]", help="extra local container, optionally overriding ARENA_DATA_DIR via #data=DATA_ROOT (repeatable)")
-    parser.add_argument("--ssh", action="append", default=[], metavar="[NAME=]HOST[:TARGET][#data=DATA_ROOT]", help="ephemeral remote target over ssh, optionally overriding ARENA_DATA_DIR via #data=DATA_ROOT (repeatable)")
+    parser.add_argument("--container", action="append", default=[], metavar="[NAME=]CONTAINER[#data=ROOT]", help="extra local container, optionally serving explicit benchmarks root ROOT/<run_id> via #data=ROOT (repeatable)")
+    parser.add_argument("--ssh", action="append", default=[], metavar="[NAME=]HOST[:TARGET][#data=ROOT]", help="ephemeral remote target over ssh, optionally serving explicit benchmarks root ROOT/<run_id> via #data=ROOT (repeatable)")
     parser.add_argument("--url", action="append", default=[], metavar="NAME=URL", help="already-running arena evaluation serve URL (repeatable)")
     parser.add_argument("--only", default=None, metavar="REGEX", help="only forks whose name matches REGEX, dev containers always show")
     parser.add_argument("--serve-command", default=SERVE_COMMAND, help="the command each container runs for its dashboard, in a sourced shell")

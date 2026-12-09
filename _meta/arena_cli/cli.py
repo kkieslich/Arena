@@ -501,10 +501,10 @@ def web(args: list[str]) -> int:
     Listens on http://127.0.0.1:8760 until Ctrl-C and opens it in the browser when a display is set.
     Each container or `--ssh` target starts an ephemeral dashboard on demand and ends with the hub.
 
-    Standard run layout keeps runs under `<ws>/data` (`$ARENA_DATA_DIR/benchmarks/<run_id>`,
-    i.e. `<ws>/data/<run_id>` under the data root) and tags study intent via `--meta purpose=...`.
-    Append `#data=DATA_ROOT` to `--ssh` or `--container` when a study/campaign stores its data root
-    outside `<ws>/data` (pass multiple named `--ssh NAME=HOST...#data=...` targets for multiple roots).
+    Standard run layout keeps runs under `<ws>/data/benchmarks/<run_id>` (`$ARENA_DATA_DIR/benchmarks/<run_id>`)
+    and tags study intent via `--meta purpose=...`. Append `#data=BENCHMARKS_ROOT` to `--ssh` or `--container`
+    when a study/campaign holds `<run_id>/` directories directly under `<BENCHMARKS_ROOT>/<run_id>` outside
+    `<ws>/data/benchmarks` (pass multiple named `--ssh NAME=HOST...#data=...` targets for multiple roots).
     """
     from arena_cli import web as _web_mod
 
