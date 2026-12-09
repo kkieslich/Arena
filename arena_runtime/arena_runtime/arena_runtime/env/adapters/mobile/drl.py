@@ -362,7 +362,7 @@ class DrlAdapter(MobileAdapter):
 
         if self._edge_node is not None:
             payload = self._reset_payload(phase)
-            if self._edge_node.is_driving:
+            if getattr(self._edge_node, "is_driving", False):
                 self._edge_node.stage_phase_reset(
                     episode_id=str(id(phase)),
                     initial_state=payload,
@@ -422,21 +422,29 @@ class DrlAdapter(MobileAdapter):
     # ------------------------------------------------------------------
 
     async def on_reset(self, robot: RobotManager, ctx: ResetContext) -> None:
+        import uuid  # noqa: PLC0415
+
         import attrs  # noqa: PLC0415
 
         if self.client.is_done() is False:
             self.client.cancel()
-        if self._edge_node is not None and self._edge_node.is_driving:
+        if self._edge_node is not None and getattr(self._edge_node, "is_driving", False):
             await self._edge_node.request_cancel()
-        self._current_phase = None
         await super().on_reset(robot, ctx)
         self._parked = False
         state = robot.runner.active_state
         if state is not None and not state.dispatched and isinstance(state.phase, GoToPhase) and state.phase.dispatch and state.phase.pose is not None:
+            self._current_phase = None
             dispatched = attrs.evolve(state.phase, pose=robot.environment_manager.realize(state.phase.pose))
             state.dispatched = True
             await self.dispatch_phase(dispatched, robot)
             robot._note_goal_inputs(state)  # pylint: disable=protected-access
+        elif self._edge_node is not None and self._current_phase is not None:
+            assert isinstance(self._current_phase, GoToPhase)
+            await self._edge_node.request_reset(
+                episode_id=str(uuid.uuid4().hex),
+                initial_state=self._reset_payload(self._current_phase),
+            )
 
     async def before_move(
         self,
