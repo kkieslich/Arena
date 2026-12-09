@@ -300,6 +300,11 @@ class Adapter(ABC):
         """The signal the robot has sent for the active phase, None until it does."""
         return None
 
+    @property
+    def synchronizes_phase_judge(self) -> bool:
+        """Whether this adapter drives phase judging synchronously on its own lockstep planner tick."""
+        return False
+
     async def before_move(
         self,
         pose: Pose,

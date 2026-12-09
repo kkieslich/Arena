@@ -2,6 +2,7 @@
 
 import array
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -538,6 +539,8 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         self._older_agent_states: AgentFrameMsg | None = None
         self._prev_agent_states: AgentFrameMsg | None = None
         self._curr_agent_states: AgentFrameMsg | None = None
+        self._frame_history: tuple[tuple[int, AgentFrameMsg], ...] = ()
+        self._frame_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._engine_stamp_ns: int | None = None
         self._engine_dt_ns: int = round(self._ENGINE_DT_DEFAULT * 1e9)
         # sim time of the last reset that removed every agent: an engine frame stamped at or before it is the old episode's
@@ -736,7 +739,14 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self._older_agent_states = self._prev_agent_states
             self._prev_agent_states = curr
             self._curr_agent_states = msg
+            hist = getattr(self, "_frame_history", ())
+            self._frame_history = (*hist[-2:], (stamp_ns, msg))
             self._engine_stamp_ns = stamp_ns
+            waiters = getattr(self, "_frame_waiters", None)
+            if waiters:
+                for waiter_loop, waiter_ev in tuple(waiters):
+                    with contextlib.suppress(RuntimeError):
+                        waiter_loop.call_soon_threadsafe(waiter_ev.set)
             if self._input_barrier:
                 self.node.event_loop.call_soon_threadsafe(self._on_new_frame)
         # publish on receipt (the rate loop can race a stepped clock burst), but
@@ -920,23 +930,36 @@ class ArenaHumanSimulator(BaseHumanSimulator):
 
     def _interpolate_agent_states(self, now_ns: int) -> AgentFrameMsg | None:
         """Lerp between the two buffered agent states around the given timestamp, an empty frame at the engine's latest stamp once its agents are removed."""
-        curr = self._curr_agent_states
-        if curr is None:
-            if self._engine_stamp_ns is None:
-                return None
-            empty = AgentFrameMsg()
-            empty.header.stamp.sec = self._engine_stamp_ns // int(1e9)
-            empty.header.stamp.nanosec = self._engine_stamp_ns % int(1e9)
-            return empty
-        prev = self._prev_agent_states
-        if prev is None:
-            return curr
-        older = self._older_agent_states
-        if older is not None and now_ns < prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec:
-            prev, curr = older, prev
-
-        prev_ns = prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec
-        curr_ns = curr.header.stamp.sec * int(1e9) + curr.header.stamp.nanosec
+        history: tuple[tuple[int, AgentFrameMsg], ...] = getattr(self, "_frame_history", ())
+        if history:
+            if len(history) == 1:
+                return history[0][1]
+            prev_ns, prev = history[-2]
+            curr_ns, curr = history[-1]
+            for idx in range(len(history) - 2, -1, -1):
+                a_ns, a_msg = history[idx]
+                b_ns, b_msg = history[idx + 1]
+                prev_ns, prev = a_ns, a_msg
+                curr_ns, curr = b_ns, b_msg
+                if now_ns >= a_ns:
+                    break
+        else:
+            curr = self._curr_agent_states
+            if curr is None:
+                if self._engine_stamp_ns is None:
+                    return None
+                empty = AgentFrameMsg()
+                empty.header.stamp.sec = self._engine_stamp_ns // int(1e9)
+                empty.header.stamp.nanosec = self._engine_stamp_ns % int(1e9)
+                return empty
+            prev = self._prev_agent_states
+            if prev is None:
+                return curr
+            older = self._older_agent_states
+            if older is not None and now_ns < prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec:
+                prev, curr = older, prev
+            prev_ns = prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec
+            curr_ns = curr.header.stamp.sec * int(1e9) + curr.header.stamp.nanosec
         dt_ns = curr_ns - prev_ns
         if dt_ns <= 0:
             return curr
@@ -1043,19 +1066,133 @@ class ArenaHumanSimulator(BaseHumanSimulator):
     def coalesced_ticks(self) -> dict[str, int]:
         return dict(getattr(self, "_ticks_coalesced", {}))  # a simulator built without __init__ (tests) has none
 
-    async def sync_to_clock(self, t: Time) -> Pedestrians | None:
+    async def _await_engine_frame_for_clock(self, t_ns: int) -> bool:
         if not self._clock_started or self._episode_epoch_ns is None or self._engine_dt_ns <= 0:
-            return None
-        t_ns = t.sec * 1_000_000_000 + t.nanosec
+            return False
         if t_ns < self._episode_epoch_ns:
-            return None
+            return False
         max_due_ns = self._episode_epoch_ns + ((t_ns - self._episode_epoch_ns) // self._engine_dt_ns) * self._engine_dt_ns
         render_ns = max(self._episode_epoch_ns, t_ns - RENDER_LAG_FRAMES * self._engine_dt_ns)
         needed_ns = self._episode_epoch_ns + ((render_ns - self._episode_epoch_ns + self._engine_dt_ns - 1) // self._engine_dt_ns) * self._engine_dt_ns
         needed_ns = min(needed_ns, max_due_ns)
-        deadline = time.monotonic() + 0.25
-        while (self._engine_stamp_ns is None or self._engine_stamp_ns < needed_ns - 1_000_000) and time.monotonic() < deadline:
-            await asyncio.sleep(0.0005)
+        if self._engine_stamp_ns is None or self._engine_stamp_ns < needed_ns - 1_000_000:
+            waiters = getattr(self, "_frame_waiters", None)
+            if waiters is None:
+                waiters = set()
+                self._frame_waiters = waiters
+            loop = asyncio.get_running_loop()
+            ev = asyncio.Event()
+            entry = (loop, ev)
+            waiters.add(entry)
+            deadline = time.monotonic() + 5.0
+            try:
+                while self._engine_stamp_ns is None or self._engine_stamp_ns < needed_ns - 1_000_000:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    ev.clear()
+                    if self._engine_stamp_ns is not None and self._engine_stamp_ns >= needed_ns - 1_000_000:
+                        break
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=remaining)
+                    except TimeoutError:
+                        break
+            finally:
+                waiters.discard(entry)
+        if self._engine_stamp_ns is None or self._engine_stamp_ns < needed_ns - 1_000_000:
+            self._logger.warning(f"sync_to_clock timed out waiting for engine frame {needed_ns / 1e9:.3f}s (latest={None if self._engine_stamp_ns is None else round(self._engine_stamp_ns / 1e9, 3)}s)")
+        return True
+
+    def _has_body_pose_override(self) -> bool:
+        if len(self._possession):
+            return True
+        for owned in self._agent_gestures.values():
+            for g in owned:
+                if g.slot == "body" and g.render_pose_override:
+                    return True
+        return False
+
+    def _lerp_xyv_arrays(
+        self,
+        now_ns: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        history: tuple[tuple[int, AgentFrameMsg], ...] = getattr(self, "_frame_history", ())
+        if history:
+            if len(history) == 1:
+                only = history[0][1]
+                return (
+                    np.asarray(only.agent_id),
+                    np.asarray(only.x, dtype=np.float64),
+                    np.asarray(only.y, dtype=np.float64),
+                    np.asarray(only.vx, dtype=np.float64),
+                    np.asarray(only.vy, dtype=np.float64),
+                )
+            prev_ns, prev = history[-2]
+            curr_ns, curr = history[-1]
+            for idx in range(len(history) - 2, -1, -1):
+                a_ns, a_msg = history[idx]
+                b_ns, b_msg = history[idx + 1]
+                prev_ns, prev = a_ns, a_msg
+                curr_ns, curr = b_ns, b_msg
+                if now_ns >= a_ns:
+                    break
+        else:
+            curr = self._curr_agent_states
+            if curr is None:
+                if self._engine_stamp_ns is None:
+                    return None
+                empty = np.empty((0,), dtype=np.float64)
+                return np.empty((0,), dtype=np.int64), empty, empty, empty, empty
+            prev = self._prev_agent_states
+            if prev is None:
+                return (
+                    np.asarray(curr.agent_id),
+                    np.asarray(curr.x, dtype=np.float64),
+                    np.asarray(curr.y, dtype=np.float64),
+                    np.asarray(curr.vx, dtype=np.float64),
+                    np.asarray(curr.vy, dtype=np.float64),
+                )
+            older = self._older_agent_states
+            if older is not None and now_ns < prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec:
+                prev, curr = older, prev
+            prev_ns = prev.header.stamp.sec * int(1e9) + prev.header.stamp.nanosec
+            curr_ns = curr.header.stamp.sec * int(1e9) + curr.header.stamp.nanosec
+
+        curr_ids = np.asarray(curr.agent_id)
+        cx = np.array(curr.x, dtype=np.float64)
+        cy = np.array(curr.y, dtype=np.float64)
+        cvx = np.array(curr.vx, dtype=np.float64)
+        cvy = np.array(curr.vy, dtype=np.float64)
+        dt_ns = curr_ns - prev_ns
+        if dt_ns <= 0 or len(curr_ids) == 0:
+            return curr_ids, cx, cy, cvx, cvy
+
+        alpha = max(0.0, min(1.0, (now_ns - prev_ns) / dt_ns))
+        inv = 1.0 - alpha
+        prev_ids = np.asarray(prev.agent_id)
+        _, ci, pi = np.intersect1d(curr_ids, prev_ids, assume_unique=True, return_indices=True)
+        if self._teleport_stamps:
+            self._teleport_stamps = {agent_id: stamp for agent_id, stamp in self._teleport_stamps.items() if prev_ns < stamp}
+            keep = ~np.isin(curr_ids[ci], list(self._teleport_stamps))
+            ci, pi = ci[keep], pi[keep]
+        px = np.asarray(prev.x, dtype=np.float64)
+        py = np.asarray(prev.y, dtype=np.float64)
+        pvx = np.asarray(prev.vx, dtype=np.float64)
+        pvy = np.asarray(prev.vy, dtype=np.float64)
+        speed = np.maximum(np.hypot(cvx[ci], cvy[ci]), np.hypot(pvx[pi], pvy[pi]))
+        jumped = np.hypot(cx[ci] - px[pi], cy[ci] - py[pi]) > TELEPORT_JUMP_M + speed * dt_ns / 1e9
+        ci, pi = ci[~jumped], pi[~jumped]
+
+        cx[ci] = inv * px[pi] + alpha * cx[ci]
+        cy[ci] = inv * py[pi] + alpha * cy[ci]
+        cvx[ci] = inv * pvx[pi] + alpha * cvx[ci]
+        cvy[ci] = inv * pvy[pi] + alpha * cvy[ci]
+        return curr_ids, cx, cy, cvx, cvy
+
+    async def sync_to_clock(self, t: Time) -> Pedestrians | None:
+        t_ns = t.sec * 1_000_000_000 + t.nanosec
+        if not await self._await_engine_frame_for_clock(t_ns):
+            return None
         states = self._interpolate_agent_states(self._render_ns(t_ns))
         if states is None:
             return None
@@ -1063,6 +1200,44 @@ class ArenaHumanSimulator(BaseHumanSimulator):
         if len(self._possession):
             peds.pedestrians = self._possession.substitute(peds.pedestrians, t.to_seconds())
         return peds
+
+    async def sync_planner_observations(
+        self,
+        t: Time,
+    ) -> tuple[np.ndarray | Pedestrians, dict[str, tuple[float, float]]] | None:
+        if self._has_body_pose_override():
+            peds = await self.sync_to_clock(t)
+            if peds is None:
+                return None
+            cfg = self._realizer.get_config()
+            lx, ly = self._realizer.get_level_origin("")
+            ox_total = cfg.x + lx
+            oy_total = cfg.y + ly
+            fallback_map = {self.authored_name(p.name): (p.pose.position.x - ox_total, p.pose.position.y - oy_total) for p in peds.pedestrians}
+            return peds, fallback_map
+
+        t_ns = t.sec * 1_000_000_000 + t.nanosec
+        if not await self._await_engine_frame_for_clock(t_ns):
+            return None
+        arrays = self._lerp_xyv_arrays(self._render_ns(t_ns))
+        if arrays is None:
+            return None
+        agent_ids, xs, ys, vxs, vys = arrays
+        n = int(agent_ids.shape[0])
+        cfg = self._realizer.get_config()
+        ox, oy = cfg.x, cfg.y
+        det = np.empty((n, 5), dtype=np.float32)
+        if n > 0:
+            det[:, 0] = agent_ids.astype(np.float32)
+            det[:, 1] = (xs + ox).astype(np.float32)
+            det[:, 2] = (ys + oy).astype(np.float32)
+            det[:, 3] = vxs.astype(np.float32)
+            det[:, 4] = vys.astype(np.float32)
+        lx, ly = self._realizer.get_level_origin("")
+        names = self._agent_names
+        authored = self.authored_name
+        ped_map: dict[str, tuple[float, float]] = {authored(names.get(aid, str(aid))): (ex - lx, ey - ly) for aid, ex, ey in zip(agent_ids.tolist(), xs.tolist(), ys.tolist(), strict=True)}
+        return det, ped_map
 
     async def start_clock(self, epoch: Time) -> None:
         """Start the engine's tick clock, held since the reset's remove-all, at the episode start: its first tick is stamped `epoch`."""
@@ -2268,6 +2443,7 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             self._older_agent_states = None
             self._prev_agent_states = None
             self._curr_agent_states = None
+            self._frame_history = ()
             self._agent_gestures = {}
             self._agent_types = {}
             self._agent_sources = {}

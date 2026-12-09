@@ -191,19 +191,33 @@ class RobotManager(TickInFlight, NodeInterface):
         return self._adapter.controls_orientation if isinstance(self._adapter, MobileAdapter) else True
 
     @property
+    def synchronizes_phase_judge(self) -> bool:
+        adapter = getattr(self, "_adapter", None)
+        return bool(adapter is not None and getattr(adapter, "synchronizes_phase_judge", False))
+
+    def set_synced_pose(self, pose: Pose | None, sim_ns: int = 0) -> None:
+        self._synced_pose = None if pose is None else (pose, int(sim_ns))
+
+    @property
     def pose_stamped(self) -> tuple[Pose, rclpy.time.Time] | None:
         """Current map-frame pose with its TF stamp (None during reset/respawn windows)."""
+        synced: tuple[Pose, int] | None = getattr(self, "_synced_pose", None)
         base = self.base_frame
         try:
             t = self.node.tf_buffer.lookup_transform('map', base, rclpy.time.Time())
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException):
+            if synced is not None:
+                return synced[0], rclpy.time.Time(nanoseconds=synced[1])
             return None
+        tf_stamp = rclpy.time.Time.from_msg(t.header.stamp)
+        if synced is not None and synced[1] >= tf_stamp.nanoseconds:
+            return synced[0], rclpy.time.Time(nanoseconds=synced[1])
         tr = t.transform.translation
         pose = Pose(
             Position(tr.x, tr.y),
             Orientation.from_msg(t.transform.rotation),
         )
-        return pose, rclpy.time.Time.from_msg(t.header.stamp)
+        return pose, tf_stamp
 
     @property
     def pose(self) -> Pose | None:
@@ -318,6 +332,7 @@ class RobotManager(TickInFlight, NodeInterface):
 
         self._runner = TaskRunner(self._robot.name)
         self._placed = False
+        self._synced_pose: tuple[Pose, int] | None = None
         self._unsupported_kinds_logged = set()
         self._abort_episode = None
         self._on_collision = None
@@ -479,6 +494,7 @@ class RobotManager(TickInFlight, NodeInterface):
     def begin_episode(self) -> None:
         self._runner.begin_episode()
         self._placed = False
+        self._synced_pose = None
         self._phase_failure = None
         self._cabin_to_clear = ""
         self._adapterless_holds = set()
@@ -1240,6 +1256,7 @@ class RobotManager(TickInFlight, NodeInterface):
 
     async def move(self, pose: Pose) -> None:
         """Teleport the robot to ``pose``. Positioning only, no task dispatch."""
+        self._synced_pose = None
         self._start_pos = pose
         await self._apply_pose(pose)
         self._notify()

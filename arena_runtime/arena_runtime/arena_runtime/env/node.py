@@ -779,21 +779,115 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
 
     # SIM TICK
 
-    async def sync_for_planner_tick(self, t: Time) -> object | None:
-        peds = await self._human_simulator.sync_to_clock(t)
-        await self._step_sim_tick()
-        return peds
+    async def sync_for_planner_tick(
+        self,
+        t: Time,
+        *,
+        robot_name: str | None = None,
+        map_pose: tuple[float, float, float] | None = None,
+    ) -> object | None:
+        mgr = self._robots_manager.managers.get(robot_name) if (robot_name is not None and self._robots_manager is not None) else None
+        synced_pose: Pose | None = None
+        if mgr is not None and map_pose is not None:
+            synced_pose = Pose(Position(map_pose[0], map_pose[1]), Orientation.from_yaw(map_pose[2]))
+            mgr.set_synced_pose(synced_pose, t.to_nanoseconds())
+        peds_obs: object | None
+        pre_ped_map: Mapping[str, tuple[float, float]] | None = None
+        if hasattr(self._human_simulator, "sync_planner_observations"):
+            synced = await self._human_simulator.sync_planner_observations(t)  # type: ignore[attr-defined]
+            if synced is None:
+                peds_obs = None
+            else:
+                peds_obs, pre_ped_map = synced
+        else:
+            peds_obs = await self._human_simulator.sync_to_clock(t)
+        if mgr is not None and not self._reset_lock.locked():
+            await self._judge_synced_robot_tick(mgr, t, synced_pose, peds_obs, pre_ped_map=pre_ped_map)
+        return peds_obs
 
-    async def _step_sim_tick(self, *, force_fresh_pose: bool = False) -> None:
+    async def _judge_synced_robot_tick(
+        self,
+        mgr: RobotManager,
+        t: Time,
+        synced_pose: Pose | None,
+        peds: object | None,
+        *,
+        pre_ped_map: Mapping[str, tuple[float, float]] | None = None,
+    ) -> None:
+        if self._reset_lock.locked():
+            return
+        base_sample = self._sample if self._sample is not None else self._build_sample(at_time=t)
+        robots = dict(base_sample.robots)
+        pose_for_judge = synced_pose if synced_pose is not None else mgr.pose
+        if pose_for_judge is not None and mgr.placed:
+            local = self._environment_manager.ezilear(pose_for_judge)
+            robots[mgr.name] = (local.position.x, local.position.y, local.orientation.to_yaw())
+        ped_map: Mapping[str, tuple[float, float]]
+        if pre_ped_map is not None:
+            ped_map = pre_ped_map
+        else:
+            ped_list = getattr(peds, "pedestrians", None)
+            if ped_list is not None:
+                ped_map = {}
+                for ped in ped_list:
+                    lp = self._environment_manager.ezilear(Pose(Position(ped.pose.position.x, ped.pose.position.y), Orientation.identity()))
+                    ped_map[self._human_simulator.authored_name(ped.name)] = (lp.position.x, lp.position.y)
+            else:
+                ped_map = base_sample.peds
+        known = base_sample.known if (mgr.name in base_sample.known and ped_map.keys() <= base_sample.known) else (base_sample.known | frozenset(robots) | frozenset(ped_map))
+        sample = Sample(
+            t=t.to_seconds(),
+            robots=robots,
+            peds=ped_map,
+            field=self._semantic_value,
+            known=known,
+            clips=base_sample.clips,
+            walls=self._judge_walls,
+            family=self._semantic_family,
+            holding=base_sample.holding,
+        )
+        judged = robots.get(mgr.name)
+        if judged is not None and mgr.runner.active is not None:
+            mgr.publish_task_pose(Pose(Position(judged[0], judged[1]), Orientation.from_yaw(judged[2])))
+        if mgr.tick_task is not None and not mgr.tick_task.done():
+            await asyncio.wait([mgr.tick_task], timeout=_ROBOT_TICK_WAIT_S)
+        ended = self._collect_robot_ticks((mgr,))
+        if mgr.tick_task is None and mgr.name not in ended:
+            try:
+                transition = await mgr.tick(sample, self._judge_zones)
+            except Exception as exc:
+                reason = f"robot {mgr.name} tick failed: {exc!r}"
+                self.get_logger().warning(reason)
+                self._compromise(reason)
+            else:
+                if transition.ended is not None:
+                    ended[mgr.name] = transition.ended
+        if mgr.runner.changed:
+            mgr.runner.changed = False
+            self._semantics_dirty = True
+        if ended:
+            async with self._sim_tick_lock:
+                await self._on_tick(ended)
+                if self._semantics_dirty:
+                    self._publish_semantics_snapshot()
+
+    async def _step_sim_tick(
+        self,
+        *,
+        force_fresh_pose: bool = False,
+        sync_robot: str | None = None,
+        at_time: Time | None = None,
+    ) -> None:
         if self._reset_lock.locked():
             return
         async with self._sim_tick_lock:
-            now_ns = self.sim_time.to_nanoseconds()
-            if not force_fresh_pose and now_ns == self._last_sim_tick_ns:
+            tick_time = at_time if at_time is not None else self.sim_time
+            now_ns = tick_time.to_nanoseconds()
+            if not force_fresh_pose and sync_robot is None and now_ns == self._last_sim_tick_ns:
                 return
-            self._last_sim_tick_ns = now_ns
-            self._sample = self._build_sample()
-            await self._on_tick(await self._tick_robots())
+            self._last_sim_tick_ns = max(self._last_sim_tick_ns, now_ns)
+            self._sample = self._build_sample(at_time=tick_time)
+            await self._on_tick(await self._tick_robots(sync_robot=sync_robot))
             if self._semantics_dirty:
                 self._publish_semantics_snapshot()
 
@@ -812,7 +906,7 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
                 except Exception as exc:
                     self.get_logger().warning(f"sim tick failed: {exc!r}")
 
-    def _build_sample(self) -> Sample:
+    def _build_sample(self, *, at_time: Time | None = None) -> Sample:
         """World state of this tick in the flattened abstract frame the judge and the compacted world share."""
         robots: dict[str, tuple[float, float, float]] = {}
         if self._robots_manager is not None:
@@ -833,13 +927,14 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
         if holding != self._holding:
             self._holding = holding
             self._semantics_dirty = True
-        return Sample(t=self.sim_time.to_seconds(), robots=robots, peds=peds, field=self._semantic_value, known=frozenset(self._known_subjects), clips=clips, walls=self._judge_walls, family=self._semantic_family, holding=holding)
+        sample_t = (at_time if at_time is not None else self.sim_time).to_seconds()
+        return Sample(t=sample_t, robots=robots, peds=peds, field=self._semantic_value, known=frozenset(self._known_subjects), clips=clips, walls=self._judge_walls, family=self._semantic_family, holding=holding)
 
     def _wall_grid(self, compacted: Level) -> WallGrid:
         """The loaded world's walls rasterized the way the replay judge rasterizes them."""
         return WallGrid.of_level(compacted)
 
-    async def _tick_robots(self) -> dict[str, PhaseState]:
+    async def _tick_robots(self, *, sync_robot: str | None = None) -> dict[str, PhaseState]:
         """Tick every robot that is not still busy with an earlier tick, wait at most `_ROBOT_TICK_WAIT_S` for them, and
         return the phases that ended in the ticks done by now.
 
@@ -849,13 +944,21 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
         """
         if self._robots_manager is None:
             return {}
-        managers = list(self._robots_manager.managers.values())
+        all_managers = list(self._robots_manager.managers.values())
+        if sync_robot is not None:
+            managers = [m for m in all_managers if m.name == sync_robot]
+        else:
+            managers = [m for m in all_managers if not getattr(m, "synchronizes_phase_judge", False)]
         charging = self._chargers.step(self._sample, self._judge_zones)
         for manager in managers:
             judged = self._sample.robots.get(manager.name)
             if judged is not None and manager.runner.active is not None:
                 manager.publish_task_pose(Pose(Position(judged[0], judged[1]), Orientation.from_yaw(judged[2])))
             manager.publish_charge_power(charging.get(manager.name, 0.0))
+        if sync_robot is not None:
+            for manager in managers:
+                if manager.tick_task is not None and not manager.tick_task.done():
+                    await asyncio.wait([manager.tick_task], timeout=_ROBOT_TICK_WAIT_S)
         ended = self._collect_robot_ticks(managers)
         now = time.monotonic()
         started: list[asyncio.Task[Transition]] = []
@@ -867,13 +970,16 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
                 continue  # a late tick just ended a phase: the next one starts on the next tick, one ended phase per tick
             started.append(manager.start_tick(manager.tick(self._sample, self._judge_zones)))
         if started:
-            _, late = await asyncio.wait(started, timeout=_ROBOT_TICK_WAIT_S)
-            for manager in managers:
-                if manager.tick_task in late:
-                    manager.tick_detached = True
+            if sync_robot is not None:
+                await asyncio.gather(*started, return_exceptions=True)
+            else:
+                _, late = await asyncio.wait(started, timeout=_ROBOT_TICK_WAIT_S)
+                for manager in managers:
+                    if manager.tick_task in late:
+                        manager.tick_detached = True
         ended |= self._collect_robot_ticks(managers)
-        if any(manager.runner.changed for manager in managers):
-            for manager in managers:
+        if any(manager.runner.changed for manager in all_managers):
+            for manager in all_managers:
                 manager.runner.changed = False
             self._semantics_dirty = True
         return ended

@@ -11,12 +11,12 @@ pytest.importorskip("rclpy")
 
 from arena_humansim.core.interaction_kinds import InteractionType
 from arena_humansim_msgs.msg import AgentFrame, AgentGestures, AgentMeta, AgentState, Gesture
-from geometry_msgs.msg import Point
-from visualization_msgs.msg import Marker, MarkerArray
 from arena_runtime.env.realizer import Realizer
 from arena_runtime.humans.arena_humansim.arena_humansim import ArenaHumanSimulator, Seat, SeatHold
 from arena_runtime.humans.profile import default_profile
 from arena_runtime.humans.support import Support
+from geometry_msgs.msg import Point
+from visualization_msgs.msg import Marker, MarkerArray
 
 INTERPOLATED = {"header", "x", "y", "theta", "vx", "vy", "gait_phase"}
 
@@ -436,3 +436,32 @@ def test_no_render_inputs_while_a_ped_rests_tilts_or_is_possessed() -> None:
     assert adapter._render_inputs(RENDER_NS) is None
     adapter._tilted = False
     assert adapter._render_inputs(RENDER_NS) is not None
+
+
+def test_frame_history_ring_brackets_exact_50ms_chord_across_multi_tick_burst() -> None:
+    adapter = _adapter()
+    adapter._publish_pending = True
+    cols = {
+        "agent_id": [1],
+        "y": [0.0],
+        "theta": [0.0],
+        "vx": [2.0],
+        "vy": [0.0],
+        "desired_velocity": [1.4],
+        "radius": [0.3],
+        "kind": [AgentState.KIND_HUMAN],
+        "animation_state": [1],
+        "policy_idx": [0],
+        "gait_phase": [0.0],
+        "gait_cadence": [1.0],
+    }
+    xs = [0.0, 0.10, 0.30]
+    for k, x_val in enumerate(xs):
+        adapter._agent_states_callback(_frame(0, k * 50_000_000, x=[x_val], **cols))
+
+    lerped = adapter._interpolate_agent_states(25_000_000)
+    assert lerped is not None
+    assert lerped.x[0] == pytest.approx(0.05)
+    arrays = adapter._lerp_xyv_arrays(25_000_000)
+    assert arrays is not None
+    assert float(arrays[1][0]) == pytest.approx(0.05)

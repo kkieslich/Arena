@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, ClassVar
 from arena_robots.bringup.mobile.drl import DrlBringup
 from arena_robots.clients.goto_pose import GotoPoseClient
 from arena_robots.task_kinds import TaskKind
-from arena_robots_msgs.action import GotoPose
 from launch.actions import GroupAction
 
 from arena_runtime.env.adapters import AdapterCtx, AdapterMeta
@@ -129,6 +128,7 @@ class DrlAdapter(MobileAdapter):
         self._run_loop_task: asyncio.Task | None = None
         self._current_phase: TaskPhase | None = None
         self._parked = False
+        self._in_reset = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -362,7 +362,8 @@ class DrlAdapter(MobileAdapter):
 
         if self._edge_node is not None:
             payload = self._reset_payload(phase)
-            if getattr(self._edge_node, "is_driving", False):
+            in_active_episode = getattr(self, "_in_reset", False) is not True and (getattr(self._edge_node, "is_driving", False) is True or getattr(self._edge_node, "episode_active", False) is True)
+            if in_active_episode:
                 self._edge_node.stage_phase_reset(
                     episode_id=str(id(phase)),
                     initial_state=payload,
@@ -373,18 +374,20 @@ class DrlAdapter(MobileAdapter):
                     initial_state=payload,
                 )
 
-        if self.client.is_done() is False:
-            self.client.cancel()
-        goal = GotoPose.Goal()
-        goal.target = self._phase_to_pose_stamped(phase, robot)
-        goal.pose_tolerance, goal.yaw_tolerance = self._resolve_tolerances(phase, robot)
-        await self.client.send_goal(goal)
+        goal_pub = getattr(robot, "_goal_pub", None)
+        if goal_pub is not None:
+            goal_pub.publish(self._phase_to_pose_stamped(phase, robot))
 
     async def _on_pre_planner_tick(self, robot: RobotManager, t: Time) -> None:
         from arena_runtime.env.node import EnvNode  # noqa: PLC0415
 
         if isinstance(robot.node, EnvNode):
-            peds = await robot.node.sync_for_planner_tick(t)
+            pose_2d = self._edge_node.current_pose_2d() if self._edge_node is not None and hasattr(self._edge_node, "current_pose_2d") else None
+            peds = await robot.node.sync_for_planner_tick(
+                t,
+                robot_name=robot.name,
+                map_pose=pose_2d,
+            )
             if peds is not None and self._edge_node is not None:
                 self._edge_node.inject_observation("pedestrians", peds)
 
@@ -417,6 +420,11 @@ class DrlAdapter(MobileAdapter):
     def signal(self) -> str | None:
         return None if self._edge_node is None else (self._edge_node.signal or None)
 
+    @property
+    def synchronizes_phase_judge(self) -> bool:
+        task = getattr(self, "_run_loop_task", None)
+        return not getattr(self, "_in_reset", False) and self._edge_node is not None and task is not None and not task.done()
+
     # ------------------------------------------------------------------
     # Reset / move (mirrors Nav2Adapter pattern)
     # ------------------------------------------------------------------
@@ -426,25 +434,31 @@ class DrlAdapter(MobileAdapter):
 
         import attrs  # noqa: PLC0415
 
-        if self.client.is_done() is False:
-            self.client.cancel()
-        if self._edge_node is not None and getattr(self._edge_node, "is_driving", False):
-            await self._edge_node.request_cancel()
-        await super().on_reset(robot, ctx)
-        self._parked = False
-        state = robot.runner.active_state
-        if state is not None and not state.dispatched and isinstance(state.phase, GoToPhase) and state.phase.dispatch and state.phase.pose is not None:
-            self._current_phase = None
-            dispatched = attrs.evolve(state.phase, pose=robot.environment_manager.realize(state.phase.pose))
-            state.dispatched = True
-            await self.dispatch_phase(dispatched, robot)
-            robot._note_goal_inputs(state)  # pylint: disable=protected-access
-        elif self._edge_node is not None and self._current_phase is not None:
-            assert isinstance(self._current_phase, GoToPhase)
-            await self._edge_node.request_reset(
-                episode_id=str(uuid.uuid4().hex),
-                initial_state=self._reset_payload(self._current_phase),
-            )
+        self._in_reset = True
+        try:
+            if hasattr(self, "_clients") and self.client.is_done() is False:
+                self.client.cancel()
+            if self._edge_node is not None and hasattr(self._edge_node, "set_episode_active"):
+                self._edge_node.set_episode_active(False)
+            if self._edge_node is not None and getattr(self._edge_node, "is_driving", False):
+                await self._edge_node.request_cancel()
+            await super().on_reset(robot, ctx)
+            self._parked = False
+            state = robot.runner.active_state
+            if state is not None and not state.dispatched and isinstance(state.phase, GoToPhase) and state.phase.dispatch and state.phase.pose is not None:
+                self._current_phase = None
+                dispatched = attrs.evolve(state.phase, pose=robot.environment_manager.realize(state.phase.pose))
+                state.dispatched = True
+                await self.dispatch_phase(dispatched, robot)
+                robot._note_goal_inputs(state)  # pylint: disable=protected-access
+            elif self._edge_node is not None and self._current_phase is not None:
+                assert isinstance(self._current_phase, GoToPhase)
+                await self._edge_node.request_reset(
+                    episode_id=str(uuid.uuid4().hex),
+                    initial_state=self._reset_payload(self._current_phase),
+                )
+        finally:
+            self._in_reset = False
 
     async def before_move(
         self,
@@ -452,6 +466,8 @@ class DrlAdapter(MobileAdapter):
         robot: RobotManager,
     ) -> None:
         if self._edge_node is not None:
+            if hasattr(self._edge_node, "set_episode_active"):
+                self._edge_node.set_episode_active(False)
             await self._edge_node.request_cancel()
 
     async def on_move(

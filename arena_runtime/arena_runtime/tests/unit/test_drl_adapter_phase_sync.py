@@ -70,3 +70,28 @@ def test_dispatch_phase_stages_reset_when_already_driving() -> None:
     asyncio.run(adapter.dispatch_phase(phase2, robot))
     assert edge.request_reset.await_count == 1
     edge.stage_phase_reset.assert_called_once()
+
+
+def test_dispatch_phase_evaluates_in_process_without_external_goto_client() -> None:
+    adapter = _make_stub_adapter()
+    adapter._in_reset = False
+    edge = MagicMock()
+    edge.is_driving = True
+    edge.stage_phase_reset = MagicMock()
+    edge.current_pose_2d = MagicMock(return_value=(38.1565, 16.5569, 0.25))
+    adapter._edge_node = edge
+
+    loop_task = MagicMock()
+    loop_task.done.return_value = False
+    adapter._run_loop_task = loop_task
+    assert adapter.synchronizes_phase_judge is True
+
+    robot = MagicMock()
+    robot.name = "jackal"
+    robot.node.sim_time.to_msg.return_value = MagicMock()
+    phase = GoToPhase(pose=Pose(Position(32.50, 17.45, 0.0), Orientation.identity()))
+    asyncio.run(adapter.dispatch_phase(phase, robot))
+
+    adapter.client.send_goal.assert_not_called()
+    robot._goal_pub.publish.assert_called_once()
+    edge.stage_phase_reset.assert_called_once()

@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <regex>
 #include <sstream>
@@ -911,10 +913,14 @@ PlanResult planOnCostmap(
   const std::size_t start_idx = idx_of(start_mx, start_my);
   const std::size_t goal_idx = idx_of(goal_mx, goal_my);
 
-  std::vector<double> g_score(total_cells, std::numeric_limits<double>::infinity());
-  std::vector<int32_t> parent(total_cells, -1);
-  std::vector<int8_t> parent_step(total_cells, -1);
-  std::vector<uint8_t> closed(total_cells, 0U);
+  struct CellState
+  {
+    double g{std::numeric_limits<double>::infinity()};
+    int32_t parent{-1};
+    uint32_t seen_gen{0U};
+    uint32_t closed_gen{0U};
+    int8_t parent_step{-1};
+  };
 
   struct QueueNode
   {
@@ -926,23 +932,159 @@ PlanResult planOnCostmap(
     }
   };
 
-  std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>> open;
+  struct SearchScratch
+  {
+    std::vector<CellState> cells;
+    std::vector<QueueNode> heap_buf;
+    uint32_t gen{0U};
 
-  const auto heuristic = [&](int x, int y) noexcept -> double {
-      return resolution * std::hypot(static_cast<double>(x - goal_mx), static_cast<double>(y - goal_my));
+    uint32_t prepare(std::size_t n)
+    {
+      if (cells.size() < n) {
+        cells.assign(n, CellState{});
+        gen = 0U;
+      }
+      heap_buf.clear();
+      if (heap_buf.capacity() < (n >> 2U)) {
+        heap_buf.reserve(n >> 2U);
+      }
+      ++gen;
+      if (gen == 0U) {
+        for (auto & c : cells) {
+          c.seen_gen = 0U;
+          c.closed_gen = 0U;
+        }
+        gen = 1U;
+      }
+      return gen;
+    }
+  };
+
+  static std::mutex s_scratch_mutex;
+  static std::vector<std::unique_ptr<SearchScratch>> s_scratch_pool;
+
+  struct ScratchLease
+  {
+    std::unique_ptr<SearchScratch> ptr;
+    ScratchLease()
+    {
+      std::lock_guard<std::mutex> lk(s_scratch_mutex);
+      if (!s_scratch_pool.empty()) {
+        ptr = std::move(s_scratch_pool.back());
+        s_scratch_pool.pop_back();
+      } else {
+        ptr = std::make_unique<SearchScratch>();
+      }
+    }
+    ~ScratchLease()
+    {
+      if (ptr) {
+        std::lock_guard<std::mutex> lk(s_scratch_mutex);
+        if (s_scratch_pool.size() < 8U) {
+          s_scratch_pool.push_back(std::move(ptr));
+        }
+      }
+    }
+    ScratchLease(const ScratchLease &) = delete;
+    ScratchLease & operator=(const ScratchLease &) = delete;
+  } lease;
+
+  const uint32_t cur_gen = lease.ptr->prepare(total_cells);
+  CellState * const cells = lease.ptr->cells.data();
+  auto & heap = lease.ptr->heap_buf;
+  const std::greater<QueueNode> heap_cmp{};
+
+  const auto heap_push = [&](double f, std::size_t idx) {
+      heap.push_back(QueueNode{f, idx});
+      std::push_heap(heap.begin(), heap.end(), heap_cmp);
+    };
+  const auto heap_pop = [&]() noexcept -> QueueNode {
+      std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+      const QueueNode top = heap.back();
+      heap.pop_back();
+      return top;
     };
 
-  g_score[start_idx] = 0.0;
-  open.push(QueueNode{heuristic(start_mx, start_my), start_idx});
+  const auto heuristic = [&](int x, int y) noexcept -> double {
+      const double dx = static_cast<double>(x - goal_mx);
+      const double dy = static_cast<double>(y - goal_my);
+      return resolution * std::sqrt(dx * dx + dy * dy);
+    };
+
+  cells[start_idx] = CellState{0.0, -1, cur_gen, 0U, -1};
+  heap_push(heuristic(start_mx, start_my), start_idx);
 
   const auto & steps = precomputedSteps();
-  const bool use_flow = (flow_grid != nullptr && !flow_grid->empty());
+  const bool use_flow = (flow_grid != nullptr && !flow_grid->empty() && flow_grid->resolution > 0.0);
   const double a_par = params.effectiveAlphaParallel();
   const double a_opp = params.effectiveAlphaOpposing();
   const double a_std = params.effectiveAlphaStanding();
   const double cap = params.surcharge_cap_per_m;
   const double env_off_x = params.env_offset_x;
   const double env_off_y = params.env_offset_y;
+
+  std::array<double, 256> base_lut{};
+  std::array<uint8_t, 256> trav_lut{};
+  for (int c = 0; c < 256; ++c) {
+    const auto uc = static_cast<unsigned char>(c);
+    base_lut[static_cast<std::size_t>(c)] = cellBaseFactor(uc, params);
+    trav_lut[static_cast<std::size_t>(c)] = isTraversableCell(uc, params) ? 1U : 0U;
+  }
+
+  std::size_t zero_flow_slot = 0U;
+  std::vector<double> flow_sur;
+  std::vector<int32_t> col_fj;
+  std::vector<int32_t> row_fi;
+  int flow_nx = 0;
+  bool has_room_mask = false;
+  if (use_flow) {
+    flow_nx = flow_grid->nx;
+    const int flow_ny = flow_grid->ny;
+    const std::size_t n_flow = static_cast<std::size_t>(flow_nx) * static_cast<std::size_t>(flow_ny);
+    zero_flow_slot = n_flow;
+    has_room_mask = !flow_grid->room_mask.empty();
+    flow_sur.assign((n_flow + 1U) * 8U, 0.0);
+    for (std::size_t fc = 0U; fc < n_flow; ++fc) {
+      if (has_room_mask && flow_grid->room_mask[fc] == 0U) {
+        continue;
+      }
+      const double * pbc = flow_grid->pb.data() + fc * kTotalBins;
+      const double st_term = a_std * pbc[kStandingBin];
+      for (int s = 0; s < 8; ++s) {
+        double co = 0.0;
+        double opp = 0.0;
+        for (int b = 0; b < kHeadingBins; ++b) {
+          co += pbc[b] * steps[s].w_co[b];
+          opp += pbc[b] * steps[s].w_opp[b];
+        }
+        double sur = a_par * co + a_opp * opp + st_term;
+        if (cap > 0.0) {
+          sur = std::min(sur, cap);
+        }
+        flow_sur[fc * 8U + static_cast<std::size_t>(s)] = sur;
+      }
+    }
+    col_fj.resize(static_cast<std::size_t>(sx));
+    for (int x = 0; x < sx; ++x) {
+      const double lx = origin_x + (static_cast<double>(x) + 0.5) * resolution - env_off_x;
+      const int fj = static_cast<int>(std::floor((lx - flow_grid->origin_x) / flow_grid->resolution));
+      col_fj[static_cast<std::size_t>(x)] = (fj >= 0 && fj < flow_nx) ? fj : -1;
+    }
+    row_fi.resize(static_cast<std::size_t>(sy));
+    for (int y = 0; y < sy; ++y) {
+      const double ly = origin_y + (static_cast<double>(y) + 0.5) * resolution - env_off_y;
+      const int fi = static_cast<int>(std::floor((ly - flow_grid->origin_y) / flow_grid->resolution));
+      row_fi[static_cast<std::size_t>(y)] = (fi >= 0 && fi < flow_ny) ? fi : -1;
+    }
+  }
+  const auto flow_slot_of = [&](int x, int y) noexcept -> std::size_t {
+      const int fi = row_fi[static_cast<std::size_t>(y)];
+      const int fj = col_fj[static_cast<std::size_t>(x)];
+      if (fi < 0 || fj < 0) {
+        return zero_flow_slot;
+      }
+      return static_cast<std::size_t>(fi) * static_cast<std::size_t>(flow_nx) + static_cast<std::size_t>(fj);
+    };
 
   const double tol_cells_sq = (params.tolerance > 0.0) ?
     (params.tolerance / resolution) * (params.tolerance / resolution) : -1.0;
@@ -951,14 +1093,21 @@ PlanResult planOnCostmap(
 
   std::size_t reached_idx = total_cells;
 
-  while (!open.empty()) {
-    const QueueNode top = open.top();
-    open.pop();
+  std::array<std::ptrdiff_t, 8> step_off{};
+  for (int s = 0; s < 8; ++s) {
+    step_off[static_cast<std::size_t>(s)] =
+      static_cast<std::ptrdiff_t>(steps[s].dr) * static_cast<std::ptrdiff_t>(sx) +
+      static_cast<std::ptrdiff_t>(steps[s].dc);
+  }
 
-    if (closed[top.idx] != 0U) {
+  while (!heap.empty()) {
+    const QueueNode top = heap_pop();
+
+    CellState & u_cell = cells[top.idx];
+    if (u_cell.closed_gen == cur_gen) {
       continue;
     }
-    closed[top.idx] = 1U;
+    u_cell.closed_gen = cur_gen;
     ++result.expansions;
 
     if ((result.expansions & 0xFFFU) == 0U && cancel_checker && cancel_checker()) {
@@ -983,14 +1132,9 @@ PlanResult planOnCostmap(
       }
     }
 
-    const double base_u = cellBaseFactor(costmap[top.idx], params);
-    const double * pb_u = kZeroBins.data();
-    if (use_flow) {
-      const double wx_u = origin_x + (static_cast<double>(ux) + 0.5) * resolution;
-      const double wy_u = origin_y + (static_cast<double>(uy) + 0.5) * resolution;
-      pb_u = flow_grid->sampleWorld(wx_u, wy_u, env_off_x, env_off_y);
-    }
-    const double gu = g_score[top.idx];
+    const double base_u = base_lut[costmap[top.idx]];
+    const std::size_t fslot_u = use_flow ? (flow_slot_of(ux, uy) * 8U) : 0U;
+    const double gu = u_cell.g;
 
     for (int s = 0; s < 8; ++s) {
       const int vx = ux + steps[s].dc;
@@ -998,55 +1142,45 @@ PlanResult planOnCostmap(
       if (vx < 0 || vx >= sx || vy < 0 || vy >= sy) {
         continue;
       }
-      const std::size_t v_idx = idx_of(vx, vy);
-      if (closed[v_idx] != 0U || !isTraversableCell(costmap[v_idx], params)) {
+      const std::size_t v_idx = static_cast<std::size_t>(
+        static_cast<std::ptrdiff_t>(top.idx) + step_off[static_cast<std::size_t>(s)]);
+      if (trav_lut[costmap[v_idx]] == 0U) {
         continue;
       }
       if (allowed_mask != nullptr && (*allowed_mask)[v_idx] == 0U) {
         continue;
       }
+      CellState & v_cell = cells[v_idx];
+      if (v_cell.closed_gen == cur_gen) {
+        continue;
+      }
       if (params.prevent_corner_cutting && steps[s].dc != 0 && steps[s].dr != 0) {
-        if (!isTraversableCell(costmap[idx_of(vx, uy)], params) ||
-          !isTraversableCell(costmap[idx_of(ux, vy)], params))
-        {
+        const auto u_off = static_cast<std::ptrdiff_t>(top.idx);
+        const auto c1 = static_cast<std::size_t>(u_off + static_cast<std::ptrdiff_t>(steps[s].dc));
+        const auto c2 = static_cast<std::size_t>(
+          u_off + static_cast<std::ptrdiff_t>(steps[s].dr) * static_cast<std::ptrdiff_t>(sx));
+        if (trav_lut[costmap[c1]] == 0U || trav_lut[costmap[c2]] == 0U) {
           continue;
         }
       }
 
       const double edge_len = steps[s].unit_len * resolution;
-      const double base_v = cellBaseFactor(costmap[v_idx], params);
+      const double base_v = base_lut[costmap[v_idx]];
       double edge_cost = edge_len * 0.5 * (base_u + base_v);
 
       if (use_flow) {
-        const double wx_v = origin_x + (static_cast<double>(vx) + 0.5) * resolution;
-        const double wy_v = origin_y + (static_cast<double>(vy) + 0.5) * resolution;
-        const double * pb_v = flow_grid->sampleWorld(wx_v, wy_v, env_off_x, env_off_y);
-
-        double co_u = 0.0;
-        double opp_u = 0.0;
-        double co_v = 0.0;
-        double opp_v = 0.0;
-        for (int b = 0; b < kHeadingBins; ++b) {
-          co_u += pb_u[b] * steps[s].w_co[b];
-          opp_u += pb_u[b] * steps[s].w_opp[b];
-          co_v += pb_v[b] * steps[s].w_co[b];
-          opp_v += pb_v[b] * steps[s].w_opp[b];
-        }
-        double sur_u = a_par * co_u + a_opp * opp_u + a_std * pb_u[kStandingBin];
-        double sur_v = a_par * co_v + a_opp * opp_v + a_std * pb_v[kStandingBin];
-        if (cap > 0.0) {
-          sur_u = std::min(sur_u, cap);
-          sur_v = std::min(sur_v, cap);
-        }
+        const double sur_u = flow_sur[fslot_u + static_cast<std::size_t>(s)];
+        const double sur_v = flow_sur[flow_slot_of(vx, vy) * 8U + static_cast<std::size_t>(s)];
         edge_cost += edge_len * 0.5 * (sur_u + sur_v);
       }
 
       const double tentative_g = gu + edge_cost;
-      if (tentative_g < g_score[v_idx]) {
-        g_score[v_idx] = tentative_g;
-        parent[v_idx] = static_cast<int32_t>(top.idx);
-        parent_step[v_idx] = static_cast<int8_t>(s);
-        open.push(QueueNode{tentative_g + heuristic(vx, vy), v_idx});
+      if (v_cell.seen_gen != cur_gen || tentative_g < v_cell.g) {
+        v_cell.seen_gen = cur_gen;
+        v_cell.g = tentative_g;
+        v_cell.parent = static_cast<int32_t>(top.idx);
+        v_cell.parent_step = static_cast<int8_t>(s);
+        heap_push(tentative_g + heuristic(vx, vy), v_idx);
       }
     }
   }
@@ -1059,7 +1193,7 @@ PlanResult planOnCostmap(
   }
 
   result.success = true;
-  result.total_cost = g_score[reached_idx];
+  result.total_cost = cells[reached_idx].g;
 
   std::vector<std::size_t> rev_indices;
   for (std::size_t cur = reached_idx; ; ) {
@@ -1067,7 +1201,7 @@ PlanResult planOnCostmap(
     if (cur == start_idx) {
       break;
     }
-    const int32_t p = parent[cur];
+    const int32_t p = cells[cur].parent;
     if (p < 0) {
       return PlanResult{};
     }
@@ -1081,7 +1215,7 @@ PlanResult planOnCostmap(
     const int cy = static_cast<int>(rev_indices[k] / static_cast<std::size_t>(sx));
     result.cells.emplace_back(cx, cy);
     if (k > 0) {
-      const int s = parent_step[rev_indices[k]];
+      const int s = cells[rev_indices[k]].parent_step;
       const double edge_len = steps[s].unit_len * resolution;
       result.geometric_length += edge_len;
       if (use_flow) {
