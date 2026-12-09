@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import rclpy.node
 import rclpy.qos
 import rerun as rr
 from geometry_msgs.msg import TransformStamped
@@ -12,6 +12,9 @@ from tf2_msgs.msg import TFMessage
 
 from rerun_utils.entity_paths import ENV_ORIGIN, frame_name, root_path, tf_path
 from rerun_utils.stream import Stream
+
+if TYPE_CHECKING:
+    from rerun_utils.renderers._registry import BridgeNode
 
 SAME_TRANSFORM_TOLERANCE = 1e-5
 
@@ -34,6 +37,10 @@ class TFTree:
     @property
     def roots(self) -> frozenset[str]:
         return frozenset(self._roots)
+
+    def known(self, frame: str) -> bool:
+        clean = frame_name(frame)
+        return not clean or clean in self._children or clean in self._roots
 
     def ingest(self, child: str, parent: str) -> list[Tie]:
         """Record the transform of `child` into `parent`; the ties to log, whatever order transforms arrive in."""
@@ -70,7 +77,7 @@ class TFMirror:
     on `/` reach it, and untied again if a transform into it arrives later.
     """
 
-    def __init__(self, node: rclpy.node.Node, stream: Stream, env_id: int, tf_namespace: str = "") -> None:
+    def __init__(self, node: BridgeNode, stream: Stream, env_id: int, tf_namespace: str = "") -> None:
         self._node = node
         self._stream = stream
         self._env_id = env_id
@@ -79,26 +86,37 @@ class TFMirror:
         self._dyn_sub = node.create_subscription(
             TFMessage,
             f"{tf_namespace}/tf",
-            self._on_tf,
+            self.on_tf,
             rclpy.qos.QoSProfile(depth=100),
         )
         self._static_sub = node.create_subscription(
             TFMessage,
             f"{tf_namespace}/tf_static",
-            self._on_tf_static,
+            self.on_tf_static,
             rclpy.qos.QoSProfile(
                 depth=100,
                 durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
             ),
         )
 
-    def _on_tf(self, msg: TFMessage) -> None:
+    @property
+    def tree(self) -> TFTree:
+        return self._tree
+
+    def on_tf(self, msg: TFMessage) -> None:
         for t in msg.transforms:
             self._stream.offer(("tf", t.child_frame_id), lambda t=t: self._log(t, static=False))
 
-    def _on_tf_static(self, msg: TFMessage) -> None:
+    def on_tf_static(self, msg: TFMessage) -> None:
         for t in msg.transforms:
             self._log(t, static=True)
+
+    def ensure_root(self, frame_id: str) -> None:
+        """Tie an orphan frame (referenced by geometry when no transform mentions it) to `ENV_ORIGIN`."""
+        clean = frame_name(frame_id)
+        if clean and not self._tree.known(clean):
+            self._tree._roots.add(clean)
+            self._stream.fixed(root_path(self._env_id, clean), rr.Transform3D(child_frame=clean, parent_frame=ENV_ORIGIN))
 
     def _log(self, t: TransformStamped, static: bool) -> None:
         child, parent = frame_name(t.child_frame_id), frame_name(t.header.frame_id)

@@ -143,3 +143,15 @@ The renderer reads styling from `StyleSpec.from_json(d.style_json)`:
 - `color`, `alpha`, `line_width`, `enabled`, `decay`: honored when meaningful for the archetype.
 - `latched`: MARKER_ARRAY subscribes reliable + transient-local.
 - `extra={"rerun": {...}}` is the escape hatch (not used by any current renderer; reserved for future per-viz nudges).
+
+## Offline MCAP replay
+
+`rerun_utils.mcap_replay.ensure_episode_rrd(episode_path, *, out_path=None, force=False, max_rate_hz=20.0)` converts a
+recorded `episode_NNN/` directory (or direct `.mcap` file) into a cached `.rrd` beside the recording without starting a
+ROS 2 node, advancing the `Stream` rate limiter on simulated episode time and writing a `.rrd.meta.json` sidecar for
+fast cache hits.
+
+```bash
+mcap_to_rrd /path/to/episodes/episode_000
+python3 -m rerun_utils.scripts.mcap_to_rrd /path/to/episode_000.mcap --max-rate-hz 20
+```

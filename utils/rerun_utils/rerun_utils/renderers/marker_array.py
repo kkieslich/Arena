@@ -13,7 +13,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import rerun as rr
-from arena_rclpy_mixins.Time import TimeNode
 from arena_runtime_msgs.msg import AdapterDisplay, RobotDescriptor
 from arena_viz import DisplayKind, StyleSpec
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -21,7 +20,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from rerun_utils.entity_paths import display_path, frame_name, in_frame
 from rerun_utils.marker_geometry import convert
-from rerun_utils.renderers._registry import RendererCtx, register
+from rerun_utils.renderers._registry import BridgeNode, RendererCtx, register
 
 Group = tuple[str, str]
 
@@ -131,11 +130,11 @@ class MarkerLog:
 class ExpiryTimer:
     """Checks for lapsed markers every `EXPIRY_PERIOD_S` once a marker with a lifetime has arrived."""
 
-    def __init__(self, node: TimeNode, store: MarkerStore, on_expired: Callable[[], None]) -> None:
+    def __init__(self, node: BridgeNode, store: MarkerStore, on_expired: Callable[[], None]) -> None:
         self._node = node
         self._store = store
         self._on_expired = on_expired
-        self._timer = None
+        self._timer: object | None = None
 
     def now_ns(self) -> int:
         return self._node.sim_time.to_nanoseconds()
