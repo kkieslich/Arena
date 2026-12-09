@@ -476,11 +476,15 @@ def _srv_call(service: str, request: str) -> str:
         {
             "--port": "listen port, 8760 by default",
             "--listen": "bind address, 127.0.0.1 by default",
+            "--engine": "local container engine (auto, docker, podman)",
+            "--container": "extra local container [NAME=]CONTAINER[#data=DATA_ROOT]",
+            "--ssh": "ephemeral remote target [NAME=]HOST[:TARGET][#data=DATA_ROOT]",
+            "--url": "running dashboard URL NAME=http://HOST:PORT[/prefix]",
             "--prefix": "serve under this path, for a reverse proxy",
             "--only": "show only forks whose name matches this regex",
             "--no-open": "do not open the browser",
         },
-        valued=("--port", "--listen", "--prefix", "--only"),
+        valued=("--port", "--listen", "--engine", "--container", "--ssh", "--url", "--prefix", "--only"),
     ),
 )
 def web(args: list[str]) -> int:
@@ -488,10 +492,19 @@ def web(args: list[str]) -> int:
 
     \b
     Usage:
-      web [--port N] [--listen ADDR] [--prefix PATH] [--only REGEX] [--no-open]
+      web [--port N] [--listen ADDR] [--engine auto|docker|podman]
+          [--container [NAME=]CONTAINER[#data=DATA_ROOT]]
+          [--ssh [NAME=]HOST[:WS_OR_CONTAINER][#data=DATA_ROOT]]
+          [--url NAME=http://HOST:PORT[/prefix]]
+          [--prefix PATH] [--only REGEX] [--no-open]
 
     Listens on http://127.0.0.1:8760 until Ctrl-C and opens it in the browser when a display is set.
-    Each container's dashboard starts on first use through docker exec and ends with the hub.
+    Each container or `--ssh` target starts an ephemeral dashboard on demand and ends with the hub.
+
+    Standard run layout keeps runs under `<ws>/data` (`$ARENA_DATA_DIR/benchmarks/<run_id>`,
+    i.e. `<ws>/data/<run_id>` under the data root) and tags study intent via `--meta purpose=...`.
+    Append `#data=DATA_ROOT` to `--ssh` or `--container` when a study/campaign stores its data root
+    outside `<ws>/data` (pass multiple named `--ssh NAME=HOST...#data=...` targets for multiple roots).
     """
     from arena_cli import web as _web_mod
 

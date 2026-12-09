@@ -97,36 +97,56 @@ def detect_engine(choice: str = "auto") -> str:
     return "podman" if has_podman else "docker"
 
 
-def remote_exec_script(remote: str, script: str) -> str:
+def _split_data_fragment(spec: str, flag: str) -> tuple[str, str]:
+    """Split optional `#data=DATA_ROOT` off `spec`, returning `(base_spec, data_dir)`."""
+    base, sep, fragment = spec.strip().partition("#")
+    if not sep:
+        return base.strip(), ""
+    key, eq, value = fragment.strip().partition("=")
+    if key != "data" or not eq or not value.strip() or not base.strip() or "#" in value:
+        raise ValueError(f"{flag} fragment must be #data=DATA_ROOT, got {spec!r}")
+    return base.strip(), value.strip()
+
+
+def remote_exec_script(remote: str, script: str, data_dir: str = "") -> str:
     """Shell snippet for `--ssh` hosts: resolve container, bare-metal ROS 2 workspace, or local venv, then run `script`."""
-    inner = shlex.quote(f"{SOURCED}; {script}")
+    inner = shlex.quote(f'_d="$ARENA_DATA_DIR"; {SOURCED}; export ARENA_DATA_DIR="$_d"; {script}' if data_dir else f"{SOURCED}; {script}")
+    data_init = f"D={shlex.quote(data_dir)}; " + 'case "$D" in "~") D="$HOME" ;; "~/"*) D="$HOME/${D#\\~/}" ;; esac; ' if data_dir else ""
+    exec_env = '-e "ARENA_DATA_DIR=$D" ' if data_dir else ""
+    bare_env = 'export ARENA_DATA_DIR="$D"; ' if data_dir else ""
+    py_data = 'ARENA_DATA_DIR="$D"' if data_dir else 'ARENA_DATA_DIR="${ARENA_DATA_DIR:-$ws/data}"'
+    run_cmd = (
+        f'DMOUNT=(); [ -d "$D" ] && [ "$D" != "$WS" ] && DMOUNT=(-v "$D:$D"); exec "$ENG" run --rm -i --network=host -e "ARENA_DATA_DIR=$D" "${{DMOUNT[@]}}" -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}'
+        if data_dir
+        else f'exec "$ENG" run --rm -i --network=host -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}'
+    )
     py_fallback = (
         'for ws in "${WS:-}" "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$ws" ] && [ -d "$ws/src/Arena/arena_evaluation/arena_evaluation" ] && { '
         'py="$ws/src/Arena/.venv/bin/python3"; [ -x "$py" ] || py=python3; '
-        'ARENA_DATA_DIR="${ARENA_DATA_DIR:-$ws/data}" PYTHONPATH="$ws/src/Arena/arena_evaluation/arena_evaluation${PYTHONPATH:+:$PYTHONPATH}" '
+        f'{py_data} PYTHONPATH="$ws/src/Arena/arena_evaluation/arena_evaluation${{PYTHONPATH:+:$PYTHONPATH}}" '
         'exec "$py" -m arena_evaluation.benchmark.cli serve --port 0 --exit-on-eof; }; done; '
         if "evaluation_cli serve" in script
         else ""
     )
     return (
-        f"T={shlex.quote(remote)}; "
+        f"{data_init}T={shlex.quote(remote)}; "
         'case "$T" in "~") T="$HOME" ;; "~/"*) T="$HOME/${T#\\~/}" ;; esac; '
         'ENG=""; if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ENG=docker; '
-        'elif command -v podman >/dev/null 2>&1; then ENG=podman; elif command -v docker >/dev/null 2>&1; then ENG=docker; fi; '
+        "elif command -v podman >/dev/null 2>&1; then ENG=podman; elif command -v docker >/dev/null 2>&1; then ENG=docker; fi; "
         'if [ -n "$T" ] && [ ! -d "$T" ]; then [ -n "$ENG" ] || { echo "no docker or podman on remote host for container $T" >&2; exit 1; }; '
-        f'exec "$ENG" exec -i "$T" /entrypoint.sh bash --norc -c {inner}; fi; '
+        f'exec "$ENG" exec -i {exec_env}"$T" /entrypoint.sh bash --norc -c {inner}; fi; '
         'WS="$T"; if [ -n "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ] && [ -f "$WS/install/setup.bash" ]; then '
-        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$WS/install/setup.bash" >/dev/null 2>&1; {script}; fi; '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$WS/install/setup.bash" >/dev/null 2>&1; {bare_env}{script}; exit $?; fi; '
         'if [ -n "$ENG" ]; then CID=""; '
         'if [ -n "$WS" ]; then RWS=$(cd "$WS" 2>/dev/null && pwd -P || printf "%s" "$WS"); '
         'for id in $("$ENG" ps -q 2>/dev/null); do "$ENG" inspect "$id" 2>/dev/null | tr -d " \\t" | grep -Fq "\\"Source\\":\\"$RWS\\"" && { CID="$id"; break; }; done; '
         f'else for id in $("$ENG" ps -q --filter label={SERVICE_LABEL} 2>/dev/null); do [ -z "$CID" ] && CID="$id"; "$ENG" inspect "$id" 2>/dev/null | grep -Fq "\\"ARENA_FORK=" || {{ CID="$id"; break; }}; done; '
         '[ -z "$CID" ] && CID=$("$ENG" ps --format "{{.ID}} {{.Image}}" 2>/dev/null | awk \'$2 ~ /(^|\\/)arena:/ {print $1; exit}\'); fi; '
-        f'[ -n "$CID" ] && exec "$ENG" exec -i "$CID" /entrypoint.sh bash --norc -c {inner}; '
+        f'[ -n "$CID" ] && exec "$ENG" exec -i {exec_env}"$CID" /entrypoint.sh bash --norc -c {inner}; '
         'if [ -n "$WS" ]; then IMG=$("$ENG" images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -E "(^|/)arena:" | grep -v "<none>" | head -n 1); '
-        f'[ -n "$IMG" ] && exec "$ENG" run --rm -i --network=host -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}; fi; fi; '
+        f'[ -n "$IMG" ] && {{ {run_cmd}; }}; fi; fi; '
         'if [ -z "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ]; then for cand in "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$cand" ] && [ -f "$cand/install/setup.bash" ] && { '
-        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$cand/install/setup.bash" >/dev/null 2>&1; {script}; }}; done; fi; '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$cand/install/setup.bash" >/dev/null 2>&1; {bare_env}{script}; exit $?; }}; done; fi; '
         f'{py_fallback}echo "no running Arena container or workspace found on remote host" >&2; exit 1'
     )
 
@@ -149,6 +169,7 @@ class Target:
     base_path: str = ""
     ssh_host: str = ""
     remote: str = ""
+    data_dir: str = ""
     tunnel: subprocess.Popen[str] | None = None
     connected: bool = False
     data_root: str | None = None
@@ -162,12 +183,14 @@ class Target:
 
     @property
     def url(self) -> str:
-        return f'/t/{urllib.parse.quote(self.id)}'
+        return f"/t/{urllib.parse.quote(self.id)}"
 
     def exec_argv(self, script: str, *, stdin: bool = False) -> list[str]:
         if self.kind == "ssh":
-            return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.ssh_host, f"bash --norc --noprofile -c {shlex.quote(remote_exec_script(self.remote, script))}"]
-        return [self.engine, 'exec', *(['-i'] if stdin else []), self.container, '/entrypoint.sh', 'bash', '--norc', '-c', f'{SOURCED}; {script}']
+            return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.ssh_host, f"bash --norc --noprofile -c {shlex.quote(remote_exec_script(self.remote, script, self.data_dir))}"]
+        if self.data_dir:
+            return [self.engine, "exec", *(["-i"] if stdin else []), "-e", f"ARENA_DATA_DIR={self.data_dir}", self.container, "/entrypoint.sh", "bash", "--norc", "-c", f'_d="$ARENA_DATA_DIR"; {SOURCED}; export ARENA_DATA_DIR="$_d"; {script}']
+        return [self.engine, "exec", *(["-i"] if stdin else []), self.container, "/entrypoint.sh", "bash", "--norc", "-c", f"{SOURCED}; {script}"]
 
     def dashboard_state(self) -> str:
         if self.kind == "url":
@@ -180,17 +203,23 @@ class Target:
         return "failed" if self.error else "down"
 
 
-def parse_container_spec(spec: str) -> tuple[str | None, str]:
-    """Parse `[NAME=]CONTAINER` for `--container`."""
-    raw = spec.strip()
+def parse_container_entry(spec: str) -> tuple[str | None, str, str]:
+    """Parse `[NAME=]CONTAINER[#data=DATA_ROOT]` for `--container`."""
+    raw, data_dir = _split_data_fragment(spec, "--container")
     if "=" in raw:
         alias, ref = (part.strip() for part in raw.split("=", 1))
         if not alias or not ref:
-            raise ValueError(f"--container expects [NAME=]CONTAINER, got {spec!r}")
-        return alias, ref
+            raise ValueError(f"--container expects [NAME=]CONTAINER[#data=DATA_ROOT], got {spec!r}")
+        return alias, ref, data_dir
     if not raw:
         raise ValueError("--container cannot be empty")
-    return None, raw
+    return None, raw, data_dir
+
+
+def parse_container_spec(spec: str) -> tuple[str | None, str]:
+    """Parse `[NAME=]CONTAINER[#data=DATA_ROOT]`, returning `(alias, container)`."""
+    alias, ref, _ = parse_container_entry(spec)
+    return alias, ref
 
 
 def parse_url_spec(spec: str) -> Target:
@@ -207,17 +236,27 @@ def parse_url_spec(spec: str) -> Target:
 
 
 def parse_ssh_spec(spec: str) -> Target:
-    """Parse `[NAME=]HOST[:PATH_OR_CONTAINER]` for `--ssh`."""
-    match = SSH_SPEC_RE.fullmatch(spec.strip())
+    """Parse `[NAME=]HOST[:PATH_OR_CONTAINER][#data=DATA_ROOT]` for `--ssh`."""
+    base, data_dir = _split_data_fragment(spec, "--ssh")
+    match = SSH_SPEC_RE.fullmatch(base)
     if match is None:
         raise ValueError(f"invalid --ssh spec {spec!r}")
     ssh_host, remote = match.group("host"), match.group("remote") or ""
     name = match.group("name") or ssh_host.rsplit("@", 1)[-1].strip("[]")
-    return Target(container=f"ssh://{ssh_host}{f':{remote}' if remote else ''}", name=name, kind="ssh", state="running", ssh_host=ssh_host, remote=remote)
+    label = f"ssh://{ssh_host}{f':{remote}' if remote else ''}{f'#data={data_dir}' if data_dir else ''}"
+    return Target(container=label, name=name, kind="ssh", state="running", ssh_host=ssh_host, remote=remote, data_dir=data_dir)
 
 
-def parse_containers(inspected: list[dict[str, typing.Any]], *, engine: str = "docker", explicit_names: dict[str, str | None] | None = None, compose_ids: set[str] | None = None) -> list[Target]:
+def parse_containers(
+    inspected: list[dict[str, typing.Any]],
+    *,
+    engine: str = "docker",
+    explicit_names: dict[str, str | None] | None = None,
+    explicit_entries: typing.Sequence[tuple[str | None, str, str]] | None = None,
+    compose_ids: set[str] | None = None,
+) -> list[Target]:
     """Targets from `docker/podman inspect` output: the arena service containers, forks named by their ARENA_FORK, plus `--container` entries."""
+    entries = list(explicit_entries) if explicit_entries is not None else [(alias, ref, "") for ref, alias in (explicit_names or {}).items()]
     targets: list[Target] = []
     seen: set[str] = set()
     for entry in inspected:
@@ -227,11 +266,19 @@ def parse_containers(inspected: list[dict[str, typing.Any]], *, engine: str = "d
         seen.add(cid or cname)
         env = dict(item.split("=", 1) for item in (entry.get("Config", {}).get("Env") or []) if isinstance(item, str) and "=" in item)
         fork_name = env.get("ARENA_FORK", "")
-        matched = next(((True, alias) for ref, alias in (explicit_names or {}).items() if ref in (cid, cname) or (cid and cid.startswith(ref))), (False, None))
+        state = str(entry["State"]["Status"])
+        matches = [(alias, data_dir) for alias, ref, data_dir in entries if ref in (cid, cname) or (cid and cid.startswith(ref))]
         is_compose = compose_ids is None or cid in compose_ids or cname in compose_ids
-        name = matched[1] or (fork_name or ("dev" if is_compose or not matched[0] else cname))
-        kind = "container" if (matched[1] or (matched[0] and not is_compose)) else ("fork" if fork_name else "dev")
-        targets.append(Target(container=cname, name=name, kind=kind, state=str(entry["State"]["Status"]), engine=engine))
+        if is_compose and not any(alias is None and not data_dir for alias, data_dir in matches):
+            default_name = fork_name or "dev"
+            if not any((alias or fork_name or cname) == default_name for alias, _ in matches):
+                targets.append(Target(container=cname, name=default_name, kind="fork" if fork_name else "dev", state=state, engine=engine))
+        for alias, data_dir in matches:
+            name = alias or (fork_name or ("dev" if is_compose and not data_dir else cname))
+            kind = "container" if (alias or data_dir or not is_compose) else ("fork" if fork_name else "dev")
+            targets.append(Target(container=cname, name=name, kind=kind, state=state, engine=engine, data_dir=data_dir))
+        if not is_compose and not matches:
+            targets.append(Target(container=cname, name=fork_name or "dev", kind="fork" if fork_name else "dev", state=state, engine=engine))
     return sorted(targets, key=lambda target: (target.kind != "dev", target.name))
 
 
@@ -301,14 +348,23 @@ def discover(engine: str = "docker", extra_containers: typing.Sequence[str] = ()
     if listed.returncode != 0:
         raise HubError(502, f"{engine} ps failed: {listed.stderr.strip() or listed.returncode}")
     compose_ids = listed.stdout.split()
-    explicit_names = {ref: alias for alias, ref in (parse_container_spec(spec) for spec in extra_containers)}
-    ids = [*compose_ids, *(ref for ref in explicit_names if ref not in compose_ids)]
+    explicit_entries = [parse_container_entry(spec) for spec in extra_containers]
+    seen_names: set[str] = set()
+    for alias, ref, _ in explicit_entries:
+        chosen = alias or ref
+        if alias and chosen in seen_names:
+            raise ValueError(f"duplicate target name {chosen!r}; give each target a distinct NAME= prefix")
+        seen_names.add(chosen)
+    ids: list[str] = list(compose_ids)
+    for _, ref, _ in explicit_entries:
+        if ref not in ids:
+            ids.append(ref)
     if not ids:
         return []
     inspected = subprocess.run(inspect_argv(ids, engine), capture_output=True, text=True, timeout=30, check=False)
     if inspected.returncode != 0:
         raise HubError(502, f"{engine} inspect failed: {inspected.stderr.strip()}")
-    return parse_containers(json.loads(inspected.stdout), engine=engine, explicit_names=explicit_names or None, compose_ids=set(compose_ids) if explicit_names else None)
+    return parse_containers(json.loads(inspected.stdout), engine=engine, explicit_entries=explicit_entries or None, compose_ids=set(compose_ids) if explicit_entries else None)
 
 
 @dataclasses.dataclass
@@ -341,7 +397,11 @@ class Hub:
         self.serve_command = serve_command
         self.actions = action_table(serve_command, self.engine)
         self.only = re.compile(only) if only else None
-        self.targets: dict[str, Target] = {t.id: t for t in (*(parse_url_spec(s) for s in urls), *(parse_ssh_spec(s) for s in ssh_targets))}
+        self.targets: dict[str, Target] = {}
+        for t in (*(parse_url_spec(s) for s in urls), *(parse_ssh_spec(s) for s in ssh_targets)):
+            if t.id in self.targets:
+                raise ValueError(f"duplicate target name {t.id!r}; give each target a distinct NAME= prefix")
+            self.targets[t.id] = t
         self.errors: dict[str, str] = {}
         self.activity: list[Activity] = []
         self.busy: set[str] = set()
@@ -365,7 +425,7 @@ class Hub:
                 if known is None:
                     self.targets[target.id] = target
                 elif known.kind not in ("url", "ssh"):
-                    known.state, known.container, known.engine = target.state, target.container, target.engine
+                    known.state, known.container, known.engine, known.data_dir = target.state, target.container, target.engine, target.data_dir
             gone = [target for target_id, target in list(self.targets.items()) if target.kind not in ("url", "ssh") and target_id not in listed]
             for target in gone:
                 del self.targets[target.id]
@@ -971,12 +1031,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="arena web",
         description="One web hub over Arena runtimes and benchmark dashboards: local Docker/Podman containers, SSH hosts, and URLs. Runs until Ctrl-C.",
+        epilog=(
+            "Data roots & run layout:\n"
+            "  By convention, keep runs under <ws>/data (resolved via $ARENA_DATA_DIR/benchmarks/<run_id>)\n"
+            "  and label study intent with `--meta purpose=...` on `arena evaluation benchmark`.\n"
+            "  When a campaign lives outside <ws>/data, append `#data=DATA_ROOT` to `--ssh` or `--container`\n"
+            "  (sets ARENA_DATA_DIR on the target); use distinct `NAME=` prefixes for multiple roots on one host."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to listen on (default {DEFAULT_PORT})")
     parser.add_argument("--engine", choices=ENGINES, default="auto", help="local container engine (default auto: docker, else podman)")
-    parser.add_argument("--container", action="append", default=[], metavar="[NAME=]CONTAINER", help="extra local container without the compose label (repeatable)")
-    parser.add_argument("--ssh", action="append", default=[], metavar="[NAME=]HOST[:TARGET]", help="ephemeral remote target over ssh (repeatable)")
+    parser.add_argument("--container", action="append", default=[], metavar="[NAME=]CONTAINER[#data=DATA_ROOT]", help="extra local container, optionally overriding ARENA_DATA_DIR via #data=DATA_ROOT (repeatable)")
+    parser.add_argument("--ssh", action="append", default=[], metavar="[NAME=]HOST[:TARGET][#data=DATA_ROOT]", help="ephemeral remote target over ssh, optionally overriding ARENA_DATA_DIR via #data=DATA_ROOT (repeatable)")
     parser.add_argument("--url", action="append", default=[], metavar="NAME=URL", help="already-running arena evaluation serve URL (repeatable)")
     parser.add_argument("--only", default=None, metavar="REGEX", help="only forks whose name matches REGEX, dev containers always show")
     parser.add_argument("--serve-command", default=SERVE_COMMAND, help="the command each container runs for its dashboard, in a sourced shell")
@@ -984,8 +1052,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-open", action="store_true", help="do not open the hub in the browser (xdg-open) once it listens")
     args = parser.parse_args(argv)
     try:
+        seen_containers: set[str] = set()
         for spec in args.container:
-            parse_container_spec(spec)
+            alias, _, _ = parse_container_entry(spec)
+            if alias:
+                if alias in seen_containers:
+                    raise ValueError(f"duplicate target name {alias!r}; give each target a distinct NAME= prefix")
+                seen_containers.add(alias)
         hub = Hub(args.serve_command, args.only, engine=args.engine, extra_containers=args.container, urls=args.url, ssh_targets=args.ssh)
     except ValueError as exc:
         print(f"arena web: {exc}", file=sys.stderr)
