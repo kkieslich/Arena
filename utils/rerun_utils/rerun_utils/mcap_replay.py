@@ -47,7 +47,7 @@ try:
 except ImportError:
     _Ros2DecoderFactory = None
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -483,7 +483,7 @@ class _ReplaySession:
         self.stream = stream
         self.node = node
         self.env_id = env_id
-        self.tf_mirror = TFMirror(node, stream, env_id, "")
+        self.tf_mirror = TFMirror(node, stream, env_id, "", defer_roots=True)
         self.ctx = RendererCtx(env_id=env_id, node=node, stream=stream, env_namespace="")
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
@@ -1206,6 +1206,7 @@ class _ReplaySession:
     def finalize_frames(self) -> None:
         for frame in sorted(self.used_frames):
             self.tf_mirror.ensure_root(frame)
+        self.tf_mirror.flush_roots()
 
 
 def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float) -> None:

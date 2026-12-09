@@ -328,7 +328,7 @@ def test_cache_hit_speed_and_invalidation_on_mtime_change(tmp_path: Path) -> Non
     rebuilt = ensure_episode_rrd(ep_dir, max_rate_hz=20.0)
     assert rebuilt == rrd_path
     assert rrd_path.stat().st_mtime_ns != first_rrd_mtime
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
 
 
 def test_cli_mcap_to_rrd_prints_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -339,3 +339,28 @@ def test_cli_mcap_to_rrd_prints_path(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert rc == 0
     assert capsys.readouterr().out.strip() == str(custom_out)
     assert custom_out.is_file() and custom_out.stat().st_size > 0
+
+
+def test_reverse_topological_tf_does_not_emit_transient_tf_roots(tmp_path: Path) -> None:
+    ep_dir = tmp_path / "episode_005"
+    ep_dir.mkdir()
+    mcap_path = ep_dir / "episode_005.mcap"
+    with mcap_path.open("wb") as fh:
+        writer = Writer(fh)
+        writer.start()
+        sid = writer.register_schema(name="tf2_msgs/msg/TFMessage", encoding="ros2msg", data=b"")
+        cid = writer.register_channel(topic="/tf_static", message_encoding="cdr", schema_id=sid)
+
+        # Leaf transform arrives BEFORE its parent's transform (reverse-topological order).
+        first = TFMessage(transforms=[_tf_stamped("env_0/jackal/mid_mount", "env_0/jackal/front_laser", 0.12, 0.0, 0.0, 1.0)])
+        second = TFMessage(transforms=[_tf_stamped("env_0/jackal/chassis_link", "env_0/jackal/mid_mount", 0.0, 0.0, 0.0, 1.0)])
+        writer.add_message(channel_id=cid, log_time=1 * NS, publish_time=1 * NS, data=serialize_message(first))
+        writer.add_message(channel_id=cid, log_time=2 * NS, publish_time=2 * NS, data=serialize_message(second))
+        writer.finish()
+
+    rrd_path = ensure_episode_rrd(ep_dir)
+    all_entities = {chunk.entity_path for chunk in RrdReader(rrd_path).stream()}
+    assert "/env_0/tf/env_0/jackal/front_laser" in all_entities
+    assert "/env_0/tf/env_0/jackal/mid_mount" in all_entities
+    assert "/env_0/tf_roots/env_0/jackal/chassis_link" in all_entities
+    assert "/env_0/tf_roots/env_0/jackal/mid_mount" not in all_entities
