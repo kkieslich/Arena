@@ -436,3 +436,490 @@ def test_main_refuses_a_taken_port_and_leaves_no_state(tmp_path: pathlib.Path, m
         assert web.main(["--port", str(taken.getsockname()[1])]) == 2
     assert "pick another with --port" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
+
+
+def _write_exe(path: pathlib.Path, content: str) -> pathlib.Path:
+    path.write_text(content)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+def test_detect_engine_prefers_reachable_docker_and_falls_back_to_podman(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    assert web.detect_engine("docker") == "docker"
+    assert web.detect_engine("podman") == "podman"
+    assert web.detect_engine("auto") == "docker"
+
+    podman_only = tmp_path / "podman_only"
+    podman_only.mkdir()
+    _write_exe(podman_only / "podman", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", str(podman_only))
+    assert web.detect_engine("auto") == "podman"
+
+    dead_docker = tmp_path / "dead_docker"
+    dead_docker.mkdir()
+    _write_exe(dead_docker / "docker", "#!/bin/sh\nexit 1\n")
+    _write_exe(dead_docker / "podman", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", str(dead_docker))
+    assert web.detect_engine("auto") == "podman"
+
+    live_docker = tmp_path / "live_docker"
+    live_docker.mkdir()
+    _write_exe(live_docker / "docker", "#!/bin/sh\nexit 0\n")
+    _write_exe(live_docker / "podman", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", str(live_docker))
+    assert web.detect_engine("auto") == "docker"
+
+
+def test_podman_engine_and_explicit_containers_discover_and_exec(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_podman = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+all_c = json.loads(os.environ["FAKE_PODMAN_ALL"])
+labeled = set(json.loads(os.environ["FAKE_PODMAN_LABELED"]))
+args = sys.argv[1:]
+if args[0] == "ps":
+    print("\n".join(c["Id"] for c in all_c if c["Id"] in labeled))
+elif args[0] == "inspect":
+    wanted = set(args[1:])
+    print(json.dumps([c for c in all_c if c["Id"] in wanted or c["Name"].lstrip("/") in wanted]))
+elif args[0] == "exec":
+    rest = [a for a in args[1:] if a != "-i"]
+    container, script = rest[0], rest[-1].split("; ", 1)[1]
+    os.environ["FAKE_CONTAINER"] = container
+    sys.exit(subprocess.call(["bash", "--norc", "--noprofile", "-c", script]))
+"""
+    _write_exe(bindir / "podman", fake_podman.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    stub = tmp_path / "stub_dashboard.py"
+    stub.write_text(STUB_DASHBOARD)
+    containers = [
+        {"Id": "p1", "Name": "great_napier", "State": {"Status": "running"}, "Config": {"Env": None}},
+        {"Id": "p2", "Name": "raw_gpu_1", "State": {"Status": "running"}, "Config": {"Env": ["PATH=/usr/bin"]}},
+        {"Id": "p3", "Name": "raw_gpu_2", "State": {"Status": "running"}, "Config": {"Env": ["PATH=/usr/bin"]}},
+    ]
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setattr(web.shutil, "which", lambda cmd: str(bindir / "podman") if cmd == "podman" else None)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("FAKE_PODMAN_ALL", json.dumps(containers))
+    monkeypatch.setenv("FAKE_PODMAN_LABELED", json.dumps(["p1"]))
+
+    state = web.Hub(f'exec {sys.executable} {stub} "$FAKE_CONTAINER"', None, engine="auto", extra_containers=["gpu=raw_gpu_1", "raw_gpu_2"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert state.engine == "podman"
+        _, summary = _call(f"{base}/hub/targets")
+        assert [(t["id"], t["kind"]) for t in summary["targets"]] == [("dev", "dev"), ("gpu", "container"), ("raw_gpu_2", "container")]
+        status, payload = _call(f"{base}/t/gpu/api/runtime")
+        assert status == 200 and payload["container"] == "raw_gpu_1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+
+
+def test_parse_ssh_and_url_specs_cover_all_forms_and_reject_invalid() -> None:
+    s1 = web.parse_ssh_spec("inst")
+    assert (s1.id, s1.kind, s1.ssh_host, s1.remote, s1.host) == ("inst", "ssh", "inst", "", "127.0.0.1")
+    s2 = web.parse_ssh_spec("dell:/opt/arena/ws_s2")
+    assert (s2.id, s2.ssh_host, s2.remote) == ("dell", "dell", "/opt/arena/ws_s2")
+    s3 = web.parse_ssh_spec("gpu=user@gpu-box:arena-dev")
+    assert (s3.id, s3.ssh_host, s3.remote) == ("gpu", "user@gpu-box", "arena-dev")
+    s4 = web.parse_ssh_spec("user@gpu-box")
+    assert (s4.id, s4.ssh_host, s4.remote) == ("gpu-box", "user@gpu-box", "")
+    s5 = web.parse_ssh_spec("[::1]:/srv/ws")
+    assert (s5.id, s5.ssh_host, s5.remote) == ("::1", "[::1]", "/srv/ws")
+    for bad_ssh in ("", "=host", "host:", "name="):
+        with pytest.raises(ValueError):
+            web.parse_ssh_spec(bad_ssh)
+
+    u1 = web.parse_url_spec("inst=http://10.8.0.4:8765")
+    assert (u1.id, u1.kind, u1.host, u1.port, u1.base_path) == ("inst", "url", "10.8.0.4", 8765, "")
+    u2 = web.parse_url_spec("dell = http://10.8.0.9:9000/sub/ ")
+    assert (u2.id, u2.host, u2.port, u2.base_path) == ("dell", "10.8.0.9", 9000, "/sub")
+    for bad_url in ("http://10.8.0.4:8765", "inst=https://10.8.0.4:8765", "inst=not-a-url", "=http://127.0.0.1:80"):
+        with pytest.raises(ValueError):
+            web.parse_url_spec(bad_url)
+
+
+def test_url_targets_and_hub_runs_aggregate_across_targets_newest_first(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.server
+
+    def make_eval_server(prefix: str, data_root: str, runs: list[dict[str, typing.Any]]) -> http.server.ThreadingHTTPServer:
+        class EvalHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == f"{prefix}/api/identity":
+                    body = json.dumps({"app": "arena-evaluation", "data_root": data_root, "runtime": True}).encode()
+                elif self.path == f"{prefix}/api/runtime":
+                    body = json.dumps({"running": True, "root": data_root}).encode()
+                elif self.path == f"{prefix}/api/runs":
+                    body = json.dumps({"data_root": data_root, "runs": runs}).encode()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EvalHandler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        return srv
+
+    dell_runs = [
+        {"run_id": "run-old", "suite": "nav", "contest": "c1", "simulator": "isaac", "created_at": "2026-12-08T09:00:00+00:00", "state": "done", "steps_total": 4, "metadata": {"tags": ["baseline"], "starred": False}},
+        {"run_id": "run-mid", "suite": "nav", "contest": "c2", "simulator": "isaac", "created_at": "2026-12-09T08:00:00+00:00", "state": "running", "steps_total": 8, "metadata": {"tags": ["gpu"], "starred": True}},
+    ]
+    inst_runs = [
+        {"run_id": "run-new", "suite": "social", "contest": "c3", "simulator": "mujoco", "created_at": "2026-12-09T11:30:00+00:00", "state": "done", "steps_total": 2, "metadata": {"notes": "latest", "starred": True}},
+    ]
+    srv_dell = make_eval_server("", "/srv/dell/benchmarks", dell_runs)
+    srv_inst = make_eval_server("/sub", "/srv/inst/benchmarks", inst_runs)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        dead_port = unused.getsockname()[1]
+
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+
+    state = web.Hub(
+        web.SERVE_COMMAND,
+        None,
+        urls=[
+            f"dell=http://127.0.0.1:{srv_dell.server_address[1]}",
+            f"inst=http://127.0.0.1:{srv_inst.server_address[1]}/sub",
+            f"broken=http://127.0.0.1:{dead_port}",
+        ],
+    )
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert state.errors == {}
+        status, payload = _call(f"{base}/hub/runs")
+        assert status == 200
+        assert [r["run_id"] for r in payload["runs"]] == ["run-new", "run-mid", "run-old"]
+        assert [r["target"] for r in payload["runs"]] == ["inst", "dell", "dell"]
+        assert [r["target_url"] for r in payload["runs"]] == ["/t/inst", "/t/dell", "/t/dell"]
+        assert [r["target_kind"] for r in payload["runs"]] == ["url", "url", "url"]
+        assert [r["data_root"] for r in payload["runs"]] == ["/srv/inst/benchmarks", "/srv/dell/benchmarks", "/srv/dell/benchmarks"]
+        assert payload["runs"][0]["metadata"] == {"notes": "latest", "starred": True}
+        assert list(payload["errors"]) == ["broken"]
+
+        state.refresh()
+        assert set(state.targets) == {"dell", "inst", "broken"}
+        px_status, px_runs = _call(f"{base}/t/inst/api/runs")
+        assert px_status == 200 and px_runs["runs"][0]["run_id"] == "run-new"
+        state.stop(state.targets["dell"])
+        assert _call(f"{base}/t/dell/api/runs")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+        srv_dell.shutdown()
+        srv_dell.server_close()
+        srv_inst.shutdown()
+        srv_inst.server_close()
+
+
+def test_ssh_target_spawns_ephemeral_serve_and_local_tunnel_and_cleans_up_on_close(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    remote_stub = tmp_path / "remote_stub.py"
+    remote_stub.write_text(
+        r"""
+import http.server, json, sys, threading
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/api/identity":
+            b = json.dumps({"app": "arena-evaluation", "data_root": "/remote/benchmarks", "runtime": True}).encode()
+        elif self.path == "/api/runs":
+            b = json.dumps({"data_root": "/remote/benchmarks", "runs": [{"run_id": "ssh-run-1", "created_at": "2026-12-09T12:00:00+00:00", "metadata": {"host": "remote"}}]}).encode()
+        else:
+            b = json.dumps({"path": self.path, "running": True}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(f"viz: http://127.0.0.1:{srv.server_address[1]}/runtime", flush=True)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+sys.stdin.read()
+"""
+    )
+    fake_ssh = f"""#!{sys.executable}
+import os, pathlib, select, signal, socket, subprocess, sys, threading
+
+args = sys.argv[1:]
+pid_dir = pathlib.Path({str(pid_dir)!r})
+if "-N" in args and "-L" in args:
+    spec = args[args.index("-L") + 1]
+    _, lport_s, _, rport_s = spec.split(":")
+    lport, rport = int(lport_s), int(rport_s)
+    (pid_dir / f"tunnel-{{os.getpid()}}").write_text(str(lport))
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", lport))
+    listener.listen(16)
+    stop = False
+    def _end(*_):
+        global stop
+        stop = True
+        listener.close()
+    signal.signal(signal.SIGTERM, _end)
+    def pump(src, dst):
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try: s.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                s.close()
+    while not stop:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            break
+        upstream = socket.create_connection(("127.0.0.1", rport), timeout=5)
+        threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+        threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+    sys.exit(0)
+else:
+    (pid_dir / f"serve-{{os.getpid()}}").write_text(args[-2])
+    sys.exit(subprocess.call([{sys.executable!r}, {str(remote_stub)!r}]))
+"""
+    _write_exe(bindir / "ssh", fake_ssh)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+
+    state = web.Hub(web.SERVE_COMMAND, None, ssh_targets=["remotebox:/opt/ws"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        target = state.targets["remotebox"]
+        assert target.dashboard_state() == "up"
+        assert target.dashboard is not None and target.tunnel is not None
+        serve_pid, tunnel_pid = target.dashboard.pid, target.tunnel.pid
+
+        _, runs = _call(f"{base}/hub/runs")
+        assert [r["run_id"] for r in runs["runs"]] == ["ssh-run-1"]
+        assert runs["runs"][0]["target"] == "remotebox" and runs["runs"][0]["target_kind"] == "ssh"
+        status, rt = _call(f"{base}/t/remotebox/api/runtime")
+        assert status == 200 and rt["running"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+
+    for pid in (serve_pid, tunnel_pid):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_remote_exec_script_resolves_podman_mounted_ws_ephemeral_image_and_explicit_container(tmp_path: pathlib.Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ws = tmp_path / "ws_s2"
+    ws.mkdir()
+    log = tmp_path / "podman.log"
+    fake_podman = f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+with open({str(log)!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+mode = os.environ.get("PODMAN_MODE", "mounted")
+if args[0] == "ps":
+    print("cid-mounted" if mode == "mounted" else "")
+elif args[0] == "inspect":
+    print(json.dumps([{{"Id": "cid-mounted", "Mounts": [{{"Source": {str(ws.resolve())!r}, "Destination": "/opt/arena_ws"}}]}}]))
+elif args[0] == "images":
+    print("localhost/arena:s2-rc2\\n<none>:<none>")
+"""
+    _write_exe(bindir / "podman", fake_podman)
+    import subprocess
+
+    base_env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("arena-dev", "echo ok")], env=base_env, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), "echo ok")], env={**base_env, "PODMAN_MODE": "mounted"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), "echo ok")], env={**base_env, "PODMAN_MODE": "ephemeral"}, check=True)
+
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    exec_calls = [c for c in calls if c[0] in ("exec", "run")]
+    assert exec_calls[0][:3] == ["exec", "-i", "arena-dev"]
+    assert exec_calls[1][:3] == ["exec", "-i", "cid-mounted"]
+    assert exec_calls[2][:6] == ["run", "--rm", "-i", "--network=host", "-v", f"{ws}:/opt/arena_ws"] and exec_calls[2][6] == "localhost/arena:s2-rc2"
+
+
+def test_streaming_proxy_preserves_range_206_wasm_rerun_viewer_html_grpc_web_trailers_and_head(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import http.server
+
+    rrd_bytes = b"RRF2" + bytes(range(28))
+    wasm_bytes = b"\x00asm\x01\x00\x00\x00\x01\x04\x01`\x00\x00"
+    viewer_html = b"<!doctype html><html><head><title>Rerun Viewer</title></head><body>canvas</body></html>"
+    dash_html = b"<!doctype html><html><head><title>Arena Dashboard</title></head><body>runs</body></html>"
+    grpc_body_frame = b"\x00\x00\x00\x00\x05hello\x80\x00\x00\x00\x0fgrpc-status: 0\r\n"
+    seen_grpc_headers: dict[str, str] = {}
+
+    class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def _reply(self, code: int, ctype: str, data: bytes, extra: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_GET(self) -> None:
+            if self.path == "/api/identity":
+                self._reply(200, "application/json", json.dumps({"app": "arena-evaluation", "data_root": "/tmp", "runtime": False}).encode())
+            elif self.path == "/api/runs":
+                self._reply(200, "application/json", json.dumps({"data_root": "/tmp", "runs": []}).encode())
+            elif self.path in ("/", "/runs/r1"):
+                self._reply(200, "text/html; charset=utf-8", dash_html)
+            elif self.path == "/api/rerun/viewer/index.html":
+                self._reply(200, "text/html; charset=utf-8", viewer_html)
+            elif self.path == "/api/rerun/viewer/re_viewer_bg.wasm":
+                self._reply(200, "application/wasm", wasm_bytes)
+            elif self.path == "/api/runs/r1/episodes/e0/replay.rrd":
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start_s, end_s = rng[len("bytes=") :].split("-", 1)
+                    start, end = int(start_s), int(end_s)
+                    part = rrd_bytes[start : end + 1]
+                    self._reply(206, "application/octet-stream", part, {"Accept-Ranges": "bytes", "Content-Range": f"bytes {start}-{end}/{len(rrd_bytes)}"})
+                else:
+                    self._reply(200, "application/octet-stream", rrd_bytes, {"Accept-Ranges": "bytes"})
+            else:
+                self._reply(404, "application/json", b"{}")
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            for key in ("Content-Type", "Accept", "X-Grpc-Web", "Grpc-Timeout", "X-User-Agent"):
+                if val := self.headers.get(key):
+                    seen_grpc_headers[key.lower()] = val
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/grpc-web+proto")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Trailer", "grpc-status")
+            self.send_header("Access-Control-Expose-Headers", "grpc-status,grpc-message")
+            self.end_headers()
+            first, second = grpc_body_frame[:10], grpc_body_frame[10:]
+            for chunk in (first, second):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\ngrpc-status: 0\r\n\r\n")
+            self.wfile.flush()
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+
+    state = web.Hub(web.SERVE_COMMAND, None, urls=[f"viz=http://127.0.0.1:{upstream.server_address[1]}"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    host, port = "127.0.0.1", server.server_address[1]
+    base = f"http://{host}:{port}"
+    try:
+        # 1. Dashboard HTML is marked, Rerun viewer HTML under /api/rerun/viewer/ is NOT marked
+        with urllib.request.urlopen(f"{base}/t/viz/runs/r1", timeout=10) as resp:
+            assert b'<meta name="arena-hub" content="1">' in resp.read()
+        with urllib.request.urlopen(f"{base}/t/viz/api/rerun/viewer/index.html", timeout=10) as resp:
+            assert resp.read() == viewer_html
+
+        # 2. Binary .wasm preserves MIME type and exact bytes
+        with urllib.request.urlopen(f"{base}/t/viz/api/rerun/viewer/re_viewer_bg.wasm", timeout=10) as resp:
+            assert resp.headers.get("Content-Type") == "application/wasm"
+            assert resp.read() == wasm_bytes
+
+        # 3. Range request returns 206 Partial Content with Content-Range and exact slice
+        range_req = urllib.request.Request(f"{base}/t/viz/api/runs/r1/episodes/e0/replay.rrd", headers={"Range": "bytes=4-11"})
+        with urllib.request.urlopen(range_req, timeout=10) as resp:
+            assert resp.status == 206
+            assert resp.headers.get("Content-Range") == f"bytes 4-11/{len(rrd_bytes)}"
+            assert resp.headers.get("Accept-Ranges") == "bytes"
+            assert resp.read() == rrd_bytes[4:12]
+
+        # 4. HEAD request returns Content-Length and zero body bytes
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        conn.request("HEAD", "/t/viz/api/runs/r1/episodes/e0/replay.rrd")
+        head_resp = conn.getresponse()
+        assert head_resp.status == 200
+        assert head_resp.getheader("Content-Length") == str(len(rrd_bytes))
+        assert head_resp.read() == b""
+        conn.close()
+
+        # 5. gRPC-Web streaming forwards headers and preserves both 0x80 trailer frame and HTTP chunk trailer
+        with socket.create_connection((host, port), timeout=10) as raw_sock:
+            req = (
+                "POST /t/viz/api/rerun/live/60/0/rerun.sdk_comms.v1alpha1.MessageProxyService/ReadMessages HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Type: application/grpc-web+proto\r\n"
+                "Accept: application/grpc-web+proto\r\n"
+                "X-Grpc-Web: 1\r\n"
+                "Grpc-Timeout: 30S\r\n"
+                "X-User-Agent: grpc-web-javascript/0.1\r\n"
+                "Content-Length: 5\r\n\r\n"
+            ).encode("iso-8859-1") + b"\x00\x00\x00\x00\x00"
+            raw_sock.sendall(req)
+            chunks: list[bytes] = []
+            while part := raw_sock.recv(16384):
+                chunks.append(part)
+        wire = b"".join(chunks)
+        assert seen_grpc_headers == {
+            "content-type": "application/grpc-web+proto",
+            "accept": "application/grpc-web+proto",
+            "x-grpc-web": "1",
+            "grpc-timeout": "30S",
+            "x-user-agent": "grpc-web-javascript/0.1",
+        }
+        assert b"Content-Type: application/grpc-web+proto\r\n" in wire
+        assert b"grpc-status: 0\r\n" in wire
+        assert wire.endswith(b"0\r\ngrpc-status: 0\r\n\r\n")
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+        upstream.shutdown()
+        upstream.server_close()

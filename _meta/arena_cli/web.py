@@ -1,4 +1,4 @@
-"""`arena web`: one web hub over this machine's Arena runtimes, the dev container and its forks, proxying each container's dashboard."""
+"""`arena web`: one web hub over Arena runtimes and benchmark dashboards (local Docker/Podman containers, ephemeral SSH tunnels, and direct URLs)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -30,6 +31,7 @@ SERVICE_LABEL = "com.docker.compose.service=arena"
 VIZ_PREFIX = "viz: "
 CONTROL_HEADER = "X-Arena-Dashboard"
 CONNECT_TIMEOUT_S = 90.0
+TUNNEL_TIMEOUT_S = 15.0
 PROXY_TIMEOUT_S = 90.0
 STATUS_TIMEOUT_S = 6.0
 REFRESH_S = 1.0
@@ -39,10 +41,17 @@ SERVE_COMMAND = "exec ros2 run arena_evaluation evaluation_cli serve --runtime -
 FORK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SIM_RE = re.compile(r"^[a-z0-9_]*$")
 LAUNCH_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:=")
+SSH_SPEC_RE = re.compile(r"^(?:(?P<name>[^=:\s]+)=)?(?P<host>\[[^\]]+\]|[^=:\s]+)(?::(?P<remote>\S+))?$")
 MAX_BODY_BYTES = 65536
+MAX_HEADER_BYTES = 131072
 PAGE = pathlib.Path(__file__).resolve().parents[2] / "arena_evaluation" / "arena_evaluation" / "arena_evaluation" / "benchmark" / "dashboard.html"
 PLACEHOLDER_RE = re.compile(r"[\w=.:@/-]*<\w+>[\w=.:@/-]*|\[[^\]]*\]")
 HUB_META = b'<meta name="arena-hub" content="1">'
+ENGINES = ("auto", "docker", "podman")
+FORWARD_REQUEST_HEADERS = frozenset(
+    {"accept", "access-control-request-headers", "access-control-request-method", "cache-control", "content-type", "grpc-accept-encoding", "grpc-encoding", "grpc-timeout", "if-match", "if-modified-since", "if-none-match", "if-range", "origin", "range", "x-arena-dashboard", "x-grpc-web", "x-user-agent"}
+)
+STRIP_RESPONSE_HEADERS = frozenset({"connection", "date", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "server", "upgrade"})
 
 
 class HubError(Exception):
@@ -55,9 +64,57 @@ class HubError(Exception):
         self.hint = hint
 
 
+def detect_engine(choice: str = "auto") -> str:
+    """Resolve the local container CLI: prefer `docker` when reachable, else `podman`, defaulting to `docker`."""
+    if choice != "auto":
+        return choice
+    has_docker, has_podman = shutil.which("docker") is not None, shutil.which("podman") is not None
+    if has_docker and not has_podman:
+        return "docker"
+    if has_docker:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False).returncode == 0:
+                return "docker"
+    return "podman" if has_podman else "docker"
+
+
+def remote_exec_script(remote: str, script: str) -> str:
+    """Shell snippet for `--ssh` hosts: resolve container, bare-metal ROS 2 workspace, or local venv, then run `script`."""
+    inner = shlex.quote(f"{SOURCED}; {script}")
+    py_fallback = (
+        'for ws in "${WS:-}" "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$ws" ] && [ -d "$ws/src/Arena/arena_evaluation/arena_evaluation" ] && { '
+        'py="$ws/src/Arena/.venv/bin/python3"; [ -x "$py" ] || py=python3; '
+        'ARENA_DATA_DIR="${ARENA_DATA_DIR:-$ws/data}" PYTHONPATH="$ws/src/Arena/arena_evaluation/arena_evaluation${PYTHONPATH:+:$PYTHONPATH}" '
+        'exec "$py" -m arena_evaluation.benchmark.cli serve --port 0 --exit-on-eof; }; done; '
+        if "evaluation_cli serve" in script
+        else ""
+    )
+    return (
+        f"T={shlex.quote(remote)}; "
+        'case "$T" in "~") T="$HOME" ;; "~/"*) T="$HOME/${T#\\~/}" ;; esac; '
+        'ENG=""; if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ENG=docker; '
+        'elif command -v podman >/dev/null 2>&1; then ENG=podman; elif command -v docker >/dev/null 2>&1; then ENG=docker; fi; '
+        'if [ -n "$T" ] && [ ! -d "$T" ]; then [ -n "$ENG" ] || { echo "no docker or podman on remote host for container $T" >&2; exit 1; }; '
+        f'exec "$ENG" exec -i "$T" /entrypoint.sh bash --norc -c {inner}; fi; '
+        'WS="$T"; if [ -n "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ] && [ -f "$WS/install/setup.bash" ]; then '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$WS/install/setup.bash" >/dev/null 2>&1; {script}; fi; '
+        'if [ -n "$ENG" ]; then CID=""; '
+        'if [ -n "$WS" ]; then RWS=$(cd "$WS" 2>/dev/null && pwd -P || printf "%s" "$WS"); '
+        'for id in $("$ENG" ps -q 2>/dev/null); do "$ENG" inspect "$id" 2>/dev/null | tr -d " \\t" | grep -Fq "\\"Source\\":\\"$RWS\\"" && { CID="$id"; break; }; done; '
+        f'else for id in $("$ENG" ps -q --filter label={SERVICE_LABEL} 2>/dev/null); do [ -z "$CID" ] && CID="$id"; "$ENG" inspect "$id" 2>/dev/null | grep -Fq "\\"ARENA_FORK=" || {{ CID="$id"; break; }}; done; '
+        '[ -z "$CID" ] && CID=$("$ENG" ps --format "{{.ID}} {{.Image}}" 2>/dev/null | awk \'$2 ~ /(^|\\/)arena:/ {print $1; exit}\'); fi; '
+        f'[ -n "$CID" ] && exec "$ENG" exec -i "$CID" /entrypoint.sh bash --norc -c {inner}; '
+        'if [ -n "$WS" ]; then IMG=$("$ENG" images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -E "(^|/)arena:" | grep -v "<none>" | head -n 1); '
+        f'[ -n "$IMG" ] && exec "$ENG" run --rm -i --network=host -v "$WS:/opt/arena_ws" "$IMG" /entrypoint.sh bash --norc -c {inner}; fi; fi; '
+        'if [ -z "$WS" ] && [ -f /opt/ros/jazzy/setup.bash ]; then for cand in "${ARENA_WS_DIR:-}" "$HOME/arena_ws"; do [ -n "$cand" ] && [ -f "$cand/install/setup.bash" ] && { '
+        f'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; source "$cand/install/setup.bash" >/dev/null 2>&1; {script}; }}; done; fi; '
+        f'{py_fallback}echo "no running Arena container or workspace found on remote host" >&2; exit 1'
+    )
+
+
 @dataclasses.dataclass
 class Target:
-    """One arena container: the dev container or a fork, with the dashboard the hub runs inside it."""
+    """One Arena target: a local container (`dev`, `fork`, `container`), an ephemeral `ssh` tunnel, or a direct `url`."""
 
     container: str
     name: str
@@ -68,10 +125,20 @@ class Target:
     port: int | None = None
     error: str | None = None
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    engine: str = "docker"
+    host: str = "127.0.0.1"
+    base_path: str = ""
+    ssh_host: str = ""
+    remote: str = ""
+    tunnel: subprocess.Popen[str] | None = None
+    connected: bool = False
+    data_root: str | None = None
+    backoff_s: float = 1.0
+    next_retry: float = 0.0
 
     @property
     def id(self) -> str:
-        """The fork name, or dev, the one way the hub, the API and the page address a target."""
+        """The fork/target name, or dev, the one way the hub, the API and the page address a target."""
         return self.name
 
     @property
@@ -79,32 +146,82 @@ class Target:
         return f'/t/{urllib.parse.quote(self.id)}'
 
     def exec_argv(self, script: str, *, stdin: bool = False) -> list[str]:
-        return ['docker', 'exec', *(['-i'] if stdin else []), self.container, '/entrypoint.sh', 'bash', '--norc', '-c', f'{SOURCED}; {script}']
+        if self.kind == "ssh":
+            return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.ssh_host, f"bash --norc --noprofile -c {shlex.quote(remote_exec_script(self.remote, script))}"]
+        return [self.engine, 'exec', *(['-i'] if stdin else []), self.container, '/entrypoint.sh', 'bash', '--norc', '-c', f'{SOURCED}; {script}']
 
     def dashboard_state(self) -> str:
-        if self.dashboard is not None and self.dashboard.poll() is None and self.port is not None:
+        if self.kind == "url":
+            return "up" if self.connected and self.port is not None else ("failed" if self.error else "down")
+        tunnel_ok = self.kind != "ssh" or (self.tunnel is not None and self.tunnel.poll() is None)
+        if self.dashboard is not None and self.dashboard.poll() is None and tunnel_ok and self.port is not None:
             return "up"
         if self.dashboard is not None and self.dashboard.poll() is None:
             return "starting"
         return "failed" if self.error else "down"
 
 
-def parse_containers(inspected: list[dict[str, typing.Any]]) -> list[Target]:
-    """Targets from `docker inspect` output: the arena service containers, forks named by their ARENA_FORK."""
-    targets = []
+def parse_container_spec(spec: str) -> tuple[str | None, str]:
+    """Parse `[NAME=]CONTAINER` for `--container`."""
+    raw = spec.strip()
+    if "=" in raw:
+        alias, ref = (part.strip() for part in raw.split("=", 1))
+        if not alias or not ref:
+            raise ValueError(f"--container expects [NAME=]CONTAINER, got {spec!r}")
+        return alias, ref
+    if not raw:
+        raise ValueError("--container cannot be empty")
+    return None, raw
+
+
+def parse_url_spec(spec: str) -> Target:
+    """Parse `NAME=http://HOST:PORT[/prefix]` for `--url`."""
+    name, sep, raw_url = (part.strip() for part in spec.partition("="))
+    parsed = urllib.parse.urlsplit(raw_url) if sep else None
+    if parsed is None or not name or parsed.scheme != "http" or not parsed.hostname:
+        raise ValueError(f"--url expects NAME=http://HOST:PORT[/prefix], got {spec!r}")
+    try:
+        port = parsed.port or 80
+    except ValueError as exc:
+        raise ValueError(f"invalid port in --url {spec!r}") from exc
+    return Target(container=raw_url, name=name, kind="url", state="running", host=parsed.hostname, port=port, base_path=normalize_prefix(parsed.path))
+
+
+def parse_ssh_spec(spec: str) -> Target:
+    """Parse `[NAME=]HOST[:PATH_OR_CONTAINER]` for `--ssh`."""
+    match = SSH_SPEC_RE.fullmatch(spec.strip())
+    if match is None:
+        raise ValueError(f"invalid --ssh spec {spec!r}")
+    ssh_host, remote = match.group("host"), match.group("remote") or ""
+    name = match.group("name") or ssh_host.rsplit("@", 1)[-1].strip("[]")
+    return Target(container=f"ssh://{ssh_host}{f':{remote}' if remote else ''}", name=name, kind="ssh", state="running", ssh_host=ssh_host, remote=remote)
+
+
+def parse_containers(inspected: list[dict[str, typing.Any]], *, engine: str = "docker", explicit_names: dict[str, str | None] | None = None, compose_ids: set[str] | None = None) -> list[Target]:
+    """Targets from `docker/podman inspect` output: the arena service containers, forks named by their ARENA_FORK, plus `--container` entries."""
+    targets: list[Target] = []
+    seen: set[str] = set()
     for entry in inspected:
-        env = dict(item.split("=", 1) for item in entry["Config"]["Env"] if "=" in item)
-        fork = env.get("ARENA_FORK", "")
-        targets.append(Target(container=entry["Name"].lstrip("/"), name=fork or "dev", kind="fork" if fork else "dev", state=entry["State"]["Status"]))
+        cid, cname = str(entry.get("Id") or ""), str(entry["Name"]).lstrip("/")
+        if (cid or cname) in seen:
+            continue
+        seen.add(cid or cname)
+        env = dict(item.split("=", 1) for item in (entry.get("Config", {}).get("Env") or []) if isinstance(item, str) and "=" in item)
+        fork_name = env.get("ARENA_FORK", "")
+        matched = next(((True, alias) for ref, alias in (explicit_names or {}).items() if ref in (cid, cname) or (cid and cid.startswith(ref))), (False, None))
+        is_compose = compose_ids is None or cid in compose_ids or cname in compose_ids
+        name = matched[1] or (fork_name or ("dev" if is_compose or not matched[0] else cname))
+        kind = "container" if (matched[1] or (matched[0] and not is_compose)) else ("fork" if fork_name else "dev")
+        targets.append(Target(container=cname, name=name, kind=kind, state=str(entry["State"]["Status"]), engine=engine))
     return sorted(targets, key=lambda target: (target.kind != "dev", target.name))
 
 
-def list_argv() -> list[str]:
-    return ["docker", "ps", "-a", "-q", "--filter", f"label={SERVICE_LABEL}"]
+def list_argv(engine: str = "docker") -> list[str]:
+    return [engine, "ps", "-a", "-q", "--filter", f"label={SERVICE_LABEL}"]
 
 
-def inspect_argv(ids: list[str]) -> list[str]:
-    return ["docker", "inspect", *ids]
+def inspect_argv(ids: list[str], engine: str = "docker") -> list[str]:
+    return [engine, "inspect", *ids]
 
 
 def runtime_up_argv(sim: str, tokens: list[str], template: bool = False) -> list[str]:
@@ -139,9 +256,9 @@ def usage_doc(help_text: str, usage_prefix: str) -> str:
     raise ValueError(f"no usage line {usage_prefix!r} in the help")
 
 
-def action_table(serve_command: str) -> dict[str, dict[str, str]]:
+def action_table(serve_command: str, engine: str = "docker") -> dict[str, dict[str, str]]:
     """The hub's actions with the commands they run, built by the same argv functions with placeholders."""
-    ghost = Target(container="<container>", name="<target>", kind="dev", state="running")
+    ghost = Target(container="<container>", name="<target>", kind="dev", state="running", engine=engine)
     runtime = cli.registered_verb("runtime")
     up = runtime_up_argv("<sim>", ["<key>:=<value>"], template=True)
     down = runtime_down_argv()
@@ -160,17 +277,19 @@ def action_table(serve_command: str) -> dict[str, dict[str, str]]:
     }
 
 
-def discover() -> list[Target]:
-    listed = subprocess.run(list_argv(), capture_output=True, text=True, timeout=30, check=False)
+def discover(engine: str = "docker", extra_containers: typing.Sequence[str] = ()) -> list[Target]:
+    listed = subprocess.run(list_argv(engine), capture_output=True, text=True, timeout=30, check=False)
     if listed.returncode != 0:
-        raise HubError(502, f"docker ps failed: {listed.stderr.strip() or listed.returncode}")
-    ids = listed.stdout.split()
+        raise HubError(502, f"{engine} ps failed: {listed.stderr.strip() or listed.returncode}")
+    compose_ids = listed.stdout.split()
+    explicit_names = {ref: alias for alias, ref in (parse_container_spec(spec) for spec in extra_containers)}
+    ids = [*compose_ids, *(ref for ref in explicit_names if ref not in compose_ids)]
     if not ids:
         return []
-    inspected = subprocess.run(inspect_argv(ids), capture_output=True, text=True, timeout=30, check=False)
+    inspected = subprocess.run(inspect_argv(ids, engine), capture_output=True, text=True, timeout=30, check=False)
     if inspected.returncode != 0:
-        raise HubError(502, f"docker inspect failed: {inspected.stderr.strip()}")
-    return parse_containers(json.loads(inspected.stdout))
+        raise HubError(502, f"{engine} inspect failed: {inspected.stderr.strip()}")
+    return parse_containers(json.loads(inspected.stdout), engine=engine, explicit_names=explicit_names or None, compose_ids=set(compose_ids) if explicit_names else None)
 
 
 @dataclasses.dataclass
@@ -184,22 +303,26 @@ class Activity:
 
 
 class Hub:
-    """The hub's state: this machine's targets, the dashboards it runs inside them, and its activity log."""
+    """The hub's state: local and remote targets, the dashboards it runs inside them, aggregated runs, and activity log."""
 
-    def __init__(self, serve_command: str, only: str | None) -> None:
+    def __init__(self, serve_command: str, only: str | None, *, engine: str = "auto", extra_containers: typing.Sequence[str] = (), urls: typing.Sequence[str] = (), ssh_targets: typing.Sequence[str] = ()) -> None:
         self.state_dir = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"arena-web-{os.getpid()}"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.engine = detect_engine(engine)
+        self.extra_containers = list(extra_containers)
+        self.has_static_only = bool(urls or ssh_targets) and not extra_containers
         self.refreshed_at = 0.0
         self.polled_at: float | None = None
         self.runtimes: dict[str, dict[str, typing.Any]] = {}
+        self.runs: dict[str, dict[str, typing.Any]] = {}
         self.wake = threading.Event()
         self.discover_due = threading.Event()
         self.halt = threading.Event()
         self.thread: threading.Thread | None = None
         self.serve_command = serve_command
-        self.actions = action_table(serve_command)
+        self.actions = action_table(serve_command, self.engine)
         self.only = re.compile(only) if only else None
-        self.targets: dict[str, Target] = {}
+        self.targets: dict[str, Target] = {t.id: t for t in (*(parse_url_spec(s) for s in urls), *(parse_ssh_spec(s) for s in ssh_targets))}
         self.errors: dict[str, str] = {}
         self.activity: list[Activity] = []
         self.busy: set[str] = set()
@@ -207,36 +330,62 @@ class Hub:
 
     def refresh(self) -> None:
         try:
-            found = discover()
+            found = discover(self.engine, self.extra_containers)
         except (HubError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
-            with self.lock:
-                self.errors["docker"] = str(exc)
+            if not (self.has_static_only and shutil.which(self.engine) is None):
+                with self.lock:
+                    self.errors[self.engine] = str(exc)
             return
         listed = {target.id for target in found}
         with self.lock:
-            self.errors.pop("docker", None)
+            self.errors.pop(self.engine, None)
             for target in found:
                 if self.only is not None and target.kind == "fork" and not self.only.search(target.id):
                     continue
                 known = self.targets.get(target.id)
                 if known is None:
                     self.targets[target.id] = target
-                else:
-                    known.state, known.container = target.state, target.container
-            gone = [target for target_id, target in list(self.targets.items()) if target_id not in listed]
+                elif known.kind not in ("url", "ssh"):
+                    known.state, known.container, known.engine = target.state, target.container, target.engine
+            gone = [target for target_id, target in list(self.targets.items()) if target.kind not in ("url", "ssh") and target_id not in listed]
             for target in gone:
                 del self.targets[target.id]
         for target in gone:
             self.stop(target)
 
+    def _auto_connect(self, target: Target) -> None:
+        try:
+            self.connect(target, poke=False)
+            target.backoff_s, target.next_retry = 1.0, 0.0
+        except HubError:
+            target.backoff_s = min(max(target.backoff_s * 2.0, 2.0), 60.0)
+            target.next_retry = time.monotonic() + target.backoff_s
+
     def poll(self) -> None:
-        """Fetch /api/runtime of every target whose dashboard is up and store the answers."""
+        """Auto-connect static `--url`/`--ssh` targets, then fetch `/api/runtime` and `/api/runs` concurrently."""
+        now = time.monotonic()
+        with self.lock:
+            pending = [target for target in self.targets.values() if target.kind in ("url", "ssh") and target.dashboard_state() != "up" and now >= target.next_retry]
+        if pending:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(pending), 8)) as pool:
+                list(pool.map(self._auto_connect, pending))
         with self.lock:
             up = [target for target in self.targets.values() if target.dashboard_state() == "up"]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            answers = list(pool.map(_runtime, up))
+        if up:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(up) * 2, 16)) as pool:
+                rt_futs, run_futs = [pool.submit(_runtime, t) for t in up], [pool.submit(_runs, t) for t in up]
+                rt_answers, run_answers = [f.result() for f in rt_futs], [f.result() for f in run_futs]
+        else:
+            rt_answers, run_answers = [], []
         with self.lock:
-            self.runtimes = {target.id: answer for target, answer in zip(up, answers, strict=True) if answer is not None}
+            self.runtimes = {target.id: answer for target, answer in zip(up, rt_answers, strict=True) if answer is not None}
+            new_runs: dict[str, dict[str, typing.Any]] = {}
+            for target, answer in zip(up, run_answers, strict=True):
+                if answer is not None:
+                    if isinstance(dr := answer.get("data_root"), str) and dr:
+                        target.data_root = dr
+                    new_runs[target.id] = answer
+            self.runs = new_runs
             self.polled_at = time.monotonic()
             self.refreshed_at = time.time()
 
@@ -277,43 +426,96 @@ class Hub:
             raise HubError(404, f"no arena container {target_id!r}", "the Targets page lists them")
         return target
 
-    def connect(self, target: Target) -> int:
-        """The local port of the target's dashboard, started inside the container on first use."""
+    def connect(self, target: Target, *, poke: bool = True) -> int:
+        """The HTTP port of the target's dashboard, probing `--url` or starting container/SSH serve on demand."""
         with target.lock:
             if target.dashboard_state() == "up":
                 assert target.port is not None
                 return target.port
-            if target.state != "running":
-                raise HubError(409, f"{target.id} is {target.state}", "start it with arena fork exec or source arena")
-            target.error = None
-            target.log = self.state_dir / f"{re.sub(r'[^A-Za-z0-9._-]', '_', target.id)}.log"
-            with target.log.open("w") as log:
-                proc = subprocess.Popen(target.exec_argv(self.serve_command, stdin=True), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
-            target.dashboard = proc
-            line = _first_line(proc, CONNECT_TIMEOUT_S)
-            if not line.startswith(VIZ_PREFIX):
-                self.stop(target)
-                target.error = explain(line or _tail(target.log))
-                raise HubError(502, target.error, f"the dashboard's log is {target.log}")
-            target.port = urllib.parse.urlsplit(line[len(VIZ_PREFIX) :].strip()).port
-            assert target.port is not None
-        self.poke()
-        return target.port
+            if target.kind == "url":
+                assert target.port is not None
+                identity = _fetch_json(target.host, target.port, f"{target.base_path}/api/identity")
+                if identity is None:
+                    target.connected, target.error = False, f"cannot reach {target.container}/api/identity"
+                    raise HubError(502, target.error, "check that arena evaluation serve is listening on that URL")
+                if isinstance(dr := identity.get("data_root"), str) and dr:
+                    target.data_root = dr
+                target.error, target.connected, port = None, True, target.port
+            else:
+                if target.state != "running":
+                    raise HubError(409, f"{target.id} is {target.state}", "start it with arena fork exec or source arena")
+                self._stop_locked(target)
+                target.error = None
+                target.log = self.state_dir / f"{re.sub(r'[^A-Za-z0-9._-]', '_', target.id)}.log"
+                with target.log.open("w") as log:
+                    proc = subprocess.Popen(target.exec_argv(self.serve_command, stdin=True), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
+                target.dashboard = proc
+                line = _first_line(proc, CONNECT_TIMEOUT_S)
+                remote_port = urllib.parse.urlsplit(line[len(VIZ_PREFIX) :].strip()).port if line.startswith(VIZ_PREFIX) else None
+                if remote_port is None:
+                    self._stop_locked(target)
+                    target.error = explain(line or _tail(target.log))
+                    raise HubError(502, target.error, f"the dashboard's log is {target.log}")
+                port = self._open_ssh_tunnel(target, remote_port) if target.kind == "ssh" else remote_port
+                target.port = port
+        if poke:
+            self.poke()
+        return port
 
-    def stop(self, target: Target) -> None:
-        proc, target.dashboard, target.port = target.dashboard, None, None
-        self.poke()
+    def _open_ssh_tunnel(self, target: Target, remote_port: int) -> int:
+        assert target.log is not None
+        last_err = "ssh port forward failed"
+        for _ in range(3):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                lport = int(s.getsockname()[1])
+            with target.log.open("a") as log:
+                argv = ["ssh", "-T", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10", "-L", f"127.0.0.1:{lport}:127.0.0.1:{remote_port}", target.ssh_host]
+                tunnel = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, text=True, start_new_session=True)
+            deadline = time.monotonic() + TUNNEL_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if tunnel.poll() is not None:
+                    last_err = explain(_tail(target.log))
+                    break
+                if target.dashboard is not None and target.dashboard.poll() is not None:
+                    _terminate_proc(tunnel)
+                    target.error = explain(_tail(target.log))
+                    self._stop_locked(target)
+                    raise HubError(502, target.error, f"the dashboard's log is {target.log}")
+                status, identity = _probe_http("127.0.0.1", lport, "/api/identity")
+                if status is not None:
+                    if isinstance(identity, dict) and isinstance(dr := identity.get("data_root"), str) and dr:
+                        target.data_root = dr
+                    target.tunnel = tunnel
+                    return lport
+                time.sleep(0.03)
+            _terminate_proc(tunnel)
+        self._stop_locked(target)
+        target.error = last_err
+        raise HubError(502, target.error, f"the dashboard's log is {target.log}")
+
+    def _stop_locked(self, target: Target) -> None:
+        if target.kind == "url":
+            target.connected = False
+            return
+        proc, tunnel = target.dashboard, target.tunnel
+        target.dashboard, target.tunnel, target.port = None, None, None
+        if tunnel is not None:
+            _terminate_proc(tunnel)
         if proc is None or proc.poll() is not None:
             return
         with contextlib.suppress(OSError):
-            assert proc.stdin is not None
-            proc.stdin.close()
+            if proc.stdin is not None:
+                proc.stdin.close()
         try:
             proc.wait(10)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, 15)
-            proc.wait(5)
+            _terminate_proc(proc)
+
+    def stop(self, target: Target) -> None:
+        with target.lock:
+            self._stop_locked(target)
+        self.poke()
 
     def close(self) -> None:
         self.halt.set()
@@ -343,6 +545,27 @@ class Hub:
             rows.append({"id": target.id, "url": target.url, "name": target.name, "kind": target.kind, "container": target.state, "dashboard": {"state": state, "error": target.error}, "runtime": runtimes.get(target.id) if state == "up" else None})
         age = time.monotonic() - polled_at if polled_at is not None else 0.0
         return {"targets": rows, "errors": [f"{name}: {error}" for name, error in errors.items()], "busy": busy, "actions": self.actions, "age_s": round(age, 1), "refreshed_at": refreshed_at}
+
+    def aggregated_runs(self) -> dict[str, typing.Any]:
+        """Unified runs across all `up` targets, sorted newest `created_at` first, plus per-target errors."""
+        if self.polled_at is None:
+            self.refresh()
+            self.poll()
+        with self.lock:
+            targets, runs_by_target = list(self.targets.values()), dict(self.runs)
+        merged: list[dict[str, typing.Any]] = []
+        errors = {target.id: target.error for target in targets if target.error}
+        for target in targets:
+            payload = runs_by_target.get(target.id) if target.dashboard_state() == "up" else None
+            entries = payload.get("runs") if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                continue
+            data_root = str((payload or {}).get("data_root") or target.data_root or "")
+            for entry in entries:
+                if isinstance(entry, dict):
+                    merged.append({"target": target.id, "target_url": target.url, "target_kind": target.kind, "data_root": data_root, **entry})
+        merged.sort(key=_created_sort_key, reverse=True)
+        return {"runs": merged, "errors": errors}
 
     def run_action(self, what: str, key: str, argv: list[str], timeout: float, after: typing.Callable[[], None] | None = None) -> Activity:
         with self.lock:
@@ -382,6 +605,8 @@ class Hub:
         if action == "connect":
             self.connect(target)
             return Activity(t=datetime.datetime.now().strftime("%H:%M:%S"), what="connect", target=target.id, state="done")
+        if action in ("runtime_up", "runtime_down") and target.kind == "url":
+            raise HubError(400, f"{target.id} is a direct URL target without container exec")
         if action == "runtime_up":
             sim = body.get("sim", "")
             if not isinstance(sim, str) or not SIM_RE.match(sim.strip()):
@@ -419,14 +644,66 @@ class Hub:
         return dev
 
 
-def _runtime(target: Target) -> dict[str, typing.Any] | None:
+def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, OSError, subprocess.TimeoutExpired):
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(2)
+
+
+def _probe_http(host: str, port: int, path: str, timeout: float = 0.5) -> tuple[int | None, dict[str, typing.Any] | None]:
     with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
-        connection = http.client.HTTPConnection("127.0.0.1", target.port, timeout=STATUS_TIMEOUT_S)
-        connection.request("GET", "/api/runtime")
-        response = connection.getresponse()
-        if response.status == 200:
-            return json.loads(response.read())
-    return None
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            raw = response.read()
+            parsed = json.loads(raw) if response.status == 200 and raw else None
+            return response.status, (parsed if isinstance(parsed, dict) else None)
+        finally:
+            connection.close()
+    return None, None
+
+
+def _fetch_json(host: str, port: int | None, path: str) -> dict[str, typing.Any] | None:
+    if port is None:
+        return None
+    status, payload = _probe_http(host, port, path, timeout=STATUS_TIMEOUT_S)
+    return payload if status == 200 else None
+
+
+def _runtime(target: Target) -> dict[str, typing.Any] | None:
+    return _fetch_json(target.host, target.port, f"{target.base_path}/api/runtime")
+
+
+def _runs(target: Target) -> dict[str, typing.Any] | None:
+    return _fetch_json(target.host, target.port, f"{target.base_path}/api/runs")
+
+
+def _created_sort_key(item: dict[str, typing.Any]) -> tuple[float, str, str]:
+    raw = str(item.get("created_at") or "")
+    with contextlib.suppress(ValueError):
+        if raw:
+            dt = datetime.datetime.fromisoformat(raw)
+            return ((dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.UTC)).timestamp(), raw, str(item.get("run_id") or ""))
+    return (-1.0, raw, str(item.get("run_id") or ""))
+
+
+def _decode_chunked(data: bytes) -> bytes:
+    out, pos = bytearray(), 0
+    while pos < len(data) and (end := data.find(b"\r\n", pos)) >= 0:
+        size = int(data[pos:end].split(b";", 1)[0].strip() or b"0", 16)
+        if size == 0:
+            break
+        out.extend(data[end + 2 : end + 2 + size])
+        pos = end + 4 + size
+    return bytes(out)
 
 
 def _launch_tokens(args: object) -> list[str]:
@@ -477,7 +754,7 @@ class HubServer(http.server.ThreadingHTTPServer):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.0"
+    protocol_version = "HTTP/1.1"
 
     @property
     def hub(self) -> Hub:
@@ -489,14 +766,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._dispatch("GET")
 
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
     def do_POST(self) -> None:
         self._dispatch("POST")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
 
     @property
     def prefix(self) -> str:
         return typing.cast(HubServer, self.server).prefix
 
     def _dispatch(self, method: str) -> None:
+        self.close_connection = True
         parts = [urllib.parse.unquote(part) for part in urllib.parse.urlsplit(self.path).path.split("/") if part]
         if self.prefix:
             mounted = [part for part in self.prefix.split("/") if part]
@@ -507,10 +791,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             if parts[:1] == ["t"] and len(parts) >= 2:
                 self._proxy(method, parts[1], parts[2:])
-            elif method == "GET" and not parts:
+            elif method in ("GET", "HEAD") and not parts:
                 self._page()
             elif parts[:1] == ["hub"]:
-                self._hub(method, parts[1:])
+                self._hub("GET" if method == "HEAD" else method, parts[1:])
             else:
                 raise HubError(404, f"no endpoint {self.path}", "/ is the Targets page, /t/<container>/ a target's dashboard")
         except HubError as exc:
@@ -541,6 +825,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         hub = self.hub
         if method == "GET" and rest == ["targets"]:
             self._json(hub.summary())
+        elif method == "GET" and rest == ["runs"]:
+            self._json(hub.aggregated_runs())
         elif method == "GET" and rest == ["activity"]:
             with hub.lock:
                 self._json({"items": [dataclasses.asdict(item) for item in hub.activity]})
@@ -555,41 +841,86 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         hub = self.hub
         target = hub.target(container)
         port = hub.connect(target)
-        upstream = f"/{'/'.join(rest)}" if rest else "/"
+        encoded_rest = "/".join(urllib.parse.quote(part, safe="@:=+,~-._") for part in rest)
+        upstream = f"{target.base_path}/{encoded_rest}" if encoded_rest else (f"{target.base_path}/" if target.base_path else "/")
         if query := urllib.parse.urlsplit(self.path).query:
             upstream += f"?{query}"
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if method == "POST" else None
-        headers = {key: value for key, value in self.headers.items() if key in ("Content-Type", CONTROL_HEADER)}
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=PROXY_TIMEOUT_S)
+        req_length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(req_length) if req_length > 0 else b""
+        req_lines = [f"{method} {upstream} HTTP/1.1", f"Host: {target.host}:{port}", "Connection: close"]
+        req_lines.extend(f"{key}: {value}" for key, value in self.headers.items() if key.lower() in FORWARD_REQUEST_HEADERS)
+        if req_length > 0 or method == "POST":
+            req_lines.append(f"Content-Length: {len(body)}")
+        raw_request = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1") + body
+        headers_received = False
         try:
-            connection.request(method, upstream, body=body, headers=headers)
-            response = connection.getresponse()
+            with socket.create_connection((target.host, port), timeout=PROXY_TIMEOUT_S) as sock:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.sendall(raw_request)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf and (chunk := sock.recv(16384)):
+                    buf.extend(chunk)
+                    if len(buf) > MAX_HEADER_BYTES:
+                        raise OSError("upstream response headers exceeded limit")
+                if b"\r\n\r\n" not in buf:
+                    raise OSError("upstream closed connection before sending headers")
+                headers_received = True
+                raw_head, _, remainder = bytes(buf).partition(b"\r\n\r\n")
+                head_lines = raw_head.decode("iso-8859-1").split("\r\n")
+                status_parts = head_lines[0].split(" ", 2)
+                if len(status_parts) < 2 or not status_parts[1].isdigit():
+                    raise OSError(f"invalid upstream status line {head_lines[0]!r}")
+                status_code, reason = int(status_parts[1]), (status_parts[2] if len(status_parts) > 2 else "")
+                resp_headers = [(k.strip(), v.strip()) for line in head_lines[1:] if ":" in line for k, v in (line.split(":", 1),)]
+                header_map = {k.lower(): v for k, v in resp_headers}
+                content_type = header_map.get("content-type", "application/octet-stream")
+                if rest[:1] != ["api"] and method == "GET" and content_type.lower().startswith("text/html"):
+                    chunks = [remainder] if remainder else []
+                    while body_chunk := sock.recv(65536):
+                        chunks.append(body_chunk)
+                    data = b"".join(chunks)
+                    if "chunked" in header_map.get("transfer-encoding", "").lower():
+                        data = _decode_chunked(data)
+                else:
+                    self.send_response(status_code, reason)
+                    for hname, hval in resp_headers:
+                        if hname.lower() not in STRIP_RESPONSE_HEADERS:
+                            self.send_header(hname, hval)
+                    if content_type.lower().startswith("text/event-stream") and "cache-control" not in header_map:
+                        self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if method != "HEAD":
+                        if remainder:
+                            self.wfile.write(remainder)
+                            self.wfile.flush()
+                        while body_chunk := sock.recv(65536):
+                            self.wfile.write(body_chunk)
+                            self.wfile.flush()
+                    return
         except OSError as exc:
-            hub.stop(target)
-            raise HubError(502, f"the dashboard of {target.id} did not answer: {exc}", "reload to reconnect") from exc
-        content_type = response.getheader("Content-Type", "application/octet-stream")
-        if content_type.startswith("text/event-stream"):
-            self.send_response(response.status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            while chunk := response.read1(65536):
-                self.wfile.write(chunk)
-                self.wfile.flush()
-            return
-        data = response.read()
-        self._send(response.status, content_type, _mark(data, self.prefix) if content_type.startswith("text/html") else data)
+            if not headers_received:
+                hub.stop(target)
+                raise HubError(502, f"the dashboard of {target.id} did not answer: {exc}", "reload to reconnect") from exc
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                raise
+            raise HubError(502, f"upstream connection to {target.id} dropped: {exc}", "reload to reconnect") from exc
+        self._send(status_code, content_type, _mark(data, self.prefix))
 
     def _json(self, body: object, code: int = 200) -> None:
         self._send(code, "application/json", json.dumps(body, default=str).encode())
 
     def _send(self, code: int, content_type: str, body: bytes) -> None:
+        self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
 
 def normalize_prefix(prefix: str) -> str:
@@ -617,23 +948,33 @@ def open_browser(url: str) -> str | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="arena web",
-        description="One web hub over this machine's Arena runtimes: the dev container and its forks, each with its runtime and benchmark pages. Runs until Ctrl-C.",
+        description="One web hub over Arena runtimes and benchmark dashboards: local Docker/Podman containers, SSH hosts, and URLs. Runs until Ctrl-C.",
     )
     parser.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to listen on (default {DEFAULT_PORT})")
+    parser.add_argument("--engine", choices=ENGINES, default="auto", help="local container engine (default auto: docker, else podman)")
+    parser.add_argument("--container", action="append", default=[], metavar="[NAME=]CONTAINER", help="extra local container without the compose label (repeatable)")
+    parser.add_argument("--ssh", action="append", default=[], metavar="[NAME=]HOST[:TARGET]", help="ephemeral remote target over ssh (repeatable)")
+    parser.add_argument("--url", action="append", default=[], metavar="NAME=URL", help="already-running arena evaluation serve URL (repeatable)")
     parser.add_argument("--only", default=None, metavar="REGEX", help="only forks whose name matches REGEX, dev containers always show")
     parser.add_argument("--serve-command", default=SERVE_COMMAND, help="the command each container runs for its dashboard, in a sourced shell")
     parser.add_argument("--prefix", default="", metavar="PATH", help="serve under this path when a reverse proxy mounts the hub there, e.g. /arena")
     parser.add_argument("--no-open", action="store_true", help="do not open the hub in the browser (xdg-open) once it listens")
     args = parser.parse_args(argv)
+    try:
+        for spec in args.container:
+            parse_container_spec(spec)
+        hub = Hub(args.serve_command, args.only, engine=args.engine, extra_containers=args.container, urls=args.url, ssh_targets=args.ssh)
+    except ValueError as exc:
+        print(f"arena web: {exc}", file=sys.stderr)
+        return 2
     previous = {signum: signal.signal(signum, signal.default_int_handler) for signum in (signal.SIGTERM, signal.SIGHUP)}
-    hub = Hub(args.serve_command, args.only)
     server: HubServer | None = None
     try:
         server = HubServer((args.listen, args.port), hub, args.prefix)
         hub.start()
         link = f"http://{'127.0.0.1' if args.listen in ('', '0.0.0.0') else args.listen}:{server.server_address[1]}{server.prefix}/"
-        print(f"arena web: {link} over this machine, {len(hub.targets)} containers", flush=True)
+        print(f"arena web: {link} over this machine, {len(hub.targets)} targets", flush=True)
         if not args.no_open and (reason := open_browser(link)) is not None:
             print(f"arena web: not opening a browser, {reason}", file=sys.stderr)
         for source, error in hub.errors.items():
