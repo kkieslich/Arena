@@ -1219,8 +1219,11 @@ PlanResult planOnCostmapWithHysteresis(
   const double init_y = static_cast<double>(cand_pt.second - cand.cells.front().second);
   const bool is_uturn = (fwd_x * init_x + fwd_y * init_y) < -1e-9;
 
+  const double rel_term = (params.hysteresis_max_margin > 0.0) ?
+    std::min(params.hysteresis_max_margin, params.hysteresis_rel_margin * cont.total_cost) :
+    (params.hysteresis_rel_margin * cont.total_cost);
   const double margin =
-    std::max(params.hysteresis_abs_margin, params.hysteresis_rel_margin * cont.total_cost) +
+    std::max(params.hysteresis_abs_margin, rel_term) +
     (is_uturn ? params.hysteresis_uturn_margin : 0.0);
 
   if (cand.total_cost + margin < cont.total_cost) {

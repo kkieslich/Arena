@@ -127,6 +127,8 @@ void DirectionalFlowPlanner::configure(
   nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".hysteresis_rel_margin", rclcpp::ParameterValue(0.10));
   nav2_util::declare_parameter_if_not_declared(
+    node, name_ + ".hysteresis_max_margin", rclcpp::ParameterValue(3.0));
+  nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".hysteresis_uturn_margin", rclcpp::ParameterValue(1.0));
   nav2_util::declare_parameter_if_not_declared(
     node, name_ + ".goal_reset_distance_m", rclcpp::ParameterValue(0.5));
@@ -162,6 +164,7 @@ void DirectionalFlowPlanner::configure(
     node->get_parameter(name_ + ".corridor_tube_radius_m", params_.corridor_tube_radius_m);
     node->get_parameter(name_ + ".hysteresis_abs_margin", params_.hysteresis_abs_margin);
     node->get_parameter(name_ + ".hysteresis_rel_margin", params_.hysteresis_rel_margin);
+    node->get_parameter(name_ + ".hysteresis_max_margin", params_.hysteresis_max_margin);
     node->get_parameter(name_ + ".hysteresis_uturn_margin", params_.hysteresis_uturn_margin);
     node->get_parameter(name_ + ".goal_reset_distance_m", params_.goal_reset_distance_m);
 
@@ -214,6 +217,7 @@ void DirectionalFlowPlanner::flowTopicCallback(const std_msgs::msg::Float32Multi
     auto loaded = std::make_shared<FlowGrid>(FlowGrid::fromFloat32MultiArray(*msg));
     std::lock_guard<std::mutex> lock(mutex_);
     flow_grid_ = std::move(loaded);
+    previous_cells_.clear();
     RCLCPP_INFO(
       logger_, "DirectionalFlowPlanner '%s': updated live flow grid (%dx%d @ %.3f m)",
       name_.c_str(), flow_grid_->nx, flow_grid_->ny, flow_grid_->resolution);
@@ -256,8 +260,12 @@ std::pair<double, double> DirectionalFlowPlanner::resolveEnvOffset(
   const std::string & env_map_frame,
   const std::string & flow_topic,
   double manual_off_x,
-  double manual_off_y) const
+  double manual_off_y,
+  bool * tf_pending_out) const
 {
+  if (tf_pending_out != nullptr) {
+    *tf_pending_out = false;
+  }
   if (flow != nullptr && flow->frame_is_global) {
     return {0.0, 0.0};
   }
@@ -278,6 +286,15 @@ std::pair<double, double> DirectionalFlowPlanner::resolveEnvOffset(
       }
     } catch (const tf2::TransformException &) {
       // Fall through to authored-map-origin or manual offset.
+    }
+    if (tf_pending_out != nullptr) {
+      *tf_pending_out = true;
+    }
+    if (auto node = node_.lock()) {
+      RCLCPP_WARN_THROTTLE(
+        logger_, *node->get_clock(), 2000,
+        "DirectionalFlowPlanner '%s': TF '%s' -> '%s' not ready yet; using fallback offset without caching branch hysteresis",
+        name_.c_str(), global_frame_.c_str(), candidate_frame.c_str());
     }
   }
 
@@ -403,6 +420,8 @@ rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParamete
         params_.hysteresis_abs_margin = param.as_double();
       } else if (key == "hysteresis_rel_margin") {
         params_.hysteresis_rel_margin = param.as_double();
+      } else if (key == "hysteresis_max_margin") {
+        params_.hysteresis_max_margin = param.as_double();
       } else if (key == "hysteresis_uturn_margin") {
         params_.hysteresis_uturn_margin = param.as_double();
       } else if (key == "goal_reset_distance_m") {
@@ -522,10 +541,12 @@ nav_msgs::msg::Path DirectionalFlowPlanner::createPlan(
     return global_path;
   }
 
+  bool tf_pending = false;
   const auto [resolved_off_x, resolved_off_y] = resolveEnvOffset(
     origin_x, origin_y, flow_snapshot.get(),
     env_frame_snapshot, flow_topic_snapshot,
-    params_snapshot.env_offset_x, params_snapshot.env_offset_y);
+    params_snapshot.env_offset_x, params_snapshot.env_offset_y,
+    &tf_pending);
   params_snapshot.env_offset_x = resolved_off_x;
   params_snapshot.env_offset_y = resolved_off_y;
 
@@ -551,10 +572,12 @@ nav_msgs::msg::Path DirectionalFlowPlanner::createPlan(
     std::lock_guard<std::mutex> lock(mutex_);
     last_lambdas_ = plan.lambdas;
     last_cost_ = plan.total_cost;
-    previous_cells_ = plan.cells;
-    has_previous_goal_ = true;
-    previous_goal_x_ = goal.pose.position.x;
-    previous_goal_y_ = goal.pose.position.y;
+    if (!tf_pending) {
+      previous_cells_ = plan.cells;
+      has_previous_goal_ = true;
+      previous_goal_x_ = goal.pose.position.x;
+      previous_goal_y_ = goal.pose.position.y;
+    }
   }
 
   global_path.poses.reserve(plan.cells.size());

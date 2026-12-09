@@ -5,7 +5,7 @@ from __future__ import annotations
 import abc
 import math
 import typing
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar
 
 import attrs
@@ -1222,6 +1222,15 @@ class SemanticsManager:
             return False
         self._instances.setdefault(entity, []).append(instance)
         return True
+
+    def gate_locked_for(self, entity: str, agents: Iterable[str]) -> bool | None:
+        """Whether an attached GateSemantics on `entity` currently blocks `agents`, or None if no gate is attached."""
+        for instance in self._instances.get(entity, ()):
+            if isinstance(instance, GateSemantics):
+                if not instance._effective_locked():
+                    return False
+                return not any(instance._authorized_match(a) for a in agents)
+        return None
 
     def set_recall(self, entity: str, regime: str | None) -> None:
         """Register (or clear) the regime name that recalls an elevator's cabin (HOOK-C)."""

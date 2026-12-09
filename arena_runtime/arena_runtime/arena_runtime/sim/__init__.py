@@ -13,6 +13,7 @@ from arena_rclpy_mixins.Async import LaunchHandle
 from arena_rclpy_mixins.registry import AsyncFactoryRegistry as Registry
 from arena_rclpy_mixins.shared import Namespace
 from arena_simulation_setup.tree import IdentifierProtocol
+from arena_simulation_setup.tree.World import Level
 
 from arena_runtime._node import NodeInterface
 from arena_runtime.env.realizer import Realizer
@@ -37,6 +38,7 @@ class BaseSim(NodeInterface[ArenaMixinNode], ObstacleITF, PedestrianITF, RobotIT
     _env_id: int
     _robot_levels: dict[str, str]
     _robot_stacks: dict[str, LaunchHandle]
+    _planar_levels: dict[str, Level]
 
     def __init__(self, **kwargs: typing.Unpack[SimKwargs]) -> None:
         super().__init__(node=kwargs['node'])
@@ -45,6 +47,7 @@ class BaseSim(NodeInterface[ArenaMixinNode], ObstacleITF, PedestrianITF, RobotIT
         self._env_id = kwargs.get('env_id', 0)
         self._robot_levels = {}
         self._robot_stacks = {}
+        self._planar_levels = {}
 
     async def _track_robot_stack(self, sim_path: str, ld: launch.LaunchDescription) -> None:
         """Launch the ROS nodes of a spawned robot in place of the ones it ran before."""

@@ -66,12 +66,17 @@ def test_cohan_alias_normalizes_to_hateb() -> None:
 
 
 @_skip
-def test_cflow_bare_name_upgrades_for_drl_crowdnav() -> None:
+@pytest.mark.parametrize("drl_planner", ["crowdnav", "cd-sarl", "drlvo", "dsrnn", "attngraph", "cadrl", "rosnav_rl"])
+def test_cflow_bare_name_upgrades_for_drl_planners(drl_planner: str) -> None:
     from arena_bringup.substitutions import normalize_nav2_planner_aliases
 
-    drl_cfg = {"global_planner": "cflow", "robot.planner": "crowdnav"}
+    drl_cfg = {"global_planner": "cflow", "robot.planner": drl_planner}
     normalize_nav2_planner_aliases(drl_cfg)
-    assert drl_cfg["global_planner"] == "nav2/cflow"
+    assert drl_cfg["global_planner"] == "cflow/directional"
+
+    iso_cfg = {"robot.mobile.global_planner": "cflow_isotropic", "local_planner": drl_planner}
+    normalize_nav2_planner_aliases(iso_cfg)
+    assert iso_cfg["robot.mobile.global_planner"] == "cflow/isotropic"
 
     nav2_cfg = {"global_planner": "cflow", "local_planner": "mppi"}
     normalize_nav2_planner_aliases(nav2_cfg)
@@ -92,3 +97,4 @@ def test_resolve_nav2_config_fallback_finds_cflow_and_cohan() -> None:
 
     cohan_path = resolve_nav2_config_fallback("/nonexistent/share/arena_robots/config/nav2/controllers/cohan/controller_config.yaml")
     assert cohan_path is not None and os.path.isfile(cohan_path)
+    assert "hateb" in cohan_path

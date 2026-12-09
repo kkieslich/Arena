@@ -45,6 +45,7 @@ struct FlowParams
   double corridor_tube_radius_m{2.0};
   double hysteresis_abs_margin{0.75};
   double hysteresis_rel_margin{0.10};
+  double hysteresis_max_margin{3.0};
   double hysteresis_uturn_margin{1.0};
   double goal_reset_distance_m{0.5};
 

@@ -744,3 +744,36 @@ def test_multi_env_confirm_world_tf_and_namespaced_flow_grid_env0_and_env1(tmp_p
             if p.poll() is None:
                 p.kill()
         node.destroy_node()
+
+
+def test_encode_flow_grid_zero_copy_array_roundtrip_and_speed() -> None:
+    """[Perf #3]: encode_flow_grid_message uses zero-copy array('f', tobytes()) instead of Python float boxing,
+    encoding a 400x400x9 (1.44M float32) grid in < 50 ms with exact decode parity."""
+    import array
+    import time
+
+    from arena_cflow_planner.flow_io import FlowBundle, decode_flow_grid_message, encode_flow_grid_message
+
+    rng = np.random.default_rng(7)
+    pb = rng.random((400, 400, 9), dtype=np.float32)
+    bundle = FlowBundle(
+        pb=pb,
+        origin_x=-10.0,
+        origin_y=-12.5,
+        resolution=0.1,
+    )
+
+    # Warm-up
+    msg0 = encode_flow_grid_message(bundle)
+    assert isinstance(msg0.data, array.array)
+
+    t0 = time.perf_counter()
+    msg = encode_flow_grid_message(bundle)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 50.0, f"encode_flow_grid_message took {dt_ms:.2f} ms (expected < 50 ms)"
+
+    decoded = decode_flow_grid_message(msg)
+    assert (decoded.origin_x, decoded.origin_y) == pytest.approx((-10.0, -12.5))
+    assert decoded.resolution == pytest.approx(0.1)
+    assert (decoded.ny, decoded.nx) == (400, 400)
+    assert np.array_equal(decoded.pb, pb)

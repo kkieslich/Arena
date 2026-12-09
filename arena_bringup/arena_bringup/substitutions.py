@@ -109,33 +109,64 @@ def deprecated_launch_args(context: launch.LaunchContext) -> None:
     )
 
 
-_CFLOW_BARE_NAMES: frozenset[str] = frozenset({'cflow', 'cflow_isotropic'})
-_DRL_ONLY_PLANNERS: frozenset[str] = frozenset({'crowdnav'})
+_CFLOW_DRL_ALIASES: dict[str, str] = {
+    'cflow': 'cflow/directional',
+    'cflow_isotropic': 'cflow/isotropic',
+}
+_DRL_ONLY_PLANNERS: frozenset[str] = frozenset({'attngraph', 'cadrl', 'cd-sarl', 'crowdnav', 'crowdsurfer', 'drlvo', 'dsrnn', 'rosnav_rl', 'sarl', 'sicnav'})
+
+
+def _is_drl_planner(name: str) -> bool:
+    if not name or name in ('cohan', 'hateb'):
+        return False
+    if name in _DRL_ONLY_PLANNERS:
+        return True
+    try:
+        from arena_planners.resolver import resolve
+
+        resolved = resolve(name)
+        return resolved.adapter_kind in ('drl', 'rosnav_rl') or resolved.source in ('registry', 'rosnav_rl')
+    except Exception:
+        return False
 
 
 def normalize_nav2_planner_aliases(configs: MutableMapping[str, str]) -> None:
-    """Normalize planner shorthand aliases ('cohan' -> 'hateb', and bare 'cflow' for DRL/CrowdNav adapters)."""
+    """Normalize planner shorthand aliases ('cohan' -> 'hateb', and bare 'cflow' -> 'cflow/directional' across DRL planners)."""
     for key in ('local_planner', 'robot.mobile.local_planner', 'planner', 'robot.planner'):
         if configs.get(key) == 'cohan':
             configs[key] = 'hateb'
 
-    is_drl = configs.get('robot.mobile') == 'drl' or bool(configs.get('robot.mobile.planner')) or configs.get('robot.planner') in _DRL_ONLY_PLANNERS
+    is_drl = (
+        configs.get('robot.mobile') in ('drl', 'rosnav_rl')
+        or bool(configs.get('robot.mobile.planner'))
+        or _is_drl_planner(configs.get('robot.planner', ''))
+        or _is_drl_planner(configs.get('planner', ''))
+        or _is_drl_planner(configs.get('local_planner', ''))
+        or _is_drl_planner(configs.get('robot.mobile.local_planner', ''))
+    )
     if is_drl:
         for gp_key in ('global_planner', 'robot.mobile.global_planner'):
             val = configs.get(gp_key, '')
-            if val in _CFLOW_BARE_NAMES:
-                configs[gp_key] = f'nav2/{val}'
+            if val in _CFLOW_DRL_ALIASES:
+                configs[gp_key] = _CFLOW_DRL_ALIASES[val]
 
 
 def resolve_nav2_config_fallback(yaml_path: str) -> str | None:
-    """Locate an extension Nav2 config under arena_bringup (or other packages) when absent from arena_robots."""
+    """Locate an extension Nav2 config under arena_bringup or arena_robots (routing cohan -> hateb single source of truth)."""
     marker = f'{os.sep}config{os.sep}nav2{os.sep}'
     if marker not in yaml_path:
         return None
     rel = yaml_path.split(marker, 1)[1]
-    source_candidate = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'configs', 'nav2', rel))
-    if os.path.isfile(source_candidate):
-        return source_candidate
+    cohan_prefix = f'controllers{os.sep}cohan{os.sep}'
+    if rel.startswith(cohan_prefix):
+        rel = f'controllers{os.sep}hateb{os.sep}' + rel[len(cohan_prefix) :]
+    here = os.path.dirname(__file__)
+    for source_candidate in (
+        os.path.normpath(os.path.join(here, '..', 'configs', 'nav2', rel)),
+        os.path.normpath(os.path.join(here, '..', '..', 'arena_robots', 'arena_robots', 'config', 'nav2', rel)),
+    ):
+        if os.path.isfile(source_candidate):
+            return source_candidate
     try:
         from ament_index_python.packages import get_packages_with_prefixes
     except ImportError:
