@@ -366,7 +366,7 @@ def test_open_browser_runs_xdg_open_only_with_a_display(tmp_path: pathlib.Path, 
     bindir.mkdir()
     opened = tmp_path / "opened"
     opener = bindir / "xdg-open"
-    opener.write_text(f"#!/bin/sh\necho \"$1\" > {opened}\n")
+    opener.write_text(f'#!/bin/sh\necho "$1" > {opened}\n')
     opener.chmod(opener.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", str(bindir))
     monkeypatch.delenv("DISPLAY", raising=False)
@@ -952,3 +952,214 @@ def test_default_page_falls_back_to_importable_arena_evaluation_package(tmp_path
     repo_html.parent.mkdir(parents=True)
     repo_html.write_text("<html><head><title>repo</title></head></html>")
     assert web._default_page(empty_repo) == repo_html
+
+
+def test_ssh_and_container_specs_extract_data_root_without_colliding_with_user_at_host() -> None:
+    s1 = web.parse_ssh_spec("s2=user@gpu-box:arena-dev#data=/srv/campaigns/s2")
+    assert (s1.id, s1.ssh_host, s1.remote, s1.data_dir) == ("s2", "user@gpu-box", "arena-dev", "/srv/campaigns/s2")
+    assert "#data=/srv/campaigns/s2" in s1.container
+
+    s2 = web.parse_ssh_spec("user@gpu-box#data=~/studies/run_root")
+    assert (s2.id, s2.ssh_host, s2.remote, s2.data_dir) == ("gpu-box", "user@gpu-box", "", "~/studies/run_root")
+
+    s3 = web.parse_ssh_spec("[::1]:/opt/ws#data=/mnt/ext_data")
+    assert (s3.id, s3.ssh_host, s3.remote, s3.data_dir) == ("::1", "[::1]", "/opt/ws", "/mnt/ext_data")
+
+    for bad in ("host#", "host#data=", "host#other=/tmp", "#data=/tmp", "host#data=/a#data=/b"):
+        with pytest.raises(ValueError):
+            web.parse_ssh_spec(bad)
+
+    c1 = web.parse_container_entry("study=great_napier#data=/srv/study_a")
+    assert c1 == ("study", "great_napier", "/srv/study_a")
+    assert web.parse_container_spec("study=great_napier#data=/srv/study_a") == ("study", "great_napier")
+    c2 = web.parse_container_entry("great_napier#data=/srv/study_b")
+    assert c2 == (None, "great_napier", "/srv/study_b")
+    for bad_c in ("c#", "c#data=", "c#root=/x", "#data=/x"):
+        with pytest.raises(ValueError):
+            web.parse_container_entry(bad_c)
+
+    target = web.Target(container="box", name="study", kind="container", state="running", engine="podman", data_dir="/srv/study_a")
+    argv = target.exec_argv("echo hi", stdin=True)
+    assert argv[:6] == ["podman", "exec", "-i", "-e", "ARENA_DATA_DIR=/srv/study_a", "box"]
+    assert 'export ARENA_DATA_DIR="$_d"' in argv[-1]
+
+
+def test_remote_exec_script_injects_arena_data_dir_into_container_bare_metal_and_py_fallback(tmp_path: pathlib.Path) -> None:
+    import subprocess
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ws = tmp_path / "ws"
+    (ws / "src" / "Arena" / "arena_evaluation" / "arena_evaluation").mkdir(parents=True)
+    ext_data = tmp_path / "campaigns" / "s2"
+    ext_data.mkdir(parents=True)
+    log = tmp_path / "calls.jsonl"
+
+    fake_podman = f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+mode = os.environ.get("TEST_MODE", "exec")
+if args[0] == "ps":
+    print("cid-1" if mode == "exec" else "")
+elif args[0] == "inspect":
+    print(json.dumps([{{"Id": "cid-1", "Mounts": [{{"Source": {str(ws.resolve())!r}, "Destination": "/opt/arena_ws"}}]}}]))
+elif args[0] == "images":
+    print("localhost/arena:s2-rc2" if mode == "run" else "")
+elif args[0] in ("exec", "run"):
+    with open({str(log)!r}, "a") as fh:
+        fh.write(json.dumps({{"kind": args[0], "args": args[1:]}}) + "\\n")
+"""
+    _write_exe(bindir / "podman", fake_podman)
+
+    fake_py = f"""#!{sys.executable}
+import json, os, sys
+with open({str(log)!r}, "a") as fh:
+    fh.write(json.dumps({{"kind": "py_fallback", "ARENA_DATA_DIR": os.environ.get("ARENA_DATA_DIR"), "argv": sys.argv[1:]}}) + "\\n")
+"""
+    venv_bin = ws / "src" / "Arena" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    _write_exe(venv_bin / "python3", fake_py)
+
+    base_env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    serve_cmd = web.SERVE_COMMAND
+
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("arena-dev", serve_cmd, "~/campaigns/s2")], env=base_env, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "exec"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "run"}, check=True)
+
+    no_engine_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    if not pathlib.Path("/opt/ros/jazzy/setup.bash").is_file():
+        subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, "~/campaigns/s2")], env=no_engine_env, check=True)
+    else:
+        py_ws = tmp_path / "py_ws"
+        (py_ws / "src" / "Arena" / "arena_evaluation" / "arena_evaluation").mkdir(parents=True)
+        py_venv = py_ws / "src" / "Arena" / ".venv" / "bin"
+        py_venv.mkdir(parents=True)
+        _write_exe(py_venv / "python3", fake_py)
+        subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(py_ws), serve_cmd, "~/campaigns/s2")], env=no_engine_env, check=True)
+
+    bare_script = web.remote_exec_script(str(ws), "printf '%s' \"$ARENA_DATA_DIR\"", "~/campaigns/s2").replace("/opt/ros/jazzy/setup.bash", str(tmp_path / "fake_ros_setup.bash"))
+    (tmp_path / "fake_ros_setup.bash").write_text("export ARENA_DATA_DIR=/clobbered_by_ros\n")
+    (ws / "install").mkdir(exist_ok=True)
+    (ws / "install" / "setup.bash").write_text("export ARENA_DATA_DIR=/clobbered_by_ws\n")
+    bare_res = subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", bare_script], env=no_engine_env, capture_output=True, text=True, check=True)
+    assert bare_res.stdout == str(ext_data)
+
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert records[0]["kind"] == "exec" and f"ARENA_DATA_DIR={ext_data}" in records[0]["args"]
+    assert records[1]["kind"] == "exec" and f"ARENA_DATA_DIR={ext_data}" in records[1]["args"]
+    assert records[2]["kind"] == "run" and f"ARENA_DATA_DIR={ext_data}" in records[2]["args"] and f"{ext_data}:{ext_data}" in records[2]["args"]
+    assert records[3]["kind"] == "py_fallback" and records[3]["ARENA_DATA_DIR"] == str(ext_data)
+
+
+def test_multiple_named_ssh_targets_on_same_host_serve_distinct_data_roots(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    remote_stub = tmp_path / "remote_multi_stub.py"
+    remote_stub.write_text(
+        r"""
+import http.server, json, os, sys, threading
+
+data_root = os.environ.get("ARENA_DATA_DIR", "/default/ws/data") + "/benchmarks"
+run_id = "campaign-run" if "campaign" in data_root else "default-run"
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/api/identity":
+            b = json.dumps({"app": "arena-evaluation", "data_root": data_root, "runtime": False}).encode()
+        elif self.path == "/api/runs":
+            b = json.dumps({"data_root": data_root, "runs": [{"run_id": run_id, "created_at": "2026-12-09T14:00:00+00:00"}]}).encode()
+        else:
+            b = json.dumps({"running": False}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(f"viz: http://127.0.0.1:{srv.server_address[1]}/", flush=True)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+sys.stdin.read()
+"""
+    )
+    ws = tmp_path / "ws"
+    (ws / "src" / "Arena" / "arena_evaluation" / "arena_evaluation").mkdir(parents=True)
+    venv_bin = ws / "src" / "Arena" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    _write_exe(venv_bin / "python3", f"#!{sys.executable}\nimport os, sys\nos.execv({sys.executable!r}, [{sys.executable!r}, {str(remote_stub)!r}])\n")
+
+    fake_ssh = f"""#!{sys.executable}
+import os, signal, socket, subprocess, sys, threading
+
+args = sys.argv[1:]
+if "-N" in args and "-L" in args:
+    _, lport_s, _, rport_s = args[args.index("-L") + 1].split(":")
+    lport, rport = int(lport_s), int(rport_s)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", lport))
+    listener.listen(16)
+    stop = False
+    def _end(*_):
+        global stop
+        stop = True
+        listener.close()
+    signal.signal(signal.SIGTERM, _end)
+    def pump(src, dst):
+        try:
+            while d := src.recv(65536):
+                dst.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try: s.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                s.close()
+    while not stop:
+        try:
+            c, _ = listener.accept()
+        except OSError:
+            break
+        u = socket.create_connection(("127.0.0.1", rport), timeout=5)
+        threading.Thread(target=pump, args=(c, u), daemon=True).start()
+        threading.Thread(target=pump, args=(u, c), daemon=True).start()
+    sys.exit(0)
+else:
+    sys.exit(subprocess.call(["/bin/bash", "--norc", "--noprofile", "-c", args[-1]], env={{"PATH": "/usr/bin:/bin", "HOME": {str(tmp_path)!r}}}))
+"""
+    _write_exe(bindir / "ssh", fake_ssh)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+
+    with pytest.raises(ValueError, match="duplicate target name"):
+        web.Hub(web.SERVE_COMMAND, None, ssh_targets=[f"user@box:{ws}", f"user@box:{ws}#data=/srv/campaign_s2"])
+
+    state = web.Hub(
+        web.SERVE_COMMAND,
+        None,
+        ssh_targets=[
+            f"box_main=user@box:{ws}",
+            f"box_campaign=user@box:{ws}#data=/srv/campaign_s2",
+        ],
+    )
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert state.targets["box_main"].data_root == f"{ws}/data/benchmarks"
+        assert state.targets["box_campaign"].data_root == "/srv/campaign_s2/benchmarks"
+        status, payload = _call(f"{base}/hub/runs")
+        assert status == 200
+        by_target = {r["target"]: (r["run_id"], r["data_root"]) for r in payload["runs"]}
+        assert by_target == {
+            "box_main": ("default-run", f"{ws}/data/benchmarks"),
+            "box_campaign": ("campaign-run", "/srv/campaign_s2/benchmarks"),
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
