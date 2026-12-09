@@ -113,3 +113,33 @@ def test_waiting_robot_is_not_stalled():
 
     tracker.sample("r", (0.0, 0.0), (10.0, 0.0), 91.0, phase=0, waiting=False)
     assert tracker.longest_stall(91.0) == 91.0
+
+
+def test_episode_path_length_accumulates_across_phase_changes():
+    tracker = GoalProgressTracker()
+    tracker.sample("r", (0.0, 0.0), (10.0, 0.0), 0.0, phase=0)
+    tracker.sample("r", (10.0, 0.0), (10.0, 0.0), 10.0, phase=0)
+    assert tracker.episode_path_length("r") == 10.0
+
+    tracker.sample("r", (10.0, 0.0), (0.0, 0.0), 10.5, phase=1)
+    tracker.sample("r", (4.0, 0.0), (0.0, 0.0), 16.0, phase=1)
+    best = tracker.least_progress()
+    assert best is not None
+    assert best.path_length == 6.0
+    assert tracker.episode_path_length("r") == 16.0
+    assert tracker.episode_path_length() == 16.0
+
+    tracker.reset()
+    assert tracker.episode_path_length("r") == 0.0
+    assert tracker.episode_path_length() == 0.0
+
+
+def test_episode_path_length_selects_least_progress_robot():
+    tracker = GoalProgressTracker()
+    tracker.sample("fast", (0.0, 0.0), (10.0, 0.0), 0.0, phase=0)
+    tracker.sample("fast", (9.0, 0.0), (10.0, 0.0), 5.0, phase=0)
+
+    tracker.sample("slow", (0.0, 0.0), (10.0, 0.0), 0.0, phase=0)
+    tracker.sample("slow", (3.0, 0.0), (10.0, 0.0), 5.0, phase=0)
+
+    assert tracker.episode_path_length() == 3.0

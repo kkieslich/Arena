@@ -9,6 +9,7 @@ from arena_bringup.future import PythonExpression
 from arena_rclpy_mixins.launch_argument import LaunchArgument
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -32,8 +33,12 @@ def generate_launch_description() -> LaunchDescription:
     )
     namespace = LaunchArgument("namespace", description="ROS namespace of the robot.")
     frame = LaunchArgument("frame", description="Frame prefix of the robot.")
-    base_frame = LaunchArgument("base_frame", description="Base link frame of the robot.")
-    use_sim_time = LaunchArgument("use_sim_time", description="Whether nodes follow the simulator clock.")
+    base_frame = LaunchArgument(
+        "base_frame", description="Base link frame of the robot."
+    )
+    use_sim_time = LaunchArgument(
+        "use_sim_time", description="Whether nodes follow the simulator clock."
+    )
     mobile_caps = LaunchArgument(
         "mobile_caps",
         description="Path of the effective mobile cap file the nav2 parameters derive from.",
@@ -47,8 +52,15 @@ def generate_launch_description() -> LaunchDescription:
         default_value="directional",
         description="DirectionalFlowPlanner variant ('directional' or 'isotropic').",
     )
+    use_goal_to_plan_bridge = LaunchArgument(
+        "use_goal_to_plan_bridge",
+        default_value="true",
+        description="Whether to launch goal_to_plan_bridge alongside planner_server.",
+    )
 
-    planner_name = PythonExpression(['"cflow_isotropic" if "', kind.substitution, '" == "isotropic" else "cflow"'])
+    planner_name = PythonExpression(
+        ['"cflow_isotropic" if "', kind.substitution, '" == "isotropic" else "cflow"']
+    )
 
     nav2_launch = PathJoinSubstitution(
         [
@@ -87,6 +99,7 @@ def generate_launch_description() -> LaunchDescription:
         namespace=namespace.substitution,
         output="screen",
         parameters=[{"use_sim_time": use_sim_time.substitution}],
+        condition=IfCondition(use_goal_to_plan_bridge.substitution),
     )
 
     return LaunchDescription([*ld_items, nav2_include, bridge_node])

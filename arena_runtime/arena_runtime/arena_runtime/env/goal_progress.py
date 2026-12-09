@@ -52,13 +52,32 @@ class GoalProgressTracker:
         self._by_robot: dict[str, GoalProgress] = {}
         self._phase: dict[str, object] = {}
         self._waiting: set[str] = set()
+        self._episode_path: dict[str, float] = {}
+        self._episode_last_xy: dict[str, tuple[float, float]] = {}
 
     def reset(self) -> None:
         self._by_robot.clear()
         self._phase.clear()
         self._waiting.clear()
+        self._episode_path.clear()
+        self._episode_last_xy.clear()
 
-    def sample(self, name: str, xy: tuple[float, float], goal_xy: tuple[float, float], t: float, *, phase: object = None, waiting: bool = False) -> None:
+    def sample(
+        self,
+        name: str,
+        xy: tuple[float, float],
+        goal_xy: tuple[float, float],
+        t: float,
+        *,
+        phase: object = None,
+        waiting: bool = False,
+    ) -> None:
+        prev_xy = self._episode_last_xy.get(name)
+        if prev_xy is None:
+            self._episode_path.setdefault(name, 0.0)
+        else:
+            self._episode_path[name] = self._episode_path.get(name, 0.0) + math.hypot(xy[0] - prev_xy[0], xy[1] - prev_xy[1])
+        self._episode_last_xy[name] = xy
         if self._phase.get(name, phase) != phase:
             self._by_robot.pop(name, None)
         self._phase[name] = phase
@@ -74,10 +93,27 @@ class GoalProgressTracker:
 
     def longest_stall(self, t: float) -> float:
         """Longest stall among robots that have not arrived at their goto and are not idle, 0.0 if there are none."""
-        return max((p.stalled_for(t) for name, p in self._by_robot.items() if name not in self._waiting), default=0.0)
+        return max(
+            (p.stalled_for(t) for name, p in self._by_robot.items() if name not in self._waiting),
+            default=0.0,
+        )
+
+    def least_progress_robot(self) -> tuple[str, GoalProgress] | None:
+        """Name and GoalProgress of the tracked robot with the lowest closed fraction, or None if nothing was sampled."""
+        if not self._by_robot:
+            return None
+        return min(self._by_robot.items(), key=lambda item: item[1].closed_fraction)
 
     def least_progress(self) -> GoalProgress | None:
         """Tracked robot with the lowest closed fraction, or None if nothing was sampled."""
-        if not self._by_robot:
-            return None
-        return min(self._by_robot.values(), key=lambda p: p.closed_fraction)
+        item = self.least_progress_robot()
+        return None if item is None else item[1]
+
+    def episode_path_length(self, name: str | None = None) -> float:
+        """Cumulative episode distance for `name` across phase changes, or for the least-progress robot when omitted."""
+        if name is not None:
+            return self._episode_path.get(name, 0.0)
+        item = self.least_progress_robot()
+        if item is not None:
+            return self._episode_path.get(item[0], 0.0)
+        return max(self._episode_path.values(), default=0.0)

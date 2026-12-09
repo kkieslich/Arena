@@ -327,6 +327,9 @@ class EpisodeNode(EnvNode):
         self._advance_run_tasks()
         self._publish_task_overlay()
         if self._task is not None and self._episodes.current.outcome_state == arena_runtime_msgs.action.RunEpisode.Result.RUNNING and not self._reset_lock.locked():
+            fut = self._episodes.pending_outcomes.get(self._episodes.current.episode_id)
+            if fut is None or not fut.done():
+                self._sample_goal_progress()
             assigned, self._assigned = self._assigned, set()
             await self._task.tick(ended, assigned)
 
@@ -845,16 +848,20 @@ class EpisodeNode(EnvNode):
                     log.info(f"    {name}: {_fmt(Parameter.from_parameter_msg(RclParameter(name=name, value=value)).value)}")
 
     def _sample_goal_progress(self) -> None:
-        assert self._robots_manager is not None
+        goal_progress = getattr(self, "_goal_progress", None)
+        if self._robots_manager is None or goal_progress is None:
+            return
         for manager in self._robots_manager.managers.values():
+            if not hasattr(manager, "pose") or not hasattr(manager, "goal"):
+                continue
             pose = manager.pose
             goal = manager.goal
             if goal is None:
-                self._goal_progress.idle(manager.name)
+                goal_progress.idle(manager.name)
                 continue
             if pose is None:
                 continue
-            self._goal_progress.sample(
+            goal_progress.sample(
                 manager.name,
                 (pose.position.x, pose.position.y),
                 (goal.position.x, goal.position.y),
@@ -862,13 +869,14 @@ class EpisodeNode(EnvNode):
                 phase=manager.runner.active,
                 waiting=manager.waiting,
             )
-        best = self._goal_progress.least_progress()
-        if best is None:
+        item = goal_progress.least_progress_robot()
+        if item is None:
             return
+        best_name, best = item
         record = self._episodes.current
         record.goal_dist_start = best.start_dist
         record.goal_dist_min = best.min_dist
-        record.path_length = best.path_length
+        record.path_length = goal_progress.episode_path_length(best_name)
 
     async def _termination_watcher(self) -> None:
         assert self._task is not None

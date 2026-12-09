@@ -871,14 +871,15 @@ class ArenaHumanSimulator(BaseHumanSimulator):
             return now_ns
         return now_ns - RENDER_LAG_FRAMES * self._engine_dt_ns
 
-    async def _publish_interpolated(self) -> None:
+    async def _publish_interpolated(self, *, at_ns: int | None = None) -> None:
         """Interpolate the buffered engine frames at the render time and publish the roster.
 
         Without the skeleton a render of the inputs and render time the last one had is skipped: the roster would come out
         the same but for the animation, which it does not carry (`_render_inputs`).
         """
         now = self.node.sim_time
-        render_ns = self._render_ns(now.sec * int(1e9) + now.nanosec)
+        now_ns = at_ns if at_ns is not None else (now.sec * int(1e9) + now.nanosec)
+        render_ns = self._render_ns(now_ns)
         if not self._skeleton:
             inputs = self._render_inputs(render_ns)
             last, self._rendered = self._rendered, inputs
@@ -1041,6 +1042,27 @@ class ArenaHumanSimulator(BaseHumanSimulator):
 
     def coalesced_ticks(self) -> dict[str, int]:
         return dict(getattr(self, "_ticks_coalesced", {}))  # a simulator built without __init__ (tests) has none
+
+    async def sync_to_clock(self, t: Time) -> Pedestrians | None:
+        if not self._clock_started or self._episode_epoch_ns is None or self._engine_dt_ns <= 0:
+            return None
+        t_ns = t.sec * 1_000_000_000 + t.nanosec
+        if t_ns < self._episode_epoch_ns:
+            return None
+        max_due_ns = self._episode_epoch_ns + ((t_ns - self._episode_epoch_ns) // self._engine_dt_ns) * self._engine_dt_ns
+        render_ns = max(self._episode_epoch_ns, t_ns - RENDER_LAG_FRAMES * self._engine_dt_ns)
+        needed_ns = self._episode_epoch_ns + ((render_ns - self._episode_epoch_ns + self._engine_dt_ns - 1) // self._engine_dt_ns) * self._engine_dt_ns
+        needed_ns = min(needed_ns, max_due_ns)
+        deadline = time.monotonic() + 0.25
+        while (self._engine_stamp_ns is None or self._engine_stamp_ns < needed_ns - 1_000_000) and time.monotonic() < deadline:
+            await asyncio.sleep(0.0005)
+        states = self._interpolate_agent_states(self._render_ns(t_ns))
+        if states is None:
+            return None
+        peds = self._agent_states_to_pedestrians(states)
+        if len(self._possession):
+            peds.pedestrians = self._possession.substitute(peds.pedestrians, t.to_seconds())
+        return peds
 
     async def start_clock(self, epoch: Time) -> None:
         """Start the engine's tick clock, held since the reset's remove-all, at the episode start: its first tick is stamped `epoch`."""
