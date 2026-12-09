@@ -11,7 +11,7 @@ import math
 import os
 import re
 import shutil
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -327,8 +327,8 @@ def _decide_inert(graph: Scene, obj: str, origin: str) -> None:
 
 
 def _move(site: Site, edit: Edit) -> None:
-    """Move an object: `x`, `y`, `yaw` (default: unchanged), `level` (default: its own), `leave_demand` to leave its demand at the old spot."""
-    _check_params(edit.params, ("x", "y", "yaw", "level", "leave_demand"))
+    """Move an object: `x`, `y`, `z`, `yaw` (default: unchanged), `level` (default: its own), `leave_demand` to leave its demand at the old spot."""
+    _check_params(edit.params, ("x", "y", "z", "yaw", "level", "leave_demand"))
     placed = _at(site.graph, edit.target)
     if placed is None:
         raise ValueError(f"{edit.target} is no object of the graph")
@@ -345,8 +345,9 @@ def _move(site: Site, edit: Edit) -> None:
     if found is not None:
         level, i = found
         old = level.objects[i].pose
+        z = float(edit.params["z"]) if "z" in edit.params else old.position.z
         roll, pitch, _ = old.orientation.to_euler()
-        obstacle = attrs.evolve(level.objects[i], pose=Pose(position=Position(x, y, old.position.z), orientation=Orientation.from_euler((roll, pitch, yaw))))
+        obstacle = attrs.evolve(level.objects[i], pose=Pose(position=Position(x, y, z), orientation=Orientation.from_euler((roll, pitch, yaw))))
         if level is site.world.levels[level_id]:
             level.objects[i] = obstacle
         else:
@@ -990,7 +991,7 @@ def _link_or_copy(source: str, target: str) -> str:
     return target
 
 
-def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0.05) -> dict[str, Path]:
+def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0.05, agents: Collection[str] = ()) -> dict[str, Path]:
     """Stamp resolved furniture footprints, locked doors and gated connectors of `site` as occupied pixels into
     `map/<level_id>.png` under `root` (default `site.root`), so Nav2's static costmap sees the same obstacles as HumanSim."""
     import shapely
@@ -999,7 +1000,7 @@ def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0
     from arena_simulation_setup.shared.entities import Obstacle
     from arena_simulation_setup.tree import Identifier
     from arena_simulation_setup.tree.World.Map import Map
-    from arena_simulation_setup.tree.World.model import _PASSAGE_CLEARANCE, render_door_polygons, render_elevator_polygons
+    from arena_simulation_setup.tree.World.model import _PASSAGE_CLEARANCE, render_door_polygons, render_elevator_polygons, static_shut_doors
     from arena_simulation_setup.tree.World.view import WorldView, world_assets
 
     out_root = Path(site.root if root is None else root)
@@ -1009,8 +1010,6 @@ def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0
     target_view = WorldView(out_root)
     held = {o.name for lv in site.world.levels.values() for o in lv.objects}
     gated = {f.subject for f in site.graph.facts if f.verb == "gated" and f.object is True}
-    authorized = {f.subject for f in site.graph.facts if f.verb in ("authorizes", "unlocks_on")}
-    locked_doors = {ref.partition(":")[2] for ref in (gated - authorized) if kind_of(ref) == "door"}
     gated_elevators = {ref.partition(":")[2] for ref in gated if kind_of(ref) == "elevator"}
     all_stairs = [s for lv in site.world.levels.values() for s in lv.stairs if s.kind != "ramp"]
     gated_stairs = {ref.partition(":")[2] for ref in gated if kind_of(ref) == "stair"}
@@ -1019,19 +1018,20 @@ def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0
     if gated_groups:
         gated_stairs |= {s.name for s in all_stairs if s.group in gated_groups}
 
-    async def _resolve_polygons(obstacles: list[Obstacle]) -> list[tuple[str, shapely.Polygon]]:
+    async def _resolve_polygons(level: Level, obstacles: list[Obstacle]) -> list[tuple[str, shapely.Polygon]]:
         found: list[tuple[str, shapely.Polygon]] = []
         for obj in obstacles:
             if await obj.floor_marking():
                 continue
+            floor_z = level.floor_z_at(obj.pose.position.x, obj.pose.position.y)
             span = await obj.span()
-            if span is not None and span[0] > _PASSAGE_CLEARANCE:
+            if span is not None and (span[0] - floor_z) > _PASSAGE_CLEARANCE:
                 continue
             poly = await obj.footprint()
             if poly is not None:
                 if not poly.is_empty:
                     found.append((obj.name, poly))
-            elif obj.pose.position.z <= _PASSAGE_CLEARANCE:
+            elif (obj.pose.position.z - floor_z) <= _PASSAGE_CLEARANCE:
                 box = shapely.box(-0.4, -0.4, 0.4, 0.4)
                 box = shapely.affinity.rotate(box, obj.pose.orientation.to_yaw(), origin=(0.0, 0.0), use_radians=True)
                 box = shapely.affinity.translate(box, obj.pose.position.x, obj.pose.position.y)
@@ -1054,10 +1054,9 @@ def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0
                     continue
                 pose = placed[1]
                 extra_objs.append(Obstacle.parse({"name": name, "model": model, "pose": [float(pose["x"]), float(pose["y"]), float(pose.get("yaw", 0.0))]}))
-            stamped = Identifier._run_sync(_resolve_polygons([*level.objects, *extra_objs]))
-            for door in level.doors:
-                if door.name in locked_doors:
-                    stamped.extend((f"door:{door.name}", poly) for poly in render_door_polygons(door))
+            stamped = Identifier._run_sync(_resolve_polygons(level, [*level.objects, *extra_objs]))
+            for door in static_shut_doors(level, agents):
+                stamped.extend((f"door:{door.name}", poly) for poly in render_door_polygons(door))
             for elevator in level.elevators:
                 if elevator.name in gated_elevators:
                     stamped.extend((f"elevator:{elevator.name}", poly) for poly in render_elevator_polygons(elevator))
@@ -1068,7 +1067,7 @@ def write_costmap(site: Site, root: Path | None = None, *, resolution: float = 0
                         stamped.append((f"stair:{stair.name}", shapely.Polygon([(c.x, c.y) for c in corners])))
             png, origin = Map.generate_png(
                 resolution=resolution,
-                **level._rasterize_kwargs(static_objects=stamped, asset_color="black", asset_name_color=None),
+                **level._rasterize_kwargs(static_objects=stamped, asset_color="black", asset_name_color=None, respect_locks=True, agents=agents),
             )
             png_path = map_dir / f"{level_id}.png"
             png_path.write_bytes(png)

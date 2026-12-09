@@ -7,7 +7,7 @@ import logging
 import math
 import typing
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 
 import attrs
@@ -887,17 +887,13 @@ class Level:
         static_objects: Iterable[tuple[str, shapely.Polygon]] = (),
         open_doors: bool = True,
         respect_locks: bool = False,
+        agents: Collection[str] = (),
     ) -> dict[str, typing.Any]:
         import shapely
         import shapely.affinity
 
-        from arena_simulation_setup.shared.semantics import authored_semantics
-
-        def _is_locked(door: Door) -> bool:
-            return any(item.get('preset') == 'gate' and bool((item.get('params') or {}).get('locked', True)) and not (item.get('params') or {}).get('authorized') and not (item.get('params') or {}).get('unlock_on') for item in authored_semantics(door.semantics))
-
         rooms = [zone.shape() for zone in self.zones if len(zone.polygon) >= 3]
-        shut_doors = [door for door in self.doors if _is_locked(door)] if (open_doors and respect_locks) else []
+        shut_doors = static_shut_doors(self, agents) if (open_doors and respect_locks) else []
         shut_names = {door.name for door in shut_doors}
         open_polys = [poly for door in self.doors if door.name not in shut_names for poly in render_door_polygons(door)]
         shut_polys = [poly for door in shut_doors for poly in render_door_polygons(door)]
@@ -939,11 +935,13 @@ class Level:
         default_asset_bbox: tuple[tuple[float, float], tuple[float, float]] | None = None,
         asset_color: str | None = None,
         asset_name_color: str | None = None,
+        respect_locks: bool = True,
+        agents: Collection[str] = (),
     ) -> tuple[bytes, tuple[float, float]]:
         """The level as a PNG map and its origin, static objects drawn only with asset_color and a known box."""
         return Map.generate_png(
             resolution=resolution,
-            **self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, respect_locks=True),
+            **self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, respect_locks=respect_locks, agents=agents),
         )
 
     def render_grid(
@@ -955,11 +953,13 @@ class Level:
         asset_name_color: str | None = None,
         static_objects: Iterable[tuple[str, shapely.Polygon]] = (),
         open_doors: bool = True,
+        respect_locks: bool = True,
+        agents: Collection[str] = (),
     ) -> tuple[np.ndarray, tuple[float, float]]:
         """Like `render` but returns a uint8 numpy array (255=free, 0=occupied) + origin, drawing `static_objects` (name,
         map-frame polygon) alongside the entity boxes. `open_doors=False` draws the walls over the doors, so a door is
         free only where `all_walls`, the walls the crowd simulator gets, leaves a gap for it."""
-        return Map.rasterize(resolution=resolution, **self.grid_shapes(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, static_objects=static_objects, open_doors=open_doors))
+        return Map.rasterize(resolution=resolution, **self.grid_shapes(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, static_objects=static_objects, open_doors=open_doors, respect_locks=respect_locks, agents=agents))
 
     def grid_shapes(
         self,
@@ -969,9 +969,11 @@ class Level:
         asset_name_color: str | None = None,
         static_objects: Iterable[tuple[str, shapely.Polygon]] = (),
         open_doors: bool = True,
+        respect_locks: bool = False,
+        agents: Collection[str] = (),
     ) -> dict[str, typing.Any]:
         """The shapes `render_grid` draws, by `Map.rasterize` keyword: free `rooms`, `doors` and `cabins`, occupied `walls` and `static_objects`."""
-        return self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, static_objects=static_objects, open_doors=open_doors)
+        return self._rasterize_kwargs(default_asset_bbox=default_asset_bbox, asset_color=asset_color, asset_name_color=asset_name_color, static_objects=static_objects, open_doors=open_doors, respect_locks=respect_locks, agents=agents)
 
     def render_map_files(
         self,
@@ -1333,6 +1335,36 @@ def elevator_doorway_pose(elevator: Elevator, standoff: float = 0.0) -> Pose:
         position=Position(elevator.position.x + outward[0] * reach, elevator.position.y + outward[1] * reach, elevator.position.z),
         orientation=Orientation.from_yaw(math.atan2(-outward[1], -outward[0])),
     )
+
+
+def is_door_static_shut(door: Door, agents: Collection[str] = ()) -> bool:
+    """Whether `door` is statically locked or blocked for `agents` (default `()`: unauthenticated agents such as `"jackal"`)."""
+    from arena_simulation_setup.shared.semantics import authored_semantics
+
+    allowed = {str(a) for a in agents if a}
+    for item in authored_semantics(door.semantics):
+        if item.get('preset') == 'gate':
+            params = item.get('params') or {}
+            if bool(params.get('blocked', False)):
+                return True
+            if bool(params.get('locked', True)) and not params.get('unlock_on'):
+                auth = {str(a) for a in (params.get('authorized') or ())}
+                if '*' not in auth and not (allowed & auth):
+                    return True
+    for cfg in door.semantics:
+        if isinstance(cfg, SemanticCfg) and cfg.role == 'predicate':
+            if cfg.name == 'blocked' and cfg.value is True:
+                return True
+            if cfg.name == 'locked' and cfg.value is True and not cfg.params.get('unlock_on'):
+                auth = {str(a) for a in (cfg.params.get('authorized') or ())}
+                if '*' not in auth and not (allowed & auth):
+                    return True
+    return False
+
+
+def static_shut_doors(level: Level, agents: Collection[str] = ()) -> list[Door]:
+    """The doors of `level` that are statically locked or blocked for `agents`."""
+    return [door for door in level.doors if is_door_static_shut(door, agents)]
 
 
 def render_door_polygons(door: Door) -> list:

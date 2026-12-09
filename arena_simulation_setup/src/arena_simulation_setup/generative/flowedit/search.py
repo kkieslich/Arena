@@ -27,6 +27,7 @@ The searches are deterministic: the same site, arguments and seed give the same 
 
 from __future__ import annotations
 
+import collections
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -197,6 +198,7 @@ class RobotPaths:
     centres: np.ndarray
     graph: Any
     tree: Any
+    _dist_cache: collections.OrderedDict[int, np.ndarray] = attrs.field(factory=collections.OrderedDict, init=False, repr=False)
 
     @classmethod
     def from_base(cls, base: NavrBase, radius: float | None = None, resolution: float = PATH_RESOLUTION_M, neighbourhood: int = 8) -> RobotPaths:
@@ -247,19 +249,61 @@ class RobotPaths:
     def cells(self) -> int:
         return len(self.centres)
 
-    def lengths(self, sources: Sequence[Point], targets: Sequence[Point], chunk: int = 16) -> np.ndarray:
-        """The path length from each of `sources` to each of `targets`, (len(sources), len(targets)), inf where none."""
+    def _cell_distances(self, cell_indices: Sequence[int], chunk: int = 16) -> list[np.ndarray]:
         import numpy as np
         from scipy.sparse.csgraph import dijkstra
 
-        src_d, src_i = self.tree.query(np.asarray(sources, dtype=float).reshape(-1, 2))
-        dst_d, dst_i = self.tree.query(np.asarray(targets, dtype=float).reshape(-1, 2))
-        out = np.full((len(src_i), len(dst_i)), np.inf)
-        for start in range(0, len(src_i), chunk):
-            block = dijkstra(self.graph, directed=False, indices=src_i[start : start + chunk])
-            out[start : start + chunk] = block[:, dst_i]
-        out += src_d[:, None] + dst_d[None, :]
-        out[src_d > PATH_SNAP_M, :] = np.inf
+        missing = list(dict.fromkeys(int(i) for i in cell_indices if int(i) not in self._dist_cache))
+        for start in range(0, len(missing), chunk):
+            batch = missing[start : start + chunk]
+            block = np.atleast_2d(dijkstra(self.graph, directed=False, indices=batch))
+            for idx, row in zip(batch, block, strict=True):
+                self._dist_cache[idx] = row
+                self._dist_cache.move_to_end(idx)
+                while len(self._dist_cache) > 256:
+                    self._dist_cache.popitem(last=False)
+        out: list[np.ndarray] = []
+        for raw_i in cell_indices:
+            idx = int(raw_i)
+            self._dist_cache.move_to_end(idx)
+            out.append(self._dist_cache[idx])
+        return out
+
+    def distances_from(self, sources: Sequence[Point], chunk: int = 16, *, max_snap_m: float = PATH_SNAP_M) -> np.ndarray:
+        """The path length from each of `sources` to every cell of `centres`, (len(sources), cells), inf beyond `max_snap_m`."""
+        import numpy as np
+
+        pts = np.asarray(sources, dtype=float).reshape(-1, 2)
+        if not len(pts):
+            return np.empty((0, self.cells), dtype=float)
+        src_d, src_i = self.tree.query(pts)
+        src_d, src_i = np.atleast_1d(src_d), np.atleast_1d(src_i)
+        rows = np.full((len(src_i), self.cells), np.inf, dtype=float)
+        valid_pos = np.flatnonzero(src_d <= max_snap_m).tolist()
+        if valid_pos:
+            vecs = self._cell_distances([int(src_i[p]) for p in valid_pos], chunk=chunk)
+            for p, vec in zip(valid_pos, vecs, strict=True):
+                rows[p] = vec + float(src_d[p])
+        return rows
+
+    def lengths(self, sources: Sequence[Point], targets: Sequence[Point], chunk: int = 16) -> np.ndarray:
+        """The path length from each of `sources` to each of `targets`, (len(sources), len(targets)), inf where none."""
+        import numpy as np
+
+        src_pts = np.asarray(sources, dtype=float).reshape(-1, 2)
+        dst_pts = np.asarray(targets, dtype=float).reshape(-1, 2)
+        if not len(src_pts) or not len(dst_pts):
+            return np.full((len(src_pts), len(dst_pts)), np.inf, dtype=float)
+        src_d, src_i = self.tree.query(src_pts)
+        dst_d, dst_i = self.tree.query(dst_pts)
+        src_d, src_i = np.atleast_1d(src_d), np.atleast_1d(src_i)
+        dst_d, dst_i = np.atleast_1d(dst_d), np.atleast_1d(dst_i)
+        out = np.full((len(src_i), len(dst_i)), np.inf, dtype=float)
+        valid_src = np.flatnonzero(src_d <= PATH_SNAP_M).tolist()
+        if valid_src:
+            vecs = self._cell_distances([int(src_i[p]) for p in valid_src], chunk=chunk)
+            for p, vec in zip(valid_src, vecs, strict=True):
+                out[p] = vec[dst_i] + float(src_d[p]) + dst_d
         out[:, dst_d > PATH_SNAP_M] = np.inf
         return out
 
@@ -281,23 +325,34 @@ class RobotPaths:
         lengths = np.full((len(src_i), len(dst_i)), np.inf)
         out = np.full((values.shape[0], len(src_i), len(dst_i)), np.inf)
         every = np.arange(self.cells)
-        for start in range(0, len(src_i), chunk):
-            dist, pred = dijkstra(self.graph, directed=False, indices=src_i[start : start + chunk], return_predecessors=True)
-            dist, pred = np.atleast_2d(dist), np.atleast_2d(pred)
-            for row in range(dist.shape[0]):
-                parent = pred[row].astype(np.int64)
-                root = parent < 0  # the source and the cells no path reaches point at themselves
-                parent[root] = every[root]
-                acc = values * np.linalg.norm(self.centres - self.centres[parent], axis=1)[None, :]
-                pointer = parent
-                for _ in range(64):
-                    acc = acc + acc[:, pointer]
-                    pointer = pointer[pointer]
-                    if np.array_equal(pointer[pointer], pointer):
-                        break
-                s = start + row
-                lengths[s] = dist[row, dst_i] + src_d[s] + dst_d
-                out[:, s, :] = acc[:, dst_i] + values[:, [src_i[s]]] * src_d[s] + values[:, dst_i] * dst_d[None, :]
+        valid_src = np.flatnonzero(src_d <= PATH_SNAP_M)
+        if len(valid_src):
+            uniq_cells, inv = np.unique(src_i[valid_src], return_inverse=True)
+            uniq_dist = np.empty((len(uniq_cells), len(dst_i)), dtype=float)
+            uniq_acc = np.empty((values.shape[0], len(uniq_cells), len(dst_i)), dtype=float)
+            for start in range(0, len(uniq_cells), chunk):
+                dist, pred = dijkstra(self.graph, directed=False, indices=uniq_cells[start : start + chunk], return_predecessors=True)
+                dist, pred = np.atleast_2d(dist), np.atleast_2d(pred)
+                for row in range(dist.shape[0]):
+                    parent = pred[row].astype(np.int64)
+                    root = parent < 0
+                    parent[root] = every[root]
+                    acc = values * np.linalg.norm(self.centres - self.centres[parent], axis=1)[None, :]
+                    pointer = parent
+                    max_jumps = max(1, (self.cells - 1).bit_length()) + 2
+                    for step_j in range(max_jumps):
+                        next_p = pointer[pointer]
+                        acc = acc + acc[:, pointer]
+                        if step_j >= 6 and np.array_equal(next_p, pointer):
+                            break
+                        pointer = next_p
+                    u_idx = start + row
+                    uniq_dist[u_idx] = dist[row, dst_i]
+                    uniq_acc[:, u_idx, :] = acc[:, dst_i]
+            for pos_k, s in enumerate(valid_src.tolist()):
+                u_idx = int(inv[pos_k])
+                lengths[s] = uniq_dist[u_idx] + src_d[s] + dst_d
+                out[:, s, :] = uniq_acc[:, u_idx, :] + values[:, [src_i[s]]] * src_d[s] + values[:, dst_i] * dst_d[None, :]
         far = (src_d > PATH_SNAP_M)[:, None] | (dst_d > PATH_SNAP_M)[None, :]
         lengths[far] = np.inf
         out[:, ~np.isfinite(lengths)] = np.inf
@@ -551,6 +606,7 @@ class Search:
         facts: place.SiteFacts | None = None,
         elements: Mapping[str, place.Element] | None = None,
         precomputed_spots: Mapping[str, Sequence[Spot]] | None = None,
+        reuse_pairs_from: tuple[Search, BaseGeometry] | None = None,
     ) -> None:
         import shapely
 
@@ -589,6 +645,19 @@ class Search:
                 raise ValueError(f"the pinned {name} ({spot.zone} piece {spot.piece} step {spot.step}, goto {spot.objects[0].goto}) overlaps a PEDS source or sink or a link of the keep-out")
         level = self.loading.level
         self.pair_checks = 0
+        self._loading_compat: dict[str, bool] = {}
+        untouched_ids: set[str] = set()
+        prev_search: Search | None = None
+        if reuse_pairs_from is not None:
+            prev_search, changed_region = reuse_pairs_from
+            shapely.prepare(changed_region)
+            for pool_spots in found.values():
+                for sp_item in pool_spots:
+                    if not changed_region.intersects(sp_item.taken):
+                        untouched_ids.add(sp_item.id)
+            if not changed_region.intersects(self.loading.taken):
+                untouched_ids.add(self.loading.id)
+        can_reuse_loading = prev_search is not None and self.loading.id == prev_search.loading.id and self.loading.id in untouched_ids
         self.dropped: dict[str, dict[str, int]] = {}
         spots: dict[str, tuple[Spot, ...]] = {}
         for name in SEARCHED:
@@ -597,11 +666,19 @@ class Search:
             within = [s for s in valid if name in self.pins or self.placements.get(name, Placement()).holds(s)]
             here = [s for s in within if s.level == level]
             free = [s for s in here if blocked is None or not _overlaps(s.keep_clear, blocked)]
-            ok = [s for s in free if self._compatible(s, self.loading)]
+            ok: list[Spot] = []
+            for s in free:
+                if can_reuse_loading and prev_search is not None and s.id in untouched_ids and s.id in prev_search._loading_compat:
+                    is_ok = prev_search._loading_compat[s.id]
+                else:
+                    is_ok = self._compatible(s, self.loading)
+                self._loading_compat[s.id] = is_ok
+                if is_ok:
+                    ok.append(s)
             spots[name] = tuple(ok)
             self.dropped[name] = {"spots": len(pool), "invalid": len(pool) - len(valid), "outside_areas": len(valid) - len(within), "other_level": len(within) - len(here), "keep_out": len(here) - len(free), "loading_point": len(free) - len(ok)}
         self.spots: Mapping[str, tuple[Spot, ...]] = spots
-        self._pairs = {(a, b): self._pair_matrix(a, b) for i, a in enumerate(SEARCHED) for b in SEARCHED[i + 1 :]}
+        self._pairs = {(a, b): self._pair_matrix(a, b, prev_search=prev_search, untouched_ids=untouched_ids) for i, a in enumerate(SEARCHED) for b in SEARCHED[i + 1 :]}
         self._base = base
         self._candidates: np.ndarray | None = None
         self._paths: RobotPaths | None = None
@@ -654,7 +731,7 @@ class Search:
         self.pair_checks += 1
         return not place.check_layout(self.site, Layout.of([a, b]))
 
-    def _pair_matrix(self, first: str, second: str) -> np.ndarray:
+    def _pair_matrix(self, first: str, second: str, *, prev_search: Search | None = None, untouched_ids: set[str] | None = None) -> np.ndarray:
         import numpy as np
         import shapely
 
@@ -662,11 +739,29 @@ class Search:
         out = np.ones((len(a), len(b)), dtype=bool)
         if not a or not b:
             return out
+        prev_lookup: dict[tuple[str, str], bool] = {}
+        if prev_search is not None and untouched_ids and (first, second) in prev_search._pairs:
+            pa, pb = prev_search.spots[first], prev_search.spots[second]
+            pmat = prev_search._pairs[(first, second)]
+            if pa and pb:
+                ptree = shapely.STRtree([_reach(s) for s in pb])
+                for pi, sa in enumerate(pa):
+                    if sa.id not in untouched_ids:
+                        continue
+                    for pj in ptree.query(_reach(sa)):
+                        sb = pb[int(pj)]
+                        if sb.id in untouched_ids:
+                            prev_lookup[(sa.id, sb.id)] = bool(pmat[pi, int(pj)])
         tree = shapely.STRtree([_reach(s) for s in b])
         for i, s in enumerate(a):
+            s_untouched = bool(untouched_ids and s.id in untouched_ids)
             for j in tree.query(_reach(s)):
-                self.pair_checks += 1
-                out[i, j] = not place.check_layout(self.site, Layout.of([s, b[int(j)]]))
+                sb = b[int(j)]
+                if s_untouched and untouched_ids and sb.id in untouched_ids and (s.id, sb.id) in prev_lookup:
+                    out[i, int(j)] = prev_lookup[(s.id, sb.id)]
+                else:
+                    self.pair_checks += 1
+                    out[i, int(j)] = not place.check_layout(self.site, Layout.of([s, sb]))
         return out
 
     def compatible(self, first: str, second: str) -> np.ndarray:
