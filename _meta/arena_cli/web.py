@@ -841,7 +841,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         hub = self.hub
         target = hub.target(container)
         port = hub.connect(target)
+        raw_path = urllib.parse.urlsplit(self.path).path
         encoded_rest = "/".join(urllib.parse.quote(part, safe="@:=+,~-._") for part in rest)
+        if encoded_rest and raw_path.endswith("/"):
+            encoded_rest += "/"
         upstream = f"{target.base_path}/{encoded_rest}" if encoded_rest else (f"{target.base_path}/" if target.base_path else "/")
         if query := urllib.parse.urlsplit(self.path).query:
             upstream += f"?{query}"

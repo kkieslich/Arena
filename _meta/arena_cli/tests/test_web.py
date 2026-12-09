@@ -785,6 +785,7 @@ def test_streaming_proxy_preserves_range_206_wasm_rerun_viewer_html_grpc_web_tra
     dash_html = b"<!doctype html><html><head><title>Arena Dashboard</title></head><body>runs</body></html>"
     grpc_body_frame = b"\x00\x00\x00\x00\x05hello\x80\x00\x00\x00\x0fgrpc-status: 0\r\n"
     seen_grpc_headers: dict[str, str] = {}
+    seen_get_paths: list[str] = []
 
     class UpstreamHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -807,13 +808,16 @@ def test_streaming_proxy_preserves_range_206_wasm_rerun_viewer_html_grpc_web_tra
             self.do_GET()
 
         def do_GET(self) -> None:
+            seen_get_paths.append(self.path)
             if self.path == "/api/identity":
                 self._reply(200, "application/json", json.dumps({"app": "arena-evaluation", "data_root": "/tmp", "runtime": False}).encode())
             elif self.path == "/api/runs":
                 self._reply(200, "application/json", json.dumps({"data_root": "/tmp", "runs": []}).encode())
             elif self.path in ("/", "/runs/r1"):
                 self._reply(200, "text/html; charset=utf-8", dash_html)
-            elif self.path == "/api/rerun/viewer/index.html":
+            elif self.path == "/api/rerun/viewer":
+                self._reply(307, "text/plain", b"", {"Location": "/api/rerun/viewer/"})
+            elif self.path in ("/api/rerun/viewer/", "/api/rerun/viewer/index.html"):
                 self._reply(200, "text/html; charset=utf-8", viewer_html)
             elif self.path == "/api/rerun/viewer/re_viewer_bg.wasm":
                 self._reply(200, "application/wasm", wasm_bytes)
@@ -862,9 +866,14 @@ def test_streaming_proxy_preserves_range_206_wasm_rerun_viewer_html_grpc_web_tra
     host, port = "127.0.0.1", server.server_address[1]
     base = f"http://{host}:{port}"
     try:
-        # 1. Dashboard HTML is marked, Rerun viewer HTML under /api/rerun/viewer/ is NOT marked
+        # 1. Dashboard HTML is marked, Rerun viewer HTML under /api/rerun/viewer/ (including trailing slash!) is NOT marked
+        with urllib.request.urlopen(f"{base}/t/viz", timeout=10) as resp:
+            assert b'<meta name="arena-hub" content="1">' in resp.read()
         with urllib.request.urlopen(f"{base}/t/viz/runs/r1", timeout=10) as resp:
             assert b'<meta name="arena-hub" content="1">' in resp.read()
+        with urllib.request.urlopen(f"{base}/t/viz/api/rerun/viewer/", timeout=10) as resp:
+            assert resp.status == 200 and resp.read() == viewer_html
+        assert "/api/rerun/viewer/" in seen_get_paths and "/api/rerun/viewer" not in seen_get_paths
         with urllib.request.urlopen(f"{base}/t/viz/api/rerun/viewer/index.html", timeout=10) as resp:
             assert resp.read() == viewer_html
 
