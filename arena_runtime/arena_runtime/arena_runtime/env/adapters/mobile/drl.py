@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
 
     import geometry_msgs.msg
     from arena_planners.bridge.edge_node import PlannerEdgeNode
+    from arena_rclpy_mixins import Time
     from rclpy.impl.rcutils_logger import RcutilsLogger
 
     from arena_runtime.env.adapters import ResetContext
@@ -72,7 +72,13 @@ class DrlAdapter(MobileAdapter):
 
         sub_path: Path = planner_dir(planner)
         planner_script = sub_path / "planner.py"
-        self._planner_command: list[str] = ["ros2", "run", resolved.package_name, "python", str(planner_script)]
+        self._planner_command: list[str] = [
+            "ros2",
+            "run",
+            resolved.package_name,
+            "python",
+            str(planner_script),
+        ]
 
         import yaml  # noqa: PLC0415
 
@@ -119,6 +125,7 @@ class DrlAdapter(MobileAdapter):
             _launch_path, self._handler_metadata = resolve_global_planner(family)
 
         self._edge_node: PlannerEdgeNode | None = None
+        self._edge_executor: object | None = None
         self._run_loop_task: asyncio.Task | None = None
         self._current_phase: TaskPhase | None = None
         self._parked = False
@@ -189,6 +196,7 @@ class DrlAdapter(MobileAdapter):
     def launch_description(self, ctx: AdapterCtx) -> GroupAction:
         kwargs = dict(self._bringup_kwargs)
         kwargs.pop("global_planner", None)
+        kwargs.pop("use_goal_to_plan_bridge", None)
         return GroupAction(
             [
                 *self.bringup._launch_actions(
@@ -197,6 +205,7 @@ class DrlAdapter(MobileAdapter):
                     arena_env_node=ctx.arena_env_node,
                     env_namespace=ctx.env_namespace,
                     global_planner=self._global_planner if self._depends_global_plan else "none",
+                    use_goal_to_plan_bridge=not self._needs_global_plan(),
                     **kwargs,
                 ),
             ]
@@ -268,10 +277,18 @@ class DrlAdapter(MobileAdapter):
             simulation_namespace=robot.node.get_namespace(),
             velocity_limits=_limits,
             deadline_s=self._deadline_s,
+            global_plan_action="compute_path_to_pose" if self._needs_global_plan() else "",
+            pre_tick_hook=lambda t: self._on_pre_planner_tick(robot, t),
             parameter_overrides=[rclpy.Parameter("planner_rate_hz", value=float(self._rate))],
-            cli_args=["--ros-args", *(arg for src, dst in tf_remaps(robot.node) for arg in ("-r", f"{src}:={dst}"))],
+            cli_args=[
+                "--ros-args",
+                *(arg for src, dst in tf_remaps(robot.node) for arg in ("-r", f"{src}:={dst}")),
+            ],
         )
-        robot.node.executor.add_node(edge_node)
+        from arena_runtime.env.node import EnvNode  # noqa: PLC0415
+
+        edge_exec = robot.node.side_executor if isinstance(robot.node, EnvNode) else robot.node.executor
+        edge_exec.add_node(edge_node)
 
         try:
             await edge_node.setup()
@@ -281,10 +298,11 @@ class DrlAdapter(MobileAdapter):
                 await edge_node.teardown()
             except BaseException as teardown_exc:
                 robot.node.get_logger().error(f"DRL edge teardown after setup failure also failed: {teardown_exc!r}")
-            robot.node.executor.remove_node(edge_node)
+            edge_exec.remove_node(edge_node)
             raise
 
         self._edge_node = edge_node
+        self._edge_executor = edge_exec
         self._run_loop_task = asyncio.ensure_future(edge_node.run_loop())
 
         def _on_run_loop_done(task: asyncio.Task) -> None:
@@ -301,6 +319,8 @@ class DrlAdapter(MobileAdapter):
         self._run_loop_task.add_done_callback(_on_run_loop_done)
 
         await super().wait_until_ready(robot, node_paths)
+        if self._needs_global_plan():
+            await edge_node.await_global_planner_ready(timeout_s=float(robot.node.conf.Robot.READY_TIMEOUT.value))
 
     async def teardown(self) -> None:
         import asyncio  # noqa: PLC0415
@@ -314,6 +334,9 @@ class DrlAdapter(MobileAdapter):
             self._run_loop_task = None
 
         if self._edge_node is not None:
+            if self._edge_executor is not None and hasattr(self._edge_executor, "remove_node"):
+                self._edge_executor.remove_node(self._edge_node)  # type: ignore[attr-defined]
+            self._edge_executor = None
             await self._edge_node.teardown()
             self._edge_node = None
         await super().teardown()
@@ -338,10 +361,17 @@ class DrlAdapter(MobileAdapter):
             raise RuntimeError(f"DRL run_loop for {robot.robot.name!r} is dead: {task.exception()!r}")
 
         if self._edge_node is not None:
-            await self._edge_node.request_reset(
-                episode_id=str(id(phase)),
-                initial_state=self._reset_payload(phase),
-            )
+            payload = self._reset_payload(phase)
+            if self._edge_node.is_driving:
+                self._edge_node.stage_phase_reset(
+                    episode_id=str(id(phase)),
+                    initial_state=payload,
+                )
+            else:
+                await self._edge_node.request_reset(
+                    episode_id=str(id(phase)),
+                    initial_state=payload,
+                )
 
         if self.client.is_done() is False:
             self.client.cancel()
@@ -349,6 +379,14 @@ class DrlAdapter(MobileAdapter):
         goal.target = self._phase_to_pose_stamped(phase, robot)
         goal.pose_tolerance, goal.yaw_tolerance = self._resolve_tolerances(phase, robot)
         await self.client.send_goal(goal)
+
+    async def _on_pre_planner_tick(self, robot: RobotManager, t: Time) -> None:
+        from arena_runtime.env.node import EnvNode  # noqa: PLC0415
+
+        if isinstance(robot.node, EnvNode):
+            peds = await robot.node.sync_for_planner_tick(t)
+            if peds is not None and self._edge_node is not None:
+                self._edge_node.inject_observation("pedestrians", peds)
 
     def on_phase_tick(self, phase: TaskPhase, robot: RobotManager) -> None:
         """Zero the planner's commands while the phase holds at its goal, redispatch if the robot leaves the tolerance."""
@@ -384,16 +422,21 @@ class DrlAdapter(MobileAdapter):
     # ------------------------------------------------------------------
 
     async def on_reset(self, robot: RobotManager, ctx: ResetContext) -> None:
+        import attrs  # noqa: PLC0415
+
         if self.client.is_done() is False:
             self.client.cancel()
+        if self._edge_node is not None and self._edge_node.is_driving:
+            await self._edge_node.request_cancel()
+        self._current_phase = None
         await super().on_reset(robot, ctx)
         self._parked = False
-        if self._edge_node is not None and self._current_phase is not None:
-            assert isinstance(self._current_phase, GoToPhase)
-            await self._edge_node.request_reset(
-                episode_id=str(uuid.uuid4().hex),
-                initial_state=self._reset_payload(self._current_phase),
-            )
+        state = robot.runner.active_state
+        if state is not None and not state.dispatched and isinstance(state.phase, GoToPhase) and state.phase.dispatch and state.phase.pose is not None:
+            dispatched = attrs.evolve(state.phase, pose=robot.environment_manager.realize(state.phase.pose))
+            state.dispatched = True
+            await self.dispatch_phase(dispatched, robot)
+            robot._note_goal_inputs(state)  # pylint: disable=protected-access
 
     async def before_move(
         self,

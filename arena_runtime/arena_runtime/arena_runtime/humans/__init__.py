@@ -494,6 +494,10 @@ class BaseHumanSimulator(NodeInterface, abc.ABC):
 
         return unsubscribe
 
+    async def sync_to_clock(self, t: Time) -> Pedestrians | None:
+        del t
+        return None
+
     def _animation_state(self, ped: Pedestrian) -> AnimationState:
         state = AnimationState(id=ped.id, name=ped.name, base_phase=float(ped.gait_phase))
         base = self._gait.get_current_ped_animation(ped.id)

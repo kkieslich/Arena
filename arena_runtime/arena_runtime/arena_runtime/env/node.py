@@ -54,6 +54,7 @@ from arena_runtime.sim import BaseSim, SimulatorRegistry
 from arena_runtime.static_tf import StaticTransformBroadcaster
 
 if typing.TYPE_CHECKING:
+    from arena_rclpy_mixins import Time
     from arena_rclpy_mixins.node import AiomonitorConfig
     from std_srvs.srv import Trigger
 
@@ -161,6 +162,8 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
         self._tick_loop_task = None
         self._semantics_dirty = False
         self._holding: Mapping[str, frozenset[str]] | None = None
+        self._sim_tick_lock: asyncio.Lock = asyncio.Lock()
+        self._last_sim_tick_ns: int = -1
 
         self._pub_state_robots = self.create_publisher(
             arena_runtime_msgs.msg.RobotFleet,
@@ -776,6 +779,24 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
 
     # SIM TICK
 
+    async def sync_for_planner_tick(self, t: Time) -> object | None:
+        peds = await self._human_simulator.sync_to_clock(t)
+        await self._step_sim_tick()
+        return peds
+
+    async def _step_sim_tick(self, *, force_fresh_pose: bool = False) -> None:
+        if self._reset_lock.locked():
+            return
+        async with self._sim_tick_lock:
+            now_ns = self.sim_time.to_nanoseconds()
+            if not force_fresh_pose and now_ns == self._last_sim_tick_ns:
+                return
+            self._last_sim_tick_ns = now_ns
+            self._sample = self._build_sample()
+            await self._on_tick(await self._tick_robots())
+            if self._semantics_dirty:
+                self._publish_semantics_snapshot()
+
     async def _run_tick_loop(self) -> None:
         """Sim-paced node tick: robot judging, the episode loop's tick and the semantics flush at the mechanism rate."""
         with self.sim_time_rate(_SIM_TICK_RATE) as (done, rate):
@@ -785,10 +806,7 @@ class EnvNode(ArenaMixinNode, SafeCallbackNode, rclpy.lifecycle.LifecycleNode, m
                 except asyncio.CancelledError:
                     raise
                 try:
-                    self._sample = self._build_sample()
-                    await self._on_tick(await self._tick_robots())
-                    if self._semantics_dirty:
-                        self._publish_semantics_snapshot()
+                    await self._step_sim_tick()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
