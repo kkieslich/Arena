@@ -217,6 +217,11 @@ def _selects_packages(args: list[str]) -> bool:
     return any(a.startswith("--packages-") and not a.startswith(("--packages-skip", "--packages-ignore")) for a in args)
 
 
+def _has_cmake_build_type(args: list[str]) -> bool:
+    """Whether a colcon argv already specifies CMAKE_BUILD_TYPE explicitly."""
+    return any(a.startswith("-DCMAKE_BUILD_TYPE=") or a.startswith("-DCMAKE_BUILD_TYPE:") for a in args)
+
+
 def build_main(argv: list[str]) -> int:
     """Run colcon build with the workspace package-skip and cmake-args logic, then collect the venv store. Assumes cwd is ARENA_WS_DIR."""
     import subprocess
@@ -236,7 +241,9 @@ def build_main(argv: list[str]) -> int:
     ws = workspace()
 
     python = build_python()
-    cmake_args = [f"-DPython3_EXECUTABLE={python}"] if python else []
+    cmake_args: list[str] = [] if _has_cmake_build_type(args) else ["-DCMAKE_BUILD_TYPE=Release"]
+    if python:
+        cmake_args.append(f"-DPython3_EXECUTABLE={python}")
 
     display_args = ["--symlink-install", "--continue-on-error", "--cmake-args", *cmake_args]
     exec_args = ["--symlink-install", "--continue-on-error", "--cmake-args", *cmake_args]

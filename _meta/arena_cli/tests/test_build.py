@@ -4,7 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
-from arena_cli.build import Workspace, _changed_build_type, _selects_packages, _stale, stale_interfaces
+from arena_cli.build import Workspace, _changed_build_type, _has_cmake_build_type, _selects_packages, _stale, stale_interfaces
 from arena_cli.cli import _select_args
 
 
@@ -153,3 +153,9 @@ def test_stale_interfaces_counts_an_optional_root_once_it_is_installed(tmp_path:
     _manifest(flatsim, "flatsim", ["other_msgs"], interfaces=False)
     _touch_tree(tmp_path / "src" / "other_msgs", 3_000)
     assert stale_interfaces(ws, listing + f"flatsim\t{flatsim}\t(ros.ament_python)\n", ["runtime"]) == ["other_msgs"]
+
+
+def test_has_cmake_build_type_detects_explicit_override() -> None:
+    assert not _has_cmake_build_type(["--packages-select", "arena_cflow_planner"])
+    assert _has_cmake_build_type(["--cmake-args", "-DCMAKE_BUILD_TYPE=Debug"])
+    assert _has_cmake_build_type(["-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo"])

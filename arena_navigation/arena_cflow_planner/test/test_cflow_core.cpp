@@ -589,3 +589,26 @@ TEST(CFlowBranchHysteresis, MaxMarginCapsRelativeHysteresisOnLongRoutes)
   EXPECT_TRUE(uncapped.kept_previous_branch);
 }
 
+
+TEST(CFlowCore, ScratchPoolBitExactAcrossRepeatedAndResizedCalls)
+{
+  int W = 0;
+  int H = 0;
+  const auto cmap = makeTwoCorridorsWithSouthDip(W, H);
+  FlowParams params{};
+  const auto first = planOnCostmap(cmap.data(), W, H, 0.1, 0.0, 0.0, 5, 20, 75, 20, nullptr, params);
+  ASSERT_TRUE(first.success);
+
+  // Interleave a larger grid to exercise scratch buffer growth + generation reuse.
+  std::vector<unsigned char> big(300U * 200U, 0U);
+  const auto big_res = planOnCostmap(big.data(), 300, 200, 0.05, 0.0, 0.0, 10, 10, 280, 180, nullptr, params);
+  ASSERT_TRUE(big_res.success);
+
+  for (int i = 0; i < 8; ++i) {
+    const auto again = planOnCostmap(cmap.data(), W, H, 0.1, 0.0, 0.0, 5, 20, 75, 20, nullptr, params);
+    ASSERT_TRUE(again.success);
+    EXPECT_DOUBLE_EQ(again.total_cost, first.total_cost);
+    EXPECT_EQ(again.expansions, first.expansions);
+    EXPECT_EQ(again.cells, first.cells);
+  }
+}
