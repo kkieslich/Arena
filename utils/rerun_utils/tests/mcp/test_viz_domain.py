@@ -162,3 +162,17 @@ def test_start_names_the_log_when_the_bridge_exits_at_once(rig: Rig, tmp_path: P
     with pytest.raises(ToolError, match="exited with 3"):
         rig.run(viz.viz_rerun_start())
     assert viz.viz_rerun_list() == {"views": []}
+
+
+def test_remote_domain_id_starts_lists_and_stops_without_local_tg(rig: Rig):
+    started = rig.run(viz.viz_rerun_start(env_id=2, domain_id=45))
+    try:
+        assert started["started"] is True
+        assert started["env_id"] == 2
+        assert started["domain_id"] == 45
+        assert started["ns"] == "/env_2"
+        assert viz.viz_rerun_list() == {"views": []}
+        assert viz.viz_rerun_list(domain_id=45) == {"views": [{**{k: v for k, v in started.items() if k != "started"}, "alive": True}]}
+    finally:
+        assert rig.run(viz.viz_rerun_stop(env_id=2, domain_id=45)) == {"env_id": 2, "stopped": True}
+    assert viz.viz_rerun_list(domain_id=45) == {"views": []}

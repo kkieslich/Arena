@@ -10,6 +10,7 @@ setup(
     packages=[
         package_name,
         f'{package_name}.renderers',
+        f'{package_name}.scripts',
     ],
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -26,6 +27,7 @@ setup(
     entry_points={
         'console_scripts': [
             'rerun_bridge = rerun_utils.scripts.rerun_bridge:main',
+            'mcap_to_rrd = rerun_utils.scripts.mcap_to_rrd:main',
         ],
         'arena_mcp.domains': [
             'viz = rerun_utils.mcp:domain',

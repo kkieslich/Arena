@@ -21,6 +21,26 @@ def recording(application_id: str, max_rate_hz: float) -> rr.RecordingStream:
     return stream
 
 
+class RawSubscriber[M]:
+    """Subscription callback that rate-gates messages through `Stream.offer` before converting or deserializing."""
+
+    def __init__(self, stream: Stream, key: object, cb: Callable[[M], None]) -> None:
+        self._stream = stream
+        self._key = key
+        self._cb = cb
+
+    def __call__(self, msg: M) -> None:
+        self._stream.offer(self._key, lambda: self._cb(msg))
+
+    def offer_raw(self, decode: Callable[[bytes], M | None], raw: bytes) -> None:
+        def _run() -> None:
+            msg = decode(raw)
+            if msg is not None:
+                self._cb(msg)
+
+        self._stream.offer(self._key, _run)
+
+
 class Stream:
     """Runs each `offer` key at most `max_rate_hz` (0 = uncapped), the newest early thunk on `flush`."""
 
@@ -57,9 +77,9 @@ class Stream:
                 self._last[key] = now
                 self._waiting.pop(key)()
 
-    def subscriber[M](self, key: object, cb: Callable[[M], None]) -> Callable[[M], None]:
+    def subscriber[M](self, key: object, cb: Callable[[M], None]) -> RawSubscriber[M]:
         """A subscription callback that converts and logs only the messages `offer` lets through."""
-        return lambda msg: self.offer(key, lambda: cb(msg))
+        return RawSubscriber(self, key, cb)
 
     def log(self, entity: str, *components: rr.AsComponents, stamp: Time | None = None) -> None:
         seconds = stamp.sec + stamp.nanosec * 1e-9 if stamp is not None else 0.0

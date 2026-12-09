@@ -15,6 +15,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from rerun_utils.entity_paths import display_path, in_frame
 from rerun_utils.renderers._registry import RendererCtx, register
+from rerun_utils.stream import Stream
 
 RADIUS, HEIGHT = 0.22, 1.7
 WALKING, IDLE = (60, 130, 230), (150, 150, 160)
@@ -33,6 +34,38 @@ def heading_origins(peds: list[Pedestrian]) -> list[list[float]]:
     return [[p.pose.position.x, p.pose.position.y, p.pose.position.z + HEIGHT * 0.6] for p in peds]
 
 
+def log_pedestrians(stream: Stream, entity: str, msg: Pedestrians, color: tuple[int, int, int] = WALKING) -> None:
+    """Log standing pedestrian capsules and velocity heading arrows for one `Pedestrians` message."""
+    peds = list(msg.pedestrians)
+    frame = in_frame(msg.header.frame_id)
+    if not peds:
+        stream.log(entity, rr.Clear(recursive=True), stamp=msg.header.stamp)
+        return
+    stream.log(
+        f"{entity}/bodies",
+        rr.Capsules3D(
+            lengths=[HEIGHT - 2 * RADIUS] * len(peds),
+            radii=[RADIUS] * len(peds),
+            translations=body_centers(peds),
+            colors=[color if p.animation_state != Pedestrian.IDLE else IDLE for p in peds],
+            labels=[_label(p) for p in peds],
+            fill_mode="solid",
+        ),
+        *frame,
+        stamp=msg.header.stamp,
+    )
+    stream.log(
+        f"{entity}/headings",
+        rr.Arrows3D(
+            origins=heading_origins(peds),
+            vectors=[[p.twist.linear.x * 0.6, p.twist.linear.y * 0.6, 0.0] for p in peds],
+            colors=[color],
+        ),
+        *frame,
+        stamp=msg.header.stamp,
+    )
+
+
 @register(DisplayKind.PEDESTRIANS)
 def render_pedestrians(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: RendererCtx) -> None:
     style = StyleSpec.from_json(d.style_json)
@@ -42,34 +75,7 @@ def render_pedestrians(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: Re
     color = style.color or WALKING
 
     def cb(msg: Pedestrians) -> None:
-        peds = list(msg.pedestrians)
-        frame = in_frame(msg.header.frame_id)
-        if not peds:
-            ctx.stream.log(entity, rr.Clear(recursive=True), stamp=msg.header.stamp)
-            return
-        ctx.stream.log(
-            f"{entity}/bodies",
-            rr.Capsules3D(
-                lengths=[HEIGHT - 2 * RADIUS] * len(peds),
-                radii=[RADIUS] * len(peds),
-                translations=body_centers(peds),
-                colors=[color if p.animation_state != Pedestrian.IDLE else IDLE for p in peds],
-                labels=[_label(p) for p in peds],
-                fill_mode="solid",
-            ),
-            *frame,
-            stamp=msg.header.stamp,
-        )
-        ctx.stream.log(
-            f"{entity}/headings",
-            rr.Arrows3D(
-                origins=heading_origins(peds),
-                vectors=[[p.twist.linear.x * 0.6, p.twist.linear.y * 0.6, 0.0] for p in peds],
-                colors=[color],
-            ),
-            *frame,
-            stamp=msg.header.stamp,
-        )
+        log_pedestrians(ctx.stream, entity, msg, color)
 
     topic = peds_topic(ctx.env_namespace)
     ctx.node.create_subscription(Pedestrians, topic, ctx.stream.subscriber(topic, cb), QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
