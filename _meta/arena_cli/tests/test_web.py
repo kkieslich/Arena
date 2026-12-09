@@ -979,12 +979,12 @@ def test_ssh_and_container_specs_extract_data_root_without_colliding_with_user_a
             web.parse_container_entry(bad_c)
 
     target = web.Target(container="box", name="study", kind="container", state="running", engine="podman", data_dir="/srv/study_a")
-    argv = target.exec_argv("echo hi", stdin=True)
-    assert argv[:6] == ["podman", "exec", "-i", "-e", "ARENA_DATA_DIR=/srv/study_a", "box"]
-    assert 'export ARENA_DATA_DIR="$_d"' in argv[-1]
+    argv = target.exec_argv(web.SERVE_COMMAND, stdin=True)
+    assert argv[:6] == ["podman", "exec", "-i", "-e", "ARENA_BENCHMARKS_ROOT=/srv/study_a", "box"]
+    assert 'export ARENA_BENCHMARKS_ROOT="$_b"' in argv[-1] and '--data-root "$_b"' in argv[-1]
 
 
-def test_remote_exec_script_injects_arena_data_dir_into_container_bare_metal_and_py_fallback(tmp_path: pathlib.Path) -> None:
+def test_remote_exec_script_injects_benchmarks_root_and_falls_back_when_unmounted_or_lane(tmp_path: pathlib.Path) -> None:
     import subprocess
 
     bindir = tmp_path / "bin"
@@ -998,13 +998,30 @@ def test_remote_exec_script_injects_arena_data_dir_into_container_bare_metal_and
     fake_podman = f"""#!{sys.executable}
 import json, os, sys
 args = sys.argv[1:]
-mode = os.environ.get("TEST_MODE", "exec")
+mode = os.environ.get("TEST_MODE", "exec_mounted")
+ws_src = {str(ws.resolve())!r}
+containers = {{
+    "cid-dev": {{"Id": "cid-dev", "HostConfig": {{"AutoRemove": False}}, "Config": {{"Cmd": ["bash"], "Env": []}}, "Mounts": [{{"Source": ws_src, "Destination": "/opt/arena_ws"}}]}},
+    "cid-rm-lane": {{"Id": "cid-rm-lane", "HostConfig": {{"AutoRemove": True}}, "Config": {{"Cmd": ["bash"], "Env": []}}, "Mounts": [{{"Source": ws_src, "Destination": "/opt/arena_ws"}}]}},
+    "cid-fork-lane": {{"Id": "cid-fork-lane", "HostConfig": {{"AutoRemove": False}}, "Config": {{"Cmd": ["bash"], "Env": ["ARENA_FORK=lane1"]}}, "Mounts": [{{"Source": ws_src, "Destination": "/opt/arena_ws"}}]}},
+    "cid-cmd-lane": {{"Id": "cid-cmd-lane", "HostConfig": {{"AutoRemove": False}}, "Config": {{"Cmd": ["bash", "-lc", "ros2 launch arena_bringup start_arena.launch.py"], "Env": []}}, "Mounts": [{{"Source": ws_src, "Destination": "/opt/arena_ws"}}]}},
+}}
 if args[0] == "ps":
-    print("cid-1" if mode == "exec" else "")
+    if mode in ("exec_mounted", "exec_unmounted"):
+        print("cid-dev")
+    elif mode == "lanes_only":
+        print("cid-rm-lane\\ncid-fork-lane\\ncid-cmd-lane")
+    elif mode == "lanes_plus_dev":
+        print("cid-rm-lane\\ncid-fork-lane\\ncid-cmd-lane\\ncid-dev")
+    else:
+        print("")
 elif args[0] == "inspect":
-    print(json.dumps([{{"Id": "cid-1", "Mounts": [{{"Source": {str(ws.resolve())!r}, "Destination": "/opt/arena_ws"}}]}}]))
+    cid = args[-1]
+    print(json.dumps([containers[cid]] if cid in containers else []))
 elif args[0] == "images":
-    print("localhost/arena:s2-rc2" if mode == "run" else "")
+    print("localhost/arena:s2-rc2")
+elif args[0] == "exec" and "test" in args and "-d" in args:
+    sys.exit(0 if mode in ("exec_mounted", "lanes_plus_dev") else 1)
 elif args[0] in ("exec", "run"):
     with open({str(log)!r}, "a") as fh:
         fh.write(json.dumps({{"kind": args[0], "args": args[1:]}}) + "\\n")
@@ -1014,7 +1031,7 @@ elif args[0] in ("exec", "run"):
     fake_py = f"""#!{sys.executable}
 import json, os, sys
 with open({str(log)!r}, "a") as fh:
-    fh.write(json.dumps({{"kind": "py_fallback", "ARENA_DATA_DIR": os.environ.get("ARENA_DATA_DIR"), "argv": sys.argv[1:]}}) + "\\n")
+    fh.write(json.dumps({{"kind": "py_fallback", "ARENA_BENCHMARKS_ROOT": os.environ.get("ARENA_BENCHMARKS_ROOT"), "argv": sys.argv[1:]}}) + "\\n")
 """
     venv_bin = ws / "src" / "Arena" / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
@@ -1022,34 +1039,38 @@ with open({str(log)!r}, "a") as fh:
 
     base_env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)}
     serve_cmd = web.SERVE_COMMAND
+    resolved_ext = str(ext_data.resolve())
 
-    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("arena-dev", serve_cmd, "~/campaigns/s2")], env=base_env, check=True)
-    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "exec"}, check=True)
-    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "run"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("arena-dev", serve_cmd, "~/campaigns/s2")], env={**base_env, "TEST_MODE": "exec_mounted"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("arena-dev", serve_cmd, "~/campaigns/s2")], env={**base_env, "TEST_MODE": "exec_unmounted"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "exec_mounted"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "exec_unmounted"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, str(ext_data))], env={**base_env, "TEST_MODE": "lanes_only"}, check=True)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script("", serve_cmd, "")], env={**base_env, "TEST_MODE": "lanes_plus_dev"}, check=True)
 
     no_engine_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-    if not pathlib.Path("/opt/ros/jazzy/setup.bash").is_file():
-        subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(ws), serve_cmd, "~/campaigns/s2")], env=no_engine_env, check=True)
-    else:
-        py_ws = tmp_path / "py_ws"
-        (py_ws / "src" / "Arena" / "arena_evaluation" / "arena_evaluation").mkdir(parents=True)
-        py_venv = py_ws / "src" / "Arena" / ".venv" / "bin"
-        py_venv.mkdir(parents=True)
-        _write_exe(py_venv / "python3", fake_py)
-        subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(py_ws), serve_cmd, "~/campaigns/s2")], env=no_engine_env, check=True)
+    py_ws = tmp_path / "py_ws"
+    (py_ws / "src" / "Arena" / "arena_evaluation" / "arena_evaluation").mkdir(parents=True)
+    py_venv = py_ws / "src" / "Arena" / ".venv" / "bin"
+    py_venv.mkdir(parents=True)
+    _write_exe(py_venv / "python3", fake_py)
+    subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", web.remote_exec_script(str(py_ws), serve_cmd, "~/campaigns/s2")], env=no_engine_env, check=True)
 
-    bare_script = web.remote_exec_script(str(ws), "printf '%s' \"$ARENA_DATA_DIR\"", "~/campaigns/s2").replace("/opt/ros/jazzy/setup.bash", str(tmp_path / "fake_ros_setup.bash"))
-    (tmp_path / "fake_ros_setup.bash").write_text("export ARENA_DATA_DIR=/clobbered_by_ros\n")
+    bare_script = web.remote_exec_script(str(ws), 'printf "%s" "$ARENA_BENCHMARKS_ROOT"', "~/campaigns/s2").replace("/opt/ros/jazzy/setup.bash", str(tmp_path / "fake_ros_setup.bash"))
+    (tmp_path / "fake_ros_setup.bash").write_text("export ARENA_DATA_DIR=/ws_default\n")
     (ws / "install").mkdir(exist_ok=True)
-    (ws / "install" / "setup.bash").write_text("export ARENA_DATA_DIR=/clobbered_by_ws\n")
+    (ws / "install" / "setup.bash").write_text("export ARENA_DATA_DIR=/ws_default\n")
     bare_res = subprocess.run(["/bin/bash", "--norc", "--noprofile", "-c", bare_script], env=no_engine_env, capture_output=True, text=True, check=True)
-    assert bare_res.stdout == str(ext_data)
+    assert bare_res.stdout == resolved_ext
 
     records = [json.loads(line) for line in log.read_text().splitlines()]
-    assert records[0]["kind"] == "exec" and f"ARENA_DATA_DIR={ext_data}" in records[0]["args"]
-    assert records[1]["kind"] == "exec" and f"ARENA_DATA_DIR={ext_data}" in records[1]["args"]
-    assert records[2]["kind"] == "run" and f"ARENA_DATA_DIR={ext_data}" in records[2]["args"] and f"{ext_data}:{ext_data}" in records[2]["args"]
-    assert records[3]["kind"] == "py_fallback" and records[3]["ARENA_DATA_DIR"] == str(ext_data)
+    assert records[0]["kind"] == "exec" and "arena-dev" in records[0]["args"] and f"ARENA_BENCHMARKS_ROOT={resolved_ext}" in records[0]["args"]
+    assert records[1]["kind"] == "run" and f"{resolved_ext}:{resolved_ext}" in records[1]["args"] and f"ARENA_BENCHMARKS_ROOT={resolved_ext}" in records[1]["args"]
+    assert records[2]["kind"] == "exec" and "cid-dev" in records[2]["args"] and f"ARENA_BENCHMARKS_ROOT={resolved_ext}" in records[2]["args"]
+    assert records[3]["kind"] == "run" and f"{resolved_ext}:{resolved_ext}" in records[3]["args"] and f"{ws}:/opt/arena_ws" in records[3]["args"]
+    assert records[4]["kind"] == "run" and all(lane not in records[4]["args"] for lane in ("cid-rm-lane", "cid-fork-lane", "cid-cmd-lane"))
+    assert records[5]["kind"] == "exec" and "cid-dev" in records[5]["args"]
+    assert records[6]["kind"] == "py_fallback" and records[6]["ARENA_BENCHMARKS_ROOT"] == resolved_ext and "--data-root" in records[6]["argv"]
 
 
 def test_multiple_named_ssh_targets_on_same_host_serve_distinct_data_roots(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1060,7 +1081,7 @@ def test_multiple_named_ssh_targets_on_same_host_serve_distinct_data_roots(tmp_p
         r"""
 import http.server, json, os, sys, threading
 
-data_root = os.environ.get("ARENA_DATA_DIR", "/default/ws/data") + "/benchmarks"
+data_root = os.environ.get("ARENA_BENCHMARKS_ROOT") or (os.environ.get("ARENA_DATA_DIR", "/default/ws/data") + "/benchmarks")
 run_id = "campaign-run" if "campaign" in data_root else "default-run"
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1151,13 +1172,13 @@ else:
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
         assert state.targets["box_main"].data_root == f"{ws}/data/benchmarks"
-        assert state.targets["box_campaign"].data_root == "/srv/campaign_s2/benchmarks"
+        assert state.targets["box_campaign"].data_root == "/srv/campaign_s2"
         status, payload = _call(f"{base}/hub/runs")
         assert status == 200
         by_target = {r["target"]: (r["run_id"], r["data_root"]) for r in payload["runs"]}
         assert by_target == {
             "box_main": ("default-run", f"{ws}/data/benchmarks"),
-            "box_campaign": ("campaign-run", "/srv/campaign_s2/benchmarks"),
+            "box_campaign": ("campaign-run", "/srv/campaign_s2"),
         }
     finally:
         server.shutdown()
