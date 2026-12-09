@@ -238,14 +238,21 @@ class _Space:
         return rate, pick()
 
 
-def _print_runs(runs: list[tuple[str, SE.Scored]], speed: float, ranking: dict[str, float] | None = None, exposure: dict[str, dict[str, float]] | None = None) -> None:
+def _print_runs(
+    runs: list[tuple[str, SE.Scored]],
+    speed: float,
+    ranking: dict[str, float] | None = None,
+    exposure: dict[str, dict[str, float]] | None = None,
+    plan_by_scored: Mapping[int, Any] | None = None,
+) -> None:
     for role, s in runs:
+        _, arm_id = _arm_key(s, plan_by_scored)
         job_s = s.travel_m / speed + IN.LOAD_S + IN.UNLOAD_S
         occ = "" if s.occupancy is None else f", {s.occupancy:.3f} pedestrians under it"
-        rank = "" if not ranking or s.layout_id not in ranking else f", ranking score {ranking[s.layout_id]:.3f}"
-        groups = (exposure or {}).get(s.layout_id)
+        rank = "" if not ranking or arm_id not in ranking else f", ranking score {ranking[arm_id]:.3f}"
+        groups = (exposure or {}).get(arm_id)
         exp = "" if not groups else ", exposure s/h " + " ".join(f"{g} {v:.2f}" for g, v in groups.items())
-        _log(f"{role:10s} {s.layout_id}: {s.travel_m:7.1f} m per job (about {job_s / 60:.1f} min at {speed:g} m/s){occ}{rank}{exp}, floor loss {s.floor_loss_m2:.2f} m2, {' / '.join(sp.zone for sp in s.layout.spots)}")
+        _log(f"{role:10s} {arm_id}: {s.travel_m:7.1f} m per job (about {job_s / 60:.1f} min at {speed:g} m/s){occ}{rank}{exp}, floor loss {s.floor_loss_m2:.2f} m2, {' / '.join(sp.zone for sp in s.layout.spots)}")
 
 
 def _plan_parts(args: argparse.Namespace, layout_ids: Iterable[str]) -> list[list[str]] | None:
@@ -298,6 +305,13 @@ def _write_parts(args: argparse.Namespace, out: Path, plan: list[list[str]] | No
     return records
 
 
+def _arm_key(scored: SE.Scored, plan_by_scored: Mapping[int, Any] | None = None) -> tuple[bool, str]:
+    jplan = plan_by_scored.get(id(scored)) if plan_by_scored is not None else None
+    if jplan is not None and jplan.relocations:
+        return True, str(jplan.joint_id)
+    return False, scored.layout_id
+
+
 def _write_layout_suite(
     args: argparse.Namespace,
     space: _Space,
@@ -308,7 +322,8 @@ def _write_layout_suite(
     header: list[str],
     extra: dict[str, Any],
     kept: dict[str, tuple[SE.Scored, dict[str, Any]]] | None = None,
-    joint_plans: Mapping[str, Any] | None = None,
+    joint_plans: Mapping[tuple[bool, str], Any] | None = None,
+    plan_by_scored: Mapping[int, Any] | None = None,
 ) -> int:
     """Save the copies of `runs`, write their fleet suite `name` on `seeds` and its manifest. `kept` (by role: the layout
     and its manifest record) are saved as copies too and recorded in the manifest under their role, but run in no stage
@@ -316,29 +331,38 @@ def _write_layout_suite(
     import attrs
 
     from . import movable as MV
-    from . import place
 
-    unique = list({s.layout_id: s for _, s in runs}.values())
-    plan = _plan_parts(args, [s.layout_id for s in unique])
-    also = [scored for scored, _ in (kept or {}).values() if scored.layout_id not in {s.layout_id for s in unique}]
-    all_scored = [*unique, *also]
+    unique_arms: dict[tuple[bool, str], SE.Scored] = {}
+    for _, s in runs:
+        unique_arms.setdefault(_arm_key(s, plan_by_scored), s)
+    unique_ids = [arm_id for _, arm_id in unique_arms]
+    plan = _plan_parts(args, unique_ids)
+    all_arms = dict(unique_arms)
+    for scored, _ in (kept or {}).values():
+        all_arms.setdefault(_arm_key(scored, plan_by_scored), scored)
     if joint_plans:
         worlds: dict[str, Path] = {}
-        for s in all_scored:
-            if s.layout_id in worlds:
+        for (has_relocs, arm_id), s in all_arms.items():
+            if arm_id in worlds:
                 continue
-            jplan = joint_plans.get(s.layout_id)
-            if jplan is not None and jplan.relocations:
-                worlds[s.layout_id] = MV.save_joint_layout(space.site, jplan, space.scenario, name=place.layout_name(space.site, s.layout), visitor_rate_per_h=args.visitor_rate)
+            jplan = joint_plans.get((has_relocs, arm_id))
+            if has_relocs and jplan is not None and jplan.relocations:
+                worlds[arm_id] = MV.save_joint_layout(
+                    space.site,
+                    jplan,
+                    space.scenario,
+                    name=MV.joint_layout_name(space.site, jplan),
+                    visitor_rate_per_h=args.visitor_rate,
+                )
             else:
                 worlds.update(IN.save_layouts(space.site, [s.layout], space.scenario, visitor_rate_per_h=args.visitor_rate))
     else:
-        worlds = IN.save_layouts(space.site, [s.layout for s in all_scored], space.scenario, visitor_rate_per_h=args.visitor_rate)
+        worlds = IN.save_layouts(space.site, [s.layout for s in all_arms.values()], space.scenario, visitor_rate_per_h=args.visitor_rate)
     if space.config is not None:
         for path in worlds.values():
             space.config.check_site(path)
     fleet = IN.fleet_config(rate, pickup_share=args.pickup_share, charge_below=args.charge_below, charge_until=args.charge_until)
-    doc = IN.layout_suite([worlds[s.layout_id].name for s in unique], fleet, seeds, scenario=space.scenario_name, duration=args.duration, side=space.side)
+    doc = IN.layout_suite([worlds[arm_id].name for arm_id in unique_ids], fleet, seeds, scenario=space.scenario_name, duration=args.duration, side=space.side)
     contest = IN.contest_literal(IN.contest(args.capacity_wh, soc_min=args.soc_min, soc_max=args.soc_max))
     out = _out(args, name)
     header = [
@@ -349,7 +373,8 @@ def _write_layout_suite(
         f"run: {SU.benchmark_command(SU.name_of(out), args.lanes, contest)}",
     ]
     out = IN.write(doc, out, header, force=args.force)
-    parts = _write_parts(args, out, plan, {s.layout_id: worlds[s.layout_id].name for s in unique}, lambda names: IN.layout_suite(names, fleet, seeds, scenario=space.scenario_name, duration=args.duration, side=space.side), contest)
+    parts = _write_parts(args, out, plan, {arm_id: worlds[arm_id].name for arm_id in unique_ids}, lambda names: IN.layout_suite(names, fleet, seeds, scenario=space.scenario_name, duration=args.duration, side=space.side), contest)
+    unique_id_set = set(unique_ids)
     record = {
         "suite": SU.name_of(out),
         "site": space.site.key,
@@ -374,8 +399,8 @@ def _write_layout_suite(
         "episodes": IN.episodes(doc),
         "sim_hours": IN.sim_hours(doc),
         **extra,
-        **{role: {**record, "world": str(worlds[scored.layout_id])} for role, (scored, record) in (kept or {}).items()},
-        "worlds": {layout_id: str(path) for layout_id, path in worlds.items() if layout_id in {s.layout_id for s in unique}},
+        **{role: {**rec, "world": str(worlds[_arm_key(scored, plan_by_scored)[1]])} for role, (scored, rec) in (kept or {}).items()},
+        "worlds": {arm_id: str(path) for arm_id, path in worlds.items() if arm_id in unique_id_set},
         **({"parts": parts} if parts else {}),
     }
     manifest = IN.manifest_path(out)
@@ -441,7 +466,8 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
     seeds: list[int] = args.seeds or list(IN.SELECTION_SEEDS)
     state: dict[str, Any] = {}
     search_mode = getattr(args, "search_mode", "stations_only")
-    joint_plans: dict[str, Any] = {}
+    joint_plans: dict[tuple[bool, str], Any] = {}
+    plan_by_scored: dict[int, Any] = {}
 
     def pick() -> list[Any]:
         robot = SE.robot_only(search)
@@ -449,6 +475,7 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         within = search.within_travel(cap)
         rate = search.mix.rate_per_h
         joint_plans.clear()
+        plan_by_scored.clear()
         if groups is None:
             joint: list[SE.Scored] = []
         else:
@@ -463,6 +490,7 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
                 travel_slack=args.travel_slack,
                 speed_mps=args.speed,
                 max_relocations=getattr(args, "max_relocations", MV.DEFAULT_MAX_RELOCATIONS),
+                base_search=search,
                 loading=search.loading,
                 pins=search.pins,
                 exclude=space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES,
@@ -474,7 +502,9 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
             )
             joint = [js.scored for js in j_scored]
             for js in j_scored:
-                joint_plans[js.scored.layout_id] = js
+                jkey = (bool(js.relocations), str(js.joint_id))
+                joint_plans[jkey] = js
+                plan_by_scored[id(js.scored)] = js
         chosen = {robot.layout_id, *(s.layout_id for s in joint)}
         random = SE.random_valid(search, args.random, seed=args.seed, exclude=chosen, occupancy=occupancy)
         state.update(cap=cap, within=len(within))
@@ -494,20 +524,21 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         if len(joint) < args.top:
             _log(f"the travel pre-filter keeps only {len(joint)} distinct valid layouts, fewer than the top {args.top}")
         for _, s in [*runs, *([("guideline", guide)] if guide is not None else [])]:
-            if s.layout_id in joint_plans and s.exposure is not None:
-                exposure[s.layout_id] = dict(s.exposure)
-                traffic[s.layout_id] = dict(s.exposure_traffic or {})
+            has_relocs, arm_id = _arm_key(s, plan_by_scored)
+            if (has_relocs, arm_id) in joint_plans and s.exposure is not None:
+                exposure[arm_id] = dict(s.exposure)
+                traffic[arm_id] = dict(s.exposure_traffic or {})
             else:
-                exposure[s.layout_id], traffic[s.layout_id] = SE.exposure_of(search, groups, s.index, rate_per_h=rate, band_m=args.band, speed_mps=args.speed)
+                exposure[arm_id], traffic[arm_id] = SE.exposure_of(search, groups, s.index, rate_per_h=rate, band_m=args.band, speed_mps=args.speed)
     ranking = {layout_id: max(values.values()) for layout_id, values in exposure.items()} or None
-    _print_runs(runs, args.speed, ranking, exposure)
+    _print_runs(runs, args.speed, ranking, exposure, plan_by_scored)
     if guide is not None:
-        _print_runs([("guideline", guide)], args.speed, ranking, exposure)
+        _print_runs([("guideline", guide)], args.speed, ranking, exposure, plan_by_scored)
         _log(f"guideline {guide.layout_id}: saved as a copy and recorded in the manifest; the selection does not run it, `flowedit infra evaluation` does")
-    unique = {s.layout_id for _, s in runs}
+    unique = list(dict.fromkeys(_arm_key(s, plan_by_scored)[1] for _, s in runs))
     doc = IN.layout_suite(sorted(unique), IN.fleet_config(rate), seeds, scenario=space.scenario_name, duration=args.duration, side=space.side)
     _log(f"selection suite: {len(unique)} layouts, {_summary(doc)}; with the site as is at seeds {', '.join(map(str, seeds))} from {IN.REFERENCE_SUITE}: {IN.episodes(doc) + len(seeds)} episodes")
-    _plan_parts(args, sorted(unique))
+    _plan_parts(args, unique)
     if args.dry_run:
         _log("(dry run - no world or suite written)")
         return 0
@@ -520,21 +551,36 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
     def predicted(layout_id: str) -> dict[str, Any]:
         return {"exposure": exposure[layout_id], "exposure_traffic": traffic[layout_id]} if layout_id in exposure else {}
 
-    def record(scored: SE.Scored) -> dict[str, Any]:
-        return {**IN.picks_record({"guideline": scored}, ranking)[0], **predicted(scored.layout_id)}
+    def arm_record(role: str, rank: int, scored: SE.Scored) -> dict[str, Any]:
+        has_relocs, arm_id = _arm_key(scored, plan_by_scored)
+        base_rec = {"role": role, "rank": rank, **scored.record(), "layout_id": arm_id}
+        if has_relocs:
+            base_rec["station_layout_id"] = scored.layout_id
+        if ranking is not None and arm_id in ranking:
+            val = ranking[arm_id]
+            base_rec["ranking_score"] = round(float(val), 4) if val == val and abs(val) != float("inf") else None
+        return {**base_rec, **predicted(arm_id)}
 
+    def record(scored: SE.Scored) -> dict[str, Any]:
+        return arm_record("guideline", 1, scored)
+
+    runs_records = [
+        arm_record("robot_only", 1, robot),
+        *(arm_record("joint", i, s) for i, s in enumerate(joint, start=1)),
+        *(arm_record("random", i, s) for i, s in enumerate(random, start=1)),
+    ]
     extra = {
         "search_mode": search_mode,
         "occupancy": None if args.occupancy is None else str(args.occupancy),
         "group_occupancy": [str(p) for p in args.group_occupancy or []],
         "joint_ranking": {"score": "predicted conflict exposure, worst group (s per h per member)", "groups": sorted(groups or {}), "band_m": args.band, "rate_per_h": rate, "speed_mps": args.speed, "distinct_m": args.distinct, "top_ups_per_job": search.mix.top_ups_per_job, "top_up_leg": "one way, bay to charger"},
         "travel_prefilter": {"slack": args.travel_slack, "max_travel_m": round(state["cap"], 3), "candidates_within": state["within"], "candidates": len(search.candidates)},
-        "runs": [{**r, **predicted(r["layout_id"])} for r in IN.picks_record({"robot_only": robot, "joint": joint, "random": random}, ranking)],
-        "joint_top": IN.picks_record({"joint": joint}, ranking),
-        **({"relocations": {lid: [rel.record() for rel in jplan.relocations] for lid, jplan in joint_plans.items() if jplan.relocations}} if search_mode in ("sequential", "joint") else {}),
+        "runs": runs_records,
+        "joint_top": [arm_record("joint", i, s) for i, s in enumerate(joint, start=1)],
+        **({"relocations": {arm_id: [rel.record() for rel in jplan.relocations] for (has_relocs, arm_id), jplan in joint_plans.items() if has_relocs and jplan.relocations}} if search_mode in ("sequential", "joint") else {}),
     }
     kept = {"guideline": (guide, {k: v for k, v in record(guide).items() if k != "role"} | {"role": "guideline"})} if guide is not None else None
-    return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept, joint_plans=joint_plans)
+    return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept, joint_plans=joint_plans, plan_by_scored=plan_by_scored)
 
 
 def _pairs(text: str) -> dict[str, float]:

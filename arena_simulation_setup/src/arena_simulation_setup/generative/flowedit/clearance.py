@@ -77,6 +77,7 @@ from .walkway import LINK_SPEED_MPS, ONE_WAY_M, TWO_WAY_M
 
 if TYPE_CHECKING:
     import numpy as np
+    import shapely
     from shapely.geometry.base import BaseGeometry
 
 Point = tuple[float, float]
@@ -371,6 +372,47 @@ class Gap:
         return out
 
 
+def _tile_geometry(geom: BaseGeometry, tile_m: float = 48.0) -> tuple[tuple[BaseGeometry, ...], shapely.STRtree | None]:
+    import shapely
+
+    if geom.is_empty:
+        return (), None
+    gx0, gy0, gx1, gy1 = geom.bounds
+    if (gx1 - gx0) <= tile_m * 1.5 and (gy1 - gy0) <= tile_m * 1.5:
+        return (geom,), None
+    nx = max(1, math.ceil((gx1 - gx0) / tile_m))
+    ny = max(1, math.ceil((gy1 - gy0) / tile_m))
+    tiles: list[BaseGeometry] = []
+    for ix in range(nx):
+        tx0 = gx0 + ix * tile_m
+        tx1 = gx0 + (ix + 1) * tile_m + 1e-3
+        for iy in range(ny):
+            ty0 = gy0 + iy * tile_m
+            ty1 = gy0 + (iy + 1) * tile_m + 1e-3
+            piece = shapely.clip_by_rect(geom, tx0, ty0, tx1, ty1)
+            if not piece.is_empty:
+                tiles.append(piece)
+    if not tiles:
+        return (), None
+    return tuple(tiles), shapely.STRtree(tiles)
+
+
+def _clip_from_tiles(geom: BaseGeometry, tiles: tuple[BaseGeometry, ...], tree: shapely.STRtree | None, x0: float, y0: float, x1: float, y1: float) -> BaseGeometry:
+    import shapely
+
+    if geom.is_empty:
+        return geom
+    if tree is None:
+        return shapely.clip_by_rect(geom, x0, y0, x1, y1)
+    hits = tree.query(shapely.box(x0, y0, x1, y1))
+    if len(hits) == 0:
+        return shapely.Polygon()
+    non_empty = [g for k in hits if not (g := shapely.clip_by_rect(tiles[int(k)], x0, y0, x1, y1)).is_empty]
+    if not non_empty:
+        return shapely.Polygon()
+    return non_empty[0] if len(non_empty) == 1 else shapely.union_all(non_empty)
+
+
 @attrs.frozen(eq=False)
 class Obstacles:
     """The site's obstacles of one level: connected `pieces` (name, polygon: walls joined where they touch, each pillar
@@ -381,6 +423,8 @@ class Obstacles:
     parts: tuple[tuple[int, BaseGeometry], ...]
     floor: BaseGeometry
     _tree: Any = attrs.field(default=None, init=False)
+    _part_ids: frozenset[int] | None = attrs.field(default=None, init=False)
+    _free_by_margin: dict[float, tuple[BaseGeometry, tuple[BaseGeometry, ...], shapely.STRtree | None]] = attrs.field(factory=dict, init=False)
 
     @classmethod
     def of(cls, segments: Iterable[Segment], fixtures: Mapping[str, BaseGeometry], floor: BaseGeometry, *, close: bool = True) -> Obstacles:
@@ -419,6 +463,56 @@ class Obstacles:
         if not self.parts:
             return []
         return sorted(int(k) for k in self.tree.query(geometry, predicate="dwithin", distance=distance))
+
+    @property
+    def part_ids(self) -> frozenset[int]:
+        pids = self._part_ids
+        if pids is None:
+            pids = frozenset(id(g) for _, g in self.parts)
+            object.__setattr__(self, "_part_ids", pids)
+        return pids
+
+    def free_floor_for(self, margin: float) -> tuple[BaseGeometry, tuple[BaseGeometry, ...], shapely.STRtree | None]:
+        import shapely
+
+        key = round(float(margin), 6)
+        entry = self._free_by_margin.get(key)
+        if entry is None:
+            merged = shapely.union_all([g for _, g in self.parts]) if self.parts else shapely.Polygon()
+            free_m = self.floor.difference(merged.buffer(margin)) if not merged.is_empty else self.floor
+            tiles, tree = _tile_geometry(free_m)
+            entry = (free_m, tiles, tree)
+            self._free_by_margin[key] = entry
+        return entry
+
+    def clipped_free_floor(self, margin: float, x0: float, y0: float, x1: float, y1: float) -> BaseGeometry:
+        free_m, tiles, tree = self.free_floor_for(margin)
+        return _clip_from_tiles(free_m, tiles, tree, x0, y0, x1, y1)
+
+    def with_fixtures(self, fixtures: Mapping[str, BaseGeometry]) -> Obstacles:
+        """Extend a wall-only `Obstacles` with `fixtures`, deriving pre-buffered free floor incrementally when already warm."""
+        import shapely
+
+        if not fixtures:
+            return self
+        pieces = list(self.pieces)
+        parts = list(self.parts)
+        fix_geoms: list[BaseGeometry] = []
+        for name, g in sorted(fixtures.items()):
+            if not g.is_empty and g.area > 0:
+                parts.append((len(pieces), g))
+                pieces.append((f"site:{name}", g))
+                fix_geoms.append(g)
+        if not fix_geoms:
+            return self
+        out = Obstacles(tuple(pieces), tuple(parts), self.floor)
+        if self._free_by_margin:
+            fix_union = shapely.union_all(fix_geoms)
+            for key, (wall_free_m, _, _) in self._free_by_margin.items():
+                free_m = wall_free_m.difference(fix_union.buffer(key))
+                tiles, tree = _tile_geometry(free_m)
+                out._free_by_margin[key] = (free_m, tiles, tree)
+        return out
 
 
 def slot_polygon(dock: BaseGeometry | Sequence[Sequence[float]]) -> BaseGeometry:
@@ -549,33 +643,41 @@ def gaps(layout: Sequence[Piece], site: Obstacles, base_flow: BaseFlow | None = 
         length = math.hypot(bx - ax, by - ay)
         mx, my, nx_, ny_ = (ax + bx) / 2, (ay + by) / 2, -(by - ay) / length, (bx - ax) / length
         ux, uy = (bx - ax) / length, (by - ay) / length
-        box = shapely.box(mx - POCKET_WINDOW_M, my - POCKET_WINDOW_M, mx + POCKET_WINDOW_M, my + POCKET_WINDOW_M)
-        blocks = shapely.union_all([site.parts[k][1] for k in site.near(box, 0.0)] + [p.geometry for p in mine if p.geometry.intersects(box)] + list(ends))
-        floor_here = shapely.clip_by_rect(site.floor, *box.bounds)
+        bx0, by0, bx1, by1 = mx - POCKET_WINDOW_M, my - POCKET_WINDOW_M, mx + POCKET_WINDOW_M, my + POCKET_WINDOW_M
+        box = shapely.box(bx0, by0, bx1, by1)
+        site_pids = site.part_ids
+        local_extra: list[BaseGeometry] = []
+        seen_ids: set[int] = set()
+        for g in (*(p.geometry for p in mine if p.geometry.intersects(box)), *(e for e in ends if id(e) not in site_pids)):
+            gid = id(g)
+            if gid not in seen_ids and not g.is_empty:
+                seen_ids.add(gid)
+                local_extra.append(g)
         line = shapely.LineString(seg)
 
         def free(margin: float) -> list[BaseGeometry]:
-            # the floor a body `margin` from every piece reaches, the gap plugged
-            out = floor_here.difference(shapely.union_all([blocks.buffer(margin), line.buffer(margin + 0.02)]))
+            plug = shapely.union_all([*(g.buffer(margin) for g in local_extra), line.buffer(margin + 0.02)])
+            out = site.clipped_free_floor(margin, bx0, by0, bx1, by1).difference(plug)
             return [c for c in getattr(out, "geoms", [out]) if not c.is_empty and c.area > 0]
 
-        bodies, routes = free(SIDE_M), free(ROUTE_HALF_M)
+        bodies = free(SIDE_M)
         reach, half = SIDE_M + 0.12, length / 2
-        side_bodies, side_routes = [], []
+        side_bodies = []
         for side in (1, -1):
-            # the floor that meets the plugged gap from this side: just beyond the plug, between the gap's ends
             far = (mx + side * reach * nx_, my + side * reach * ny_)
             rect = shapely.Polygon([(mx - half * ux, my - half * uy), (mx + half * ux, my + half * uy), (far[0] + half * ux, far[1] + half * uy), (far[0] - half * ux, far[1] - half * uy)])
-            here = [c for c in bodies if c.intersects(rect)]
-            side_bodies.append(here)
+            side_bodies.append([c for c in bodies if c.intersects(rect)])
+        if not side_bodies[0] or not side_bodies[1]:
+            return True
+        if base_flow is not None and base_flow.walkers(seg)[0] > 0.0:
+            return False
+        routes = free(ROUTE_HALF_M)
+        side_routes = []
+        for here in side_bodies:
             reached = shapely.union_all(here) if here else None
             side_routes.append({k for k, c in enumerate(routes) if reached is not None and c.intersects(reached)})
-        if not side_bodies[0] or not side_bodies[1]:
-            return True  # no floor for a body on one side (a wedge beside a seal)
-        if base_flow is not None and base_flow.walkers(seg)[0] > 0.0:
-            return False  # walkers crossed its line before the layout: the layout sends them into the gap
         if side_routes[0] & side_routes[1]:
-            return False  # another route joins its sides: a passage
+            return False
         edge = box.exterior
         open_ = [any(routes[k].distance(edge) < 1e-6 for k in side) for side in side_routes]
         if all(open_):

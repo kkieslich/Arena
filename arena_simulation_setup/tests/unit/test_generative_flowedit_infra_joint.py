@@ -615,7 +615,6 @@ def test_rigid_support_parent_co_relocation_and_clinical_office_vocab(local_root
 
 def test_load_occupancy_auto_and_joint_entrance_search(local_root: Path) -> None:
     import pandas as pd
-
     from arena_simulation_setup.generative.flowedit import demand as DE
 
     _write_test_assets(local_root)
@@ -963,3 +962,307 @@ def test_sloped_level_floor_z_at_and_movable_z_rel(local_root: Path) -> None:
     after_objs = {o.name: o for o in moved.world.levels["0"].objects}
     assert after_objs["upper_table"].pose.position.z == pytest.approx(chosen.z)
     assert after_objs["upper_mon"].pose.position.z == pytest.approx(chosen.z + 0.74)
+
+
+def test_p0b_infra_cli_layouts_separates_robot_only_and_relocated_joint_sharing_station_layout_id(local_root: Path) -> None:
+    import json
+
+    import pandas as pd
+    from arena_simulation_setup.generative.flowedit import cli
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+    wdir = _build_corridor_world(local_root)
+    site = open_site(wdir)
+    keep_out = MV.IN.keep_out(wdir / "scenarios" / "study" / "scenario.yaml")
+    loading_spot = next(s for s in place.candidate_spots(site, "loading_point") if s.valid and s.zone == "concourse" and not any(s.keep_clear.intersects(k) for k in keep_out))
+    lx, ly = loading_spot.objects[0].goto
+    base_sp = search.Search(site, loading=loading_spot, keep_out=keep_out)
+    base_rob = search.robot_only(base_sp)
+    pin_args: list[str] = []
+    for sp_pin in base_rob.layout.spots:
+        if sp_pin.element.name != "loading_point":
+            px, py = sp_pin.objects[0].goto
+            pin_args.extend(["--pin", f"{sp_pin.element.name}={px},{py}"])
+
+    rows = []
+    for gx in np.arange(1.25, 18.75, 0.5):
+        rows.append({"world": site.key, "group": "long_cane", "planner": "p", "stage": "s1", "x": float(gx), "y": 0.25, "cell_m": 0.5, "ped_seconds": 180.0})
+        rows.append({"world": site.key, "group": "adult", "planner": "p", "stage": "s1", "x": float(gx), "y": 2.25, "cell_m": 0.5, "ped_seconds": 10.0})
+    occ_pq = local_root / "infra_occupancy.parquet"
+    pd.DataFrame(rows).to_parquet(occ_pq)
+
+    out_suite = local_root / "suites" / "infra_collision_check" / "suite.yaml"
+    rc = cli.main(
+        [
+            "infra",
+            "layouts",
+            "--site",
+            str(wdir),
+            "--scenario",
+            "study",
+            "--occupancy",
+            str(occ_pq),
+            "--loading",
+            f"{lx},{ly}",
+            *pin_args,
+            "--travel-slack",
+            "1.0",
+            "--top",
+            "1",
+            "--random",
+            "0",
+            "--seeds",
+            "1",
+            "--rate",
+            "12",
+            "--search-mode",
+            "joint",
+            "--max-relocations",
+            "2",
+            "--out",
+            str(out_suite),
+        ]
+    )
+    assert rc == 0
+    suite_doc = yaml.safe_load(out_suite.read_text())
+    manifest = json.loads((out_suite.parent / "layouts.json").read_text())
+
+    rob_rec = next(r for r in manifest["runs"] if r["role"] == "robot_only")
+    jnt_rec = next(r for r in manifest["runs"] if r["role"] == "joint")
+    assert jnt_rec["station_layout_id"] == rob_rec["layout_id"]
+    assert jnt_rec["layout_id"] != rob_rec["layout_id"]
+    assert len(suite_doc["stages"]) == 2
+    assert {s["map"] for s in suite_doc["stages"]} == {
+        f"{site.key}__layout_{rob_rec['layout_id']}",
+        f"{site.key}__layout_{jnt_rec['layout_id']}",
+    }
+
+    rob_world = yaml.safe_load((Path(manifest["worlds"][rob_rec["layout_id"]]) / "world.yaml").read_text())
+    jnt_world = yaml.safe_load((Path(manifest["worlds"][jnt_rec["layout_id"]]) / "world.yaml").read_text())
+    rob_objs = {o["name"]: o["pose"] for o in rob_world["levels"][0]["objects"]}
+    jnt_objs = {o["name"]: o["pose"] for o in jnt_world["levels"][0]["objects"]}
+    assert rob_objs["south_bench"][1] == pytest.approx(0.36, abs=1e-3)
+    assert any(abs(jnt_objs[nm][1] - rob_objs[nm][1]) > 1.0 for nm in ("south_bench", "south_sign", "south_bin"))
+
+
+def test_p0c_flowgraph_humansim_scanned_map_preservation_and_move_z_replay(local_root: Path) -> None:
+    from arena_simulation_setup.generative.flowedit import prefill
+    from arena_simulation_setup.generative.flowedit.edit import apply, dump_edits
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+    wdir = _build_corridor_world(local_root)
+    wdoc = yaml.safe_load((wdir / "world.yaml").read_text())
+    wdoc["levels"][0]["ramps"] = [{"name": "slope_n", "mouth": [6.0, 6.0], "size": [8.0, 4.0], "base": 0.40, "rise": 0.60}]
+    wdoc["levels"][0]["objects"].append({"name": "3dgs_cooler", "model": "Common/Object/water_dispenser", "pose": [11.5, 0.35, 0.0, 0.0, 0.0, 1.5708]})
+    (wdir / "world.yaml").write_text(yaml.safe_dump(wdoc, sort_keys=False))
+
+    site = open_site(wdir)
+    tags_fn = prefill.world_tags(site.root, site.graph)
+    prefill.prefill(site.graph, [prefill.Stage.CLASS], tags_fn)
+
+    write_costmap(site, wdir)
+    base_png = cv2.imread(str(wdir / "map" / "0.png"), cv2.IMREAD_GRAYSCALE)
+    assert base_png is not None
+    base_meta = yaml.safe_load((wdir / "map" / "0.yaml").read_text())
+
+    def to_rc(x: float, y: float) -> tuple[int, int]:
+        res = float(base_meta["resolution"])
+        ox, oy = float(base_meta["origin"][0]), float(base_meta["origin"][1])
+        col = int(math.floor((x - ox) / res))
+        row = base_png.shape[0] - 1 - int(math.floor((y - oy) / res))
+        return row, col
+
+    sr, sc = to_rc(10.0, 2.5)
+    base_png[sr - 1 : sr + 2, sc - 1 : sc + 2] = 0
+    cv2.imwrite(str(wdir / "map" / "0.png"), base_png)
+
+    scen_path = wdir / "scenarios" / "study" / "scenario.yaml"
+    sdoc = yaml.safe_load(scen_path.read_text())
+    sdoc["objects"] = [{"name": "south_bench", "model": "Common/Object/corridor_bench", "pose": [10.0, 0.36, 0.0, 0.0, 0.0, 1.5708], "extra": {"tag": "keep_me"}}]
+    scen_path.write_text(yaml.safe_dump(sdoc, sort_keys=False))
+
+    cls_map = {c.name: c for c in MV.classify_site(site)}
+    dest_z = site.world.levels["0"].floor_z_at(9.0, 7.5)
+    assert dest_z > 0.4
+    rel_cooler = MV.ObjectRelocation(
+        name="3dgs_cooler",
+        model="Common/Object/water_dispenser",
+        category=MV.MovableCategory.MOVABLE_AMENITY,
+        level="0",
+        zone="concourse",
+        from_x=11.5,
+        from_y=0.35,
+        from_yaw=1.5708,
+        to_x=9.0,
+        to_y=7.65,
+        to_yaw=-1.5708,
+        z=dest_z,
+        old_footprint=cls_map["3dgs_cooler"].footprint,  # type: ignore[arg-type]
+        new_footprint=place._placed(cls_map["3dgs_cooler"].local_footprint, 9.0, 7.65, -1.5708),  # type: ignore[arg-type]
+        shoreline_before_s_h=20.0,
+        shoreline_after_s_h=1.0,
+        demand_class="fountain",
+        access_walk_before_m=8.0,
+        access_walk_after_m=9.0,
+    )
+    rel_bench = MV.ObjectRelocation(
+        name="south_bench",
+        model="Common/Object/corridor_bench",
+        category=MV.MovableCategory.MOVABLE_FURNITURE,
+        level="0",
+        zone="concourse",
+        from_x=10.0,
+        from_y=0.36,
+        from_yaw=1.5708,
+        to_x=12.0,
+        to_y=7.60,
+        to_yaw=-1.5708,
+        z=dest_z,
+        old_footprint=cls_map["south_bench"].footprint,  # type: ignore[arg-type]
+        new_footprint=place._placed(cls_map["south_bench"].local_footprint, 12.0, 7.60, -1.5708),  # type: ignore[arg-type]
+        shoreline_before_s_h=25.0,
+        shoreline_after_s_h=1.0,
+        demand_class="gathering_area",
+        access_walk_before_m=8.0,
+        access_walk_after_m=9.5,
+    )
+
+    moved_site = MV.apply_relocations(site, [rel_cooler, rel_bench])
+    edits_doc = dump_edits(moved_site)
+    replayed = open_site(wdir)
+    for ed in edits_doc["edits"]:
+        replayed = apply(replayed, ed["type"], ed["target"], ed.get("params"))
+    rep_objs = {o.name: o for o in replayed.world.levels["0"].objects}
+    assert any("z" in e.get("params", {}) for e in edits_doc["edits"])
+    assert rep_objs["3dgs_cooler"].pose.position.z == pytest.approx(dest_z, abs=1e-4)
+
+    keep_out = MV.IN.keep_out(scen_path)
+    loading_spot = next(s for s in place.candidate_spots(site, "loading_point") if s.valid and s.zone == "concourse" and not any(s.keep_clear.intersects(k) for k in keep_out))
+    sp = search.Search(site, loading=loading_spot, keep_out=keep_out)
+    rob = search.robot_only(sp)
+    jplan = MV.JointScored(scored=rob, relocations=(rel_cooler, rel_bench), mode=MV.SearchMode.JOINT, site_after=moved_site)
+    saved_dir = MV.save_joint_layout(site, jplan, wdir / "scenarios" / "study", check=False)
+
+    saved_scen = yaml.safe_load((saved_dir / "scenarios" / "study" / "scenario.yaml").read_text())
+    scen_objs = {o["name"]: o for o in saved_scen.get("objects") or []}
+    assert scen_objs["3dgs_cooler"]["humansim"]["type"] == "fountain"
+    assert "thirst" in scen_objs["3dgs_cooler"]["humansim"]["satisfies"]
+    assert scen_objs["south_bench"]["extra"] == {"tag": "keep_me"}
+    assert scen_objs["south_bench"]["humansim"]["type"] == "gathering_area"
+
+    saved_png = cv2.imread(str(saved_dir / "map" / "0.png"), cv2.IMREAD_GRAYSCALE)
+    assert saved_png is not None
+    assert int(saved_png[sr, sc]) == 0
+    old_r, old_c = to_rc(11.5, 0.35)
+    new_r, new_c = to_rc(9.0, 7.65)
+    assert int(saved_png[old_r, old_c]) >= 250
+    assert int(saved_png[new_r, new_c]) == 0
+    bay_spot = next(s for s in rob.layout.spots if s.element.name == "bay_pair")
+    br, bc = to_rc(*bay_spot.objects[0].goto)
+    assert int(saved_png[br, bc]) >= 250
+
+
+def test_p1_asa_31_kinds_priority_powered_shut_doors_split_docks_and_perf_parity(local_root: Path) -> None:
+    from arena_simulation_setup.generative.flowedit import infra as IN
+    from arena_simulation_setup.generative.flowedit.edit import EditType, apply
+    from arena_simulation_setup.tree.World import FORMAT, parse_world, static_shut_doors
+
+    import arena_assets.semantic
+
+    asa_path = Path(arena_assets.semantic.__file__).with_name("asa.yaml")
+    asa_doc = yaml.safe_load(asa_path.read_text())
+    assert set(asa_doc["facets"]["kind"]["values"]["object"]) == set(MV.ASA_OBJECT_KINDS)
+    assert len(MV.ASA_OBJECT_KINDS) == 31
+
+    assert MV.classify_by_semantics("Common/Object/corridor_bench", name="lift_lobby_bench_1", tags=["kind::bench"]) == (MV.MovableCategory.MOVABLE_FURNITURE, "kind::bench")
+    assert MV.classify_by_semantics("Common/Object/trash_bin", name="door_trash_bin_2", tags=["kind::bin"]) == (MV.MovableCategory.MOVABLE_AMENITY, "kind::bin")
+    assert MV.classify_by_semantics("Common/Object/corridor_bench", tags=["kind::bench", "mount::wall"]) == (MV.MovableCategory.FIXED_ARCHITECTURE, "mount::wall")
+
+    d_cls, d_blk, d_pow = MV.resolve_demand_class(
+        "Common/Object/wayfinding_sign",
+        tags=["kind::sign"],
+        desc="Freestanding sign beside a watercooler fountain chair and desk",
+    )
+    assert d_cls == "inert" and d_blk is None and not d_pow
+    assert MV.resolve_demand_class("smu_v4_service_kiosk_01", tags=["kind::counter"])[2] is True
+    assert MV.resolve_demand_class("Common/Object/parcel_locker", tags=["kind::container"])[2] is True
+
+    door_world = parse_world(
+        {
+            "format": FORMAT,
+            "levels": [
+                {
+                    "id": "0",
+                    "zones": [
+                        {"name": "a", "polygon": [[0.0, 0.0], [5.0, 0.0], [5.0, 4.0], [0.0, 4.0]]},
+                        {"name": "b", "polygon": [[5.0, 0.0], [10.0, 0.0], [10.0, 4.0], [5.0, 4.0]]},
+                    ],
+                    "walls": [
+                        {"path": [[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [0.0, 4.0]], "closed": True},
+                        {"path": [[5.0, 0.0], [5.0, 1.2]]},
+                        {"path": [[5.0, 2.8], [5.0, 4.0]]},
+                    ],
+                    "doors": [
+                        {"name": "staff_door", "start": [5.0, 1.2], "end": [5.0, 2.8], "semantics": [{"preset": "gate", "params": {"locked": True, "authorized": ["staff"]}}]},
+                    ],
+                }
+            ],
+        }
+    )
+    lv0 = door_world.levels["0"]
+    assert [d.name for d in static_shut_doors(lv0)] == ["staff_door"]
+    assert [d.name for d in static_shut_doors(lv0, agents=("jackal",))] == ["staff_door"]
+    assert static_shut_doors(lv0, agents=("staff",)) == []
+    grid_jackal, (ox, oy) = lv0.render_grid(resolution=0.05)
+    grid_staff, _ = lv0.render_grid(resolution=0.05, agents=("staff",))
+    dc = int(math.floor((5.0 - ox) / 0.05))
+    dr = grid_jackal.shape[0] - 1 - int(math.floor((2.0 - oy) / 0.05))
+    assert int(grid_jackal[dr, dc]) == 0
+    assert int(grid_staff[dr, dc]) == 255
+
+    ang = math.radians(60.0)
+    ux, uy = math.cos(ang), math.sin(ang)
+    nx, ny = -uy, ux
+    L, hw = 40.0, 6.0
+    slanted_floor = shapely.Polygon(
+        [
+            (-hw * nx, -hw * ny),
+            (L * ux - hw * nx, L * uy - hw * ny),
+            (L * ux + hw * nx, L * uy + hw * ny),
+            (hw * nx, hw * ny),
+        ]
+    )
+    e_start = place.Entrance("dock_start", "building", ((2.5 * ux, 2.5 * uy),), recipients=True)
+    e_end = place.Entrance("dock_end", "building", (((L - 2.5) * ux, (L - 2.5) * uy),), recipients=True)
+    cfg = IN.SiteConfig(site="slanted_60", facts=place.SiteFacts(entrances=(e_start, e_end), courier_access=(5.0 * ux, 5.0 * uy)), crowd_side="left")
+    scen_split, vis_split, types_split = IN.entrance_crowd(cfg, slanted_floor, rate=2.0, visitor_rate_per_h=12.0, split_docks=True)
+    src_p = shapely.Polygon([(p["x"], p["y"]) for p in scen_split["regions"]["dock_end_adult"]["polygon"]])
+    snk_p = shapely.Polygon([(p["x"], p["y"]) for p in scen_split["regions"]["dock_end_sink"]["polygon"]])
+    assert src_p.intersection(snk_p).area < 1e-3
+    inward_x, inward_y = -ux, -uy
+    left_in_x, left_in_y = -inward_y, inward_x
+    d_vec = (src_p.centroid.x - snk_p.centroid.x, src_p.centroid.y - snk_p.centroid.y)
+    assert d_vec[0] * left_in_x + d_vec[1] * left_in_y > 0.5
+    assert vis_split is not None
+    assert vis_split["regions"]["dock_end_locker_adult"]["polygon"] == scen_split["regions"]["dock_end_adult"]["polygon"]
+    exit_pose = types_split["locker_visitor__dock_end_adult.yaml"]["sequences"]["leave"]["steps"]["exit"]["target_pose"]
+    assert snk_p.buffer(0.05).covers(shapely.Point(exit_pose["x"], exit_pose["y"]))
+
+    _write_test_assets(local_root)
+    place.clear_cache()
+    wdir = _build_corridor_world(local_root)
+    site = open_site(wdir)
+    walk_before = place.walking_paths(site, "0")
+    moved_bench_site = apply(site, EditType.MOVE, "obj:south_bench", {"x": 10.0, "y": 7.5, "yaw": -1.5708})
+    walk_after = place.walking_paths(moved_bench_site, "0")
+    assert walk_before is walk_after
+
+    full_spots = {s.id: s for s in place.candidate_spots(site, "bay_pair") if s.zone == "side_room"}
+    crop_spots = {s.id: s for s in place.candidate_spots(site, "bay_pair", zones=["side_room"])}
+    assert set(full_spots) == set(crop_spots) and full_spots
+    for sid, s_full in full_spots.items():
+        s_crop = crop_spots[sid]
+        assert s_crop.corridor_m == s_full.corridor_m
+        assert s_crop.verdicts == s_full.verdicts

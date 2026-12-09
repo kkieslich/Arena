@@ -459,8 +459,77 @@ def _without_holes(area: shapely.Polygon) -> shapely.Polygon:
     return area
 
 
+def _largest_polygon(geom: BaseGeometry) -> shapely.Polygon | None:
+    import shapely
+
+    polys = [g for g in getattr(geom, "geoms", [geom]) if isinstance(g, shapely.Polygon) and not g.is_empty]
+    return max(polys, key=lambda g: g.area) if polys else None
+
+
+def _split_dock_polygon(points: Sequence[Mapping[str, float]], floor: BaseGeometry, side: str) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Split a dock entrance polygon into incoming source and outgoing sink lane halves along the inward floor axis."""
+    import shapely
+
+    box = shapely.Polygon([(float(p["x"]), float(p["y"])) for p in points])
+    if box.is_empty or box.area < 1e-3:
+        return [dict(p) for p in points], [dict(p) for p in points]
+    c = box.centroid
+    coords = list(box.exterior.coords)[:-1]
+    angles = [2.0 * math.pi * k / 16.0 for k in range(16)]
+    adj = floor.intersection(c.buffer(8.0)).difference(box.buffer(0.05))
+    if not adj.is_empty and adj.area > 1e-3:
+        ac = adj.centroid
+        if math.hypot(ac.x - c.x, ac.y - c.y) > 1e-6:
+            angles.append(math.atan2(ac.y - c.y, ac.x - c.x))
+    best_n = (1.0, 0.0)
+    best_key = (-1.0, -1)
+    for idx, theta in enumerate(angles):
+        nx, ny = math.cos(theta), math.sin(theta)
+        tx, ty = -ny, nx
+        front_d = max(((vx - c.x) * nx + (vy - c.y) * ny for vx, vy in coords), default=1.0)
+        half_w = max((abs((vx - c.x) * tx + (vy - c.y) * ty) for vx, vy in coords), default=1.0)
+        probe = shapely.Polygon(
+            [
+                (c.x + front_d * nx - half_w * tx, c.y + front_d * ny - half_w * ty),
+                (c.x + (front_d + 6.0) * nx - half_w * tx, c.y + (front_d + 6.0) * ny - half_w * ty),
+                (c.x + (front_d + 6.0) * nx + half_w * tx, c.y + (front_d + 6.0) * ny + half_w * ty),
+                (c.x + front_d * nx + half_w * tx, c.y + front_d * ny + half_w * ty),
+            ]
+        )
+        area = round(float(floor.intersection(probe).area), 6)
+        cand_key = (area, 1 if idx in (0, 4, 8, 12) else 0)
+        if cand_key > best_key:
+            best_key = cand_key
+            best_n = (nx, ny)
+    lx, ly = (best_n[1], -best_n[0]) if side == "right" else (-best_n[1], best_n[0])
+    far = 100.0
+    half = shapely.Polygon(
+        [
+            (c.x - far * best_n[0], c.y - far * best_n[1]),
+            (c.x + far * best_n[0], c.y + far * best_n[1]),
+            (c.x + far * (best_n[0] + lx), c.y + far * (best_n[1] + ly)),
+            (c.x + far * (lx - best_n[0]), c.y + far * (ly - best_n[1])),
+        ]
+    )
+    src_poly = _largest_polygon(box.intersection(half))
+    snk_poly = _largest_polygon(box.difference(half))
+    if src_poly is None or snk_poly is None or src_poly.area < 0.2 or snk_poly.area < 0.2:
+        return [dict(p) for p in points], [dict(p) for p in points]
+    src_pts = [{"x": round(float(px), 2), "y": round(float(py), 2)} for px, py in list(src_poly.exterior.coords)[:-1]]
+    snk_pts = [{"x": round(float(px), 2), "y": round(float(py), 2)} for px, py in list(snk_poly.exterior.coords)[:-1]]
+    return src_pts, snk_pts
+
+
 def entrance_crowd(
-    config: SiteConfig, floor: BaseGeometry, *, walls: BaseGeometry | None = None, rate: float = CROWD_RATE, visitor_rate_per_h: float = 12.0, robots: Sequence[Mapping[str, Any]] = (), world_links: Sequence[Mapping[str, Any]] = ()
+    config: SiteConfig,
+    floor: BaseGeometry,
+    *,
+    walls: BaseGeometry | None = None,
+    rate: float = CROWD_RATE,
+    visitor_rate_per_h: float = 12.0,
+    robots: Sequence[Mapping[str, Any]] = (),
+    world_links: Sequence[Mapping[str, Any]] = (),
+    split_docks: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]]]:
     """The study crowd from the site's entrances (§2, §9): every entrance a PEDS source and sink. Its walkers come in at
     `rate` in all, each entrance its `entrance_shares` share, one source per walker group (`GROUPS`, 70/15/15), and
@@ -489,6 +558,15 @@ def entrance_crowd(
         # more, so that the simplified and rounded outline of an entrance's area stays off them too
         walk = walk.difference(shapely.union_all(links).buffer(0.1))
     areas = {e.name: [{"x": x, "y": y} for x, y in _entrance_polygon(e, walk)] for e in entrances}
+    lane_side = config.crowd_side or "left"
+    source_areas: dict[str, list[dict[str, float]]] = {}
+    sink_areas: dict[str, list[dict[str, float]]] = {}
+    for e in entrances:
+        if split_docks:
+            source_areas[e.name], sink_areas[e.name] = _split_dock_polygon(areas[e.name], floor, lane_side)
+        else:
+            source_areas[e.name] = areas[e.name]
+            sink_areas[e.name] = areas[e.name]
     regions: dict[str, Any] = {}
     for e in entrances:
         others = [o for o in entrances if o.name != e.name]
@@ -497,11 +575,11 @@ def entrance_crowd(
         for group, agent_type, part in GROUPS:
             regions[f"{e.name}_{group}"] = {
                 "type": "source",
-                "polygon": areas[e.name],
+                "polygon": source_areas[e.name],
                 "config": {"rate_profile": [{"t": 0.0, "rate": round(rate * shares[e.name] * part, 6)}], "max_concurrent": -1, "max_total": -1, "agent": {"agent_type": agent_type, "sink_affinity": affinity}},
             }
     for e in entrances:
-        regions[f"{e.name}_sink"] = {"type": "sink", "polygon": areas[e.name], "config": {"capacity": -1}}
+        regions[f"{e.name}_sink"] = {"type": "sink", "polygon": sink_areas[e.name], "config": {"capacity": -1}}
     scenario = {"format": "arena-scenario/2", "robots": [dict(r) for r in robots], "regions": regions}
     if config.links:
         scenario["teleport_zones"] = [dict(z) for z in config.links]
@@ -511,7 +589,8 @@ def entrance_crowd(
     types: dict[str, dict[str, Any]] = {}
     visitor_regions: dict[str, Any] = {}
     for e in recipients:
-        centre = place.Entrance(e.name, e.type, tuple((p["x"], p["y"]) for p in areas[e.name])).anchor if len(areas[e.name]) > 2 else (areas[e.name][0]["x"], areas[e.name][0]["y"])
+        snk_pts = sink_areas[e.name]
+        centre = place.Entrance(e.name, e.type, tuple((p["x"], p["y"]) for p in snk_pts)).anchor if len(snk_pts) > 2 else (snk_pts[0]["x"], snk_pts[0]["y"])
         for group, agent_type, part in GROUPS:
             name = f"locker_visitor__{e.name}_{group}"
             types[f"{name}.yaml"] = {
@@ -526,7 +605,7 @@ def entrance_crowd(
             }
             visitor_regions[f"{e.name}_locker_{group}"] = {
                 "type": "source",
-                "polygon": areas[e.name],
+                "polygon": source_areas[e.name],
                 "config": {"rate_profile": [{"t": 0.0, "rate": round(visitor_rate_per_h / 3600.0 / len(recipients) * part, 8)}], "max_concurrent": -1, "max_total": -1, "agent": {"agent_type": f"./types/{name}.yaml", "sink_affinity": [{"sink": f"{e.name}_sink", "weight": 1.0}]}},
             }
     visitors_doc = {

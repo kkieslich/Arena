@@ -358,6 +358,7 @@ class _Context:
     """The geometry of one level of a site that spots are checked against."""
 
     root: Path
+    base_name: str
     level_id: str
     level: Level
     wall_segments: list[tuple[Point, Point]]
@@ -366,28 +367,89 @@ class _Context:
     doors: BaseGeometry
     lifts: BaseGeometry
     shapes: dict[str, shapely.Polygon]
+    shapes_padded: dict[str, BaseGeometry]
     floor: BaseGeometry
     floor_inner: BaseGeometry
     obstacles: dict[str, shapely.Polygon]
     obstacle_union: BaseGeometry
+    wall_tiles: tuple[BaseGeometry, ...] = ()
+    wall_tiles_tree: shapely.STRtree | None = None
+    obs_tiles: tuple[BaseGeometry, ...] = ()
+    obs_tiles_tree: shapely.STRtree | None = None
+    pinch_base: BaseGeometry = attrs.field(factory=lambda: __import__("shapely").Polygon())
+    pinch_tiles: tuple[BaseGeometry, ...] = ()
+    pinch_tiles_tree: shapely.STRtree | None = None
+    _zone_wall_pieces: dict[str, tuple[WallPiece, ...]] = attrs.field(factory=dict, init=False)
     _grid: tuple[np.ndarray, Point] | None = attrs.field(default=None, init=False)
+
+    def wall_pieces_for(self, zone: str) -> tuple[WallPiece, ...]:
+        if zone not in self._zone_wall_pieces:
+            from . import generate as gen
+
+            self._zone_wall_pieces[zone] = tuple(gen.wall_pieces(self.shapes[zone], self.wall_segments)) if zone in self.shapes else ()
+        return self._zone_wall_pieces[zone]
 
     @property
     def grid(self) -> tuple[np.ndarray, Point]:
         """The floor raster: True where a cell is floor, not wall and no obstacle; and its origin."""
         if self._grid is None:
-            grid, origin = attrs.evolve(self.level, objects=[]).render_grid(resolution=RESOLUTION_M, asset_color="black", asset_name_color=None, static_objects=sorted(self.obstacles.items()))
-            self._grid = (grid == 255, (float(origin[0]), float(origin[1])))
+            bare, frame = _bare_level_grid(self.root, self.base_name, self.level_id, self.level)
+            stamped = bare.copy()
+            for _, poly in sorted(self.obstacles.items()):
+                masked = frame.polygon_mask(poly)
+                if masked is not None:
+                    r0, c0, mask = masked
+                    stamped[r0 : r0 + mask.shape[0], c0 : c0 + mask.shape[1]][mask] = False
+            self._grid = (stamped, (float(frame.origin[0]), float(frame.origin[1])))
         return self._grid
+
+    def with_cropped_grid(self, bounds: tuple[float, float, float, float]) -> _Context:
+        """A shallow view of this context whose `grid` covers `bounds` (pixel-aligned to the full level raster)."""
+        import shapely
+
+        if self._grid is not None:
+            return self
+        bare, frame = _bare_level_grid(self.root, self.base_name, self.level_id, self.level)
+        full_h, full_w = bare.shape
+        ox, oy = float(frame.origin[0]), float(frame.origin[1])
+        res = RESOLUTION_M
+        bx0, by0, bx1, by1 = bounds
+        c0 = max(0, int(math.floor((bx0 - ox) / res)) - 2)
+        c1 = min(full_w, int(math.ceil((bx1 - ox) / res)) + 2)
+        r0 = max(0, full_h - int(math.ceil((by1 - oy) / res)) - 2)
+        r1 = min(full_h, full_h - int(math.floor((by0 - oy) / res)) + 2)
+        if c1 <= c0 or r1 <= r0 or ((c1 - c0) * (r1 - r0) >= int(0.75 * full_h * full_w)):
+            return self
+        sub = bare[r0:r1, c0:c1].copy()
+        clip_rect = shapely.box(bx0 - res * 4.0, by0 - res * 4.0, bx1 + res * 4.0, by1 + res * 4.0)
+        for _, poly in sorted(self.obstacles.items()):
+            if not poly.intersects(clip_rect):
+                continue
+            masked = frame.polygon_mask(poly)
+            if masked is not None:
+                mr, mc, mask = masked
+                mh, mw = mask.shape
+                ir0, ir1 = max(r0, mr), min(r1, mr + mh)
+                ic0, ic1 = max(c0, mc), min(c1, mc + mw)
+                if ir1 > ir0 and ic1 > ic0:
+                    sub[ir0 - r0 : ir1 - r0, ic0 - c0 : ic1 - c0][mask[ir0 - mr : ir1 - mr, ic0 - mc : ic1 - mc]] = False
+        sub_origin = (ox + c0 * res, oy + (full_h - r1) * res)
+        cropped = attrs.evolve(self)
+        cropped._grid = (sub, sub_origin)
+        return cropped
 
 
 #: How many sites keep their geometry (a floor raster each) and spots cached, the least recently used dropped first
-CACHED_SITES = 8
+CACHED_SITES = 32
+WALL_CACHE_SIZE = 32
 _CONTEXTS: dict[tuple[Any, ...], _Context] = {}
 _SPOTS: dict[tuple[Any, ...], tuple[Spot, ...]] = {}
 _CUT_OFF: dict[tuple[Any, ...], tuple[str, ...]] = {}
 _BASES: dict[tuple[Any, ...], Any] = {}
 _WALKS: dict[tuple[Any, ...], Any] = {}
+_BARE_GRIDS: dict[tuple[Any, ...], tuple[np.ndarray, Any]] = {}
+_STATIC_GEOMS: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+_BARE_OBSTACLES: dict[tuple[Any, ...], Obstacles] = {}
 _FLOORS: dict[tuple[Any, ...], WalkerFloor] = {}
 _ROUTES: dict[tuple[Any, ...], Routes] = {}
 #: The site's obstacles the clearance rule measures against, by site and level (`clearance_obstacles`)
@@ -403,6 +465,7 @@ WALK_RESOLUTION_M = 0.1
 #: An entrance whose point lies further than this from the walking floor gets a warning (a mistyped position) [m]
 ENTRANCE_SNAP_WARN_M = 0.5
 _SITES: collections.OrderedDict[tuple[Any, ...], None] = collections.OrderedDict()
+_WALL_KEYS: collections.OrderedDict[tuple[Any, ...], None] = collections.OrderedDict()
 
 
 def clear_cache() -> None:
@@ -412,12 +475,67 @@ def clear_cache() -> None:
     _CUT_OFF.clear()
     _BASES.clear()
     _WALKS.clear()
+    _BARE_GRIDS.clear()
+    _STATIC_GEOMS.clear()
+    _BARE_OBSTACLES.clear()
     _FLOORS.clear()
     _ROUTES.clear()
     _OBSTACLES.clear()
     _LAYOUT_GAPS.clear()
     _JOINT.clear()
     _SITES.clear()
+    _WALL_KEYS.clear()
+
+
+def _wall_door_digest(level: Level) -> str:
+    from arena_simulation_setup.tree.World.model import is_door_static_shut
+
+    h = hashlib.sha1()
+    for z in level.zones:
+        h.update(f"Z:{z.name}:{len(z.polygon)}:".encode())
+        for p in z.polygon:
+            h.update(f"{p.x:.4f},{p.y:.4f};".encode())
+    for w in level.all_walls:
+        h.update(f"W:{w.start.x:.4f},{w.start.y:.4f},{w.end.x:.4f},{w.end.y:.4f};".encode())
+    for d in level.doors:
+        h.update(f"D:{d.name}:{d.start.x:.4f},{d.start.y:.4f},{d.end.x:.4f},{d.end.y:.4f}:{int(is_door_static_shut(d))};".encode())
+    for e in level.elevators:
+        h.update(f"E:{e.name}:{e.position.x:.4f},{e.position.y:.4f},{e.size[0]:.4f},{e.size[1]:.4f};".encode())
+    for s in level.stairs:
+        h.update(f"S:{s.name}:{s.kind}:{s.position.x:.4f},{s.position.y:.4f},{s.position.z:.4f},{s.size[0]:.4f},{s.size[1]:.4f}:{s.mouth_side}:{s.rise:.4f};".encode())
+    return h.hexdigest()[:16]
+
+
+def _wall_key(site: Site, level_id: str) -> tuple[str, str, str, str]:
+    key = (str(site.root.resolve()), site.base, level_id, _wall_door_digest(site.world.levels[level_id]))
+    _WALL_KEYS[key] = None
+    _WALL_KEYS.move_to_end(key)
+    while len(_WALL_KEYS) > WALL_CACHE_SIZE:
+        old, _ = _WALL_KEYS.popitem(last=False)
+        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES):
+            for stale in [k for k in cache if k[: len(old)] == old]:
+                del cache[stale]
+    return key
+
+
+def _bare_level_grid(root: Path, base_name: str, level_id: str, level: Level) -> tuple[np.ndarray, Any]:
+    from arena_simulation_setup.tree.World.Map import Map
+
+    wkey = (str(root.resolve()), base_name, level_id, _wall_door_digest(level))
+    _WALL_KEYS[wkey] = None
+    _WALL_KEYS.move_to_end(wkey)
+    while len(_WALL_KEYS) > WALL_CACHE_SIZE:
+        old, _ = _WALL_KEYS.popitem(last=False)
+        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES):
+            for stale in [k for k in cache if k[: len(old)] == old]:
+                del cache[stale]
+    if wkey not in _BARE_GRIDS:
+        bare_level = attrs.evolve(level, objects=[])
+        shapes = bare_level.grid_shapes(asset_color="black", asset_name_color=None, static_objects=(), respect_locks=True)
+        frame = Map.pixel_frame(resolution=RESOLUTION_M, **shapes)
+        raw_grid, _ = Map.rasterize(resolution=RESOLUTION_M, **shapes)
+        _BARE_GRIDS[wkey] = (raw_grid == 255, frame)
+    return _BARE_GRIDS[wkey]
 
 
 def _site_key(site: Site) -> tuple[Any, ...]:
@@ -427,7 +545,7 @@ def _site_key(site: Site) -> tuple[Any, ...]:
     _SITES.move_to_end(key)
     while len(_SITES) > CACHED_SITES:
         old, _ = _SITES.popitem(last=False)
-        for cache in (_CONTEXTS, _SPOTS, _CUT_OFF, _BASES, _WALKS, _FLOORS, _ROUTES, _OBSTACLES, _LAYOUT_GAPS, _JOINT):
+        for cache in (_CONTEXTS, _SPOTS, _FLOORS, _ROUTES, _OBSTACLES, _LAYOUT_GAPS, _JOINT):
             for stale in [k for k in cache if k[: len(old)] == old]:
                 del cache[stale]
     return key
@@ -444,7 +562,8 @@ def _obstacles(site: Site, level_id: str, ignore: frozenset[str]) -> dict[str, s
 
     from . import generate as gen
 
-    raised = {f"obj:{o.name}" for o in site.world.levels[level_id].objects if o.pose.position.z > _PASSAGE_CLEARANCE}
+    lv = site.world.levels[level_id]
+    raised = {f"obj:{o.name}" for o in lv.objects if (o.pose.position.z - lv.floor_z_at(o.pose.position.x, o.pose.position.y)) > _PASSAGE_CLEARANCE}
     here: dict[str, tuple[dict[str, Any], str]] = {}
     for obj in gen.objects(site):
         placed = gen._at(site, obj)
@@ -466,6 +585,47 @@ def _obstacles(site: Site, level_id: str, ignore: frozenset[str]) -> dict[str, s
     return out
 
 
+def _build_geom_tiles(geom: BaseGeometry, tile_m: float = 48.0) -> tuple[tuple[BaseGeometry, ...], shapely.STRtree | None]:
+    import shapely
+
+    if geom.is_empty:
+        return (), None
+    gx0, gy0, gx1, gy1 = geom.bounds
+    if (gx1 - gx0) <= tile_m * 1.5 and (gy1 - gy0) <= tile_m * 1.5:
+        return (geom,), None
+    nx = max(1, math.ceil((gx1 - gx0) / tile_m))
+    ny = max(1, math.ceil((gy1 - gy0) / tile_m))
+    tiles: list[BaseGeometry] = []
+    for ix in range(nx):
+        tx0 = gx0 + ix * tile_m
+        tx1 = gx0 + (ix + 1) * tile_m + 1e-3
+        for iy in range(ny):
+            ty0 = gy0 + iy * tile_m
+            ty1 = gy0 + (iy + 1) * tile_m + 1e-3
+            piece = shapely.clip_by_rect(geom, tx0, ty0, tx1, ty1)
+            if not piece.is_empty:
+                tiles.append(piece)
+    if not tiles:
+        return (), None
+    return tuple(tiles), shapely.STRtree(tiles)
+
+
+def _clip_tiled(geom: BaseGeometry, tiles: tuple[BaseGeometry, ...], tree: shapely.STRtree | None, x0: float, y0: float, x1: float, y1: float) -> BaseGeometry:
+    import shapely
+
+    if geom.is_empty:
+        return geom
+    if tree is None:
+        return shapely.clip_by_rect(geom, x0, y0, x1, y1)
+    hits = tree.query(shapely.box(x0, y0, x1, y1))
+    if len(hits) == 0:
+        return shapely.Polygon()
+    non_empty = [g for k in hits if not (g := shapely.clip_by_rect(tiles[int(k)], x0, y0, x1, y1)).is_empty]
+    if not non_empty:
+        return shapely.Polygon()
+    return non_empty[0] if len(non_empty) == 1 else shapely.union_all(non_empty)
+
+
 def _context(site: Site, level_id: str, ignore: frozenset[str]) -> _Context:
     import shapely
 
@@ -476,29 +636,67 @@ def _context(site: Site, level_id: str, ignore: frozenset[str]) -> _Context:
     if key in _CONTEXTS:
         return _CONTEXTS[key]
     level = site.world.levels[level_id]
-    segments = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in level.all_walls]
-    lines = [shapely.LineString(s) for s in segments]
-    spans = [shapely.LineString([(d.start.x, d.start.y), (d.end.x, d.end.y)]) for d in level.doors]
-    door_spans = shapely.union_all(spans) if spans else shapely.GeometryCollection()
-    lifts = [shapely.Polygon([(c.x, c.y) for c in e.cabin_corners()]) for e in level.elevators]
-    shapes = {z.name: z.shape() for z in level.zones if len(z.polygon) >= 3}
-    floor = shapely.union_all([s.buffer(0) for s in shapes.values()]).buffer(1e-3)
+    wkey = _wall_key(site, level_id)
+    static_entry = _STATIC_GEOMS.get(wkey)
+    if static_entry is None:
+        segments = [((w.start.x, w.start.y), (w.end.x, w.end.y)) for w in level.all_walls]
+        lines = [shapely.LineString(s) for s in segments]
+        spans = [shapely.LineString([(d.start.x, d.start.y), (d.end.x, d.end.y)]) for d in level.doors]
+        door_spans = shapely.union_all(spans) if spans else shapely.GeometryCollection()
+        lifts = [shapely.Polygon([(c.x, c.y) for c in e.cabin_corners()]) for e in level.elevators]
+        shapes = {z.name: z.shape() for z in level.zones if len(z.polygon) >= 3}
+        shapes_padded: dict[str, BaseGeometry] = {}
+        for zname, zpoly in shapes.items():
+            shapely.prepare(zpoly)
+            zp = zpoly.buffer(RESOLUTION_M / 2.0)
+            shapely.prepare(zp)
+            shapes_padded[zname] = zp
+        floor = shapely.union_all([s.buffer(0) for s in shapes.values()]).buffer(1e-3)
+        walls_geom = shapely.union_all(lines).buffer(gen.WALL_GAP_M) if lines else shapely.Polygon()
+        doors_geom = door_spans.buffer(gen.DOOR_CLEARANCE_M) if spans else shapely.Polygon()
+        lifts_geom = shapely.union_all(lifts) if lifts else shapely.GeometryCollection()
+        floor_inner = floor.buffer(-gen.WALL_GAP_M - 1e-3)
+        for geom in (walls_geom, door_spans, doors_geom, lifts_geom, floor, floor_inner):
+            shapely.prepare(geom)
+        wall_tiles, wall_tiles_tree = _build_geom_tiles(walls_geom)
+        zone_wp: dict[str, tuple[WallPiece, ...]] = {}
+        static_entry = (segments, walls_geom, door_spans, doors_geom, lifts_geom, shapes, shapes_padded, floor, floor_inner, wall_tiles, wall_tiles_tree, zone_wp)
+        _STATIC_GEOMS[wkey] = static_entry
+    else:
+        segments, walls_geom, door_spans, doors_geom, lifts_geom, shapes, shapes_padded, floor, floor_inner, wall_tiles, wall_tiles_tree, zone_wp = static_entry
+
     obstacles = _obstacles(site, level_id, present)
+    obstacle_union = shapely.union_all(list(obstacles.values())) if obstacles else shapely.Polygon()
+    shapely.prepare(obstacle_union)
+    obs_tiles, obs_tiles_tree = _build_geom_tiles(obstacle_union)
+    base_parts = [p for p in (walls_geom, obstacle_union) if not p.is_empty]
+    pinch_base = shapely.union_all(base_parts).buffer(JOIN_M / 2.0).buffer(-JOIN_M / 2.0) if base_parts else shapely.Polygon()
+    pinch_tiles, pinch_tiles_tree = _build_geom_tiles(pinch_base)
     context = _Context(
         root=site.root,
+        base_name=site.base,
         level_id=level_id,
         level=level,
         wall_segments=segments,
-        walls=shapely.union_all(lines).buffer(gen.WALL_GAP_M) if lines else shapely.Polygon(),
+        walls=walls_geom,
         door_spans=door_spans,
-        doors=door_spans.buffer(gen.DOOR_CLEARANCE_M) if spans else shapely.Polygon(),
-        lifts=shapely.union_all(lifts) if lifts else shapely.GeometryCollection(),
+        doors=doors_geom,
+        lifts=lifts_geom,
         shapes=shapes,
+        shapes_padded=shapes_padded,
         floor=floor,
-        floor_inner=floor.buffer(-gen.WALL_GAP_M - 1e-3),
+        floor_inner=floor_inner,
         obstacles=obstacles,
-        obstacle_union=shapely.union_all(list(obstacles.values())) if obstacles else shapely.Polygon(),
+        obstacle_union=obstacle_union,
+        wall_tiles=wall_tiles,
+        wall_tiles_tree=wall_tiles_tree,
+        obs_tiles=obs_tiles,
+        obs_tiles_tree=obs_tiles_tree,
+        pinch_base=pinch_base,
+        pinch_tiles=pinch_tiles,
+        pinch_tiles_tree=pinch_tiles_tree,
     )
+    context._zone_wall_pieces = zone_wp
     _CONTEXTS[key] = context
     return context
 
@@ -596,17 +794,17 @@ def cut_off_zones(site: Site, level_id: str, radius: float | None = None) -> tup
     from arena_simulation_setup.metrics.navr_filter import WHEELCHAIR_RADIUS
 
     radius = WHEELCHAIR_RADIUS if radius is None else float(radius)
-    key = (*_site_key(site), level_id, radius)
+    key = (*_wall_key(site, level_id), radius)
     if key not in _CUT_OFF:
         _CUT_OFF[key] = _navr_base(site, level_id, radius).cut_off_zones(radius)
     return _CUT_OFF[key]
 
 
 def _navr_base(site: Site, level_id: str, radius: float) -> Any:  # noqa: ANN401 - a NavrBase
-    """The NAV@r base of a level on its walls and doors alone, at `radius`. Cached per site."""
+    """The NAV@r base of a level on its walls and doors alone, at `radius`. Cached per wall-and-door geometry."""
     from arena_simulation_setup.metrics.navr_filter import NavrBase
 
-    key = (*_site_key(site), level_id, radius)
+    key = (*_wall_key(site, level_id), radius)
     if key not in _BASES:
         level = site.world.levels[level_id]
         _BASES[key] = NavrBase(level, radii=(radius,), exclude={o.name for o in level.objects})
@@ -616,13 +814,13 @@ def _navr_base(site: Site, level_id: str, radius: float) -> Any:  # noqa: ANN401
 def walking_paths(site: Site, level_id: str, radius: float | None = None, neighbourhood: int = 8) -> Any:  # noqa: ANN401 - a search.RobotPaths
     """Walking distances on a level's floor (`search.RobotPaths` on the walls and doors alone, at the wheelchair radius by
     default, on a `WALK_RESOLUTION_M` grid with the given `neighbourhood`): what the catalog's distance rules measure
-    (8-connected, as they always have). Cached per site."""
+    (8-connected, as they always have). Cached per wall-and-door geometry."""
     from arena_simulation_setup.metrics.navr_filter import WHEELCHAIR_RADIUS
 
     from .search import RobotPaths
 
     radius = WHEELCHAIR_RADIUS if radius is None else float(radius)
-    key = (*_site_key(site), level_id, radius, int(neighbourhood))
+    key = (*_wall_key(site, level_id), radius, int(neighbourhood))
     if key not in _WALKS:
         _WALKS[key] = RobotPaths.from_base(_navr_base(site, level_id, radius), radius, WALK_RESOLUTION_M, int(neighbourhood))
     return _WALKS[key]
@@ -688,13 +886,20 @@ def clearance_obstacles(site: Site, level_id: str) -> Obstacles:
     walls (the walls HumanSim builds, pillar rings among them, and the crowd's walls across exterior doors) and its
     permanent obstacles (object boxes, docks of parked robots), without the catalog's objects, which a layout places
     anew; its zones as the floor. Cached per site."""
-    from .clearance import Obstacles
+    from .clearance import ROUTE_HALF_M, SIDE_M, Obstacles
 
     key = (*_site_key(site), level_id)
     if key not in _OBSTACLES:
         floor = walker_floor(site, level_id)
+        wkey = _wall_key(site, level_id)
+        bare = _BARE_OBSTACLES.get(wkey)
+        if bare is None:
+            bare = Obstacles.of(floor.segments, {}, floor.floor)
+            bare.free_floor_for(SIDE_M)
+            bare.free_floor_for(ROUTE_HALF_M)
+            _BARE_OBSTACLES[wkey] = bare
         fixtures = {o.name: o.geometry for o in floor.obstacles if not o.intermittent and o.geometry.geom_type == "Polygon"}
-        _OBSTACLES[key] = Obstacles.of(floor.segments, fixtures, floor.floor)
+        _OBSTACLES[key] = bare.with_fixtures(fixtures)
     return _OBSTACLES[key]
 
 
@@ -822,7 +1027,7 @@ def _members(piece: WallPiece, frame: _Frame, local: shapely.Polygon, front: flo
     return out
 
 
-def _corridor_width(ctx: _Context, frame: _Frame, blocked: BaseGeometry, along: tuple[float, float], front: float, others: BaseGeometry | None = None, zone: BaseGeometry | None = None) -> float:
+def _corridor_width(ctx: _Context, frame: _Frame, blocked: BaseGeometry, along: tuple[float, float], front: float, others: BaseGeometry | None = None, zone: BaseGeometry | None = None, *, zone_padded: BaseGeometry | None = None) -> float:
     """The clear corridor width left in front of `blocked` (and `others`, painted as obstacles too), up to
     `CORRIDOR_CAP_M`, to about a raster cell: the free run in front of it, on rays from `blocked`'s front along the
     normal every 0.25 m across its width, each running to the first obstacle on the floor raster or out of `zone` (the
@@ -843,11 +1048,12 @@ def _corridor_width(ctx: _Context, frame: _Frame, blocked: BaseGeometry, along: 
     if c1 <= c0 or r1 <= r0:
         return 0.0
     free = grid[r0:r1, c0:c1].copy()
-    if zone is not None:
+    zmask = zone_padded if zone_padded is not None else (zone.buffer(res / 2.0) if zone is not None else None)
+    if zmask is not None:
         xs = ox + (np.arange(c0, c1) + 0.5) * res
         ys = oy + (height - 1 - np.arange(r0, r1) + 0.5) * res
         xx, yy = np.meshgrid(xs, ys)
-        free &= shapely.contains_xy(zone.buffer(res / 2.0), xx, yy)
+        free &= shapely.contains_xy(zmask, xx, yy)
     paint = blocked if others is None or others.is_empty else shapely.union_all([blocked, others])
     bx0, by0, bx1, by1 = paint.bounds
     pc0, pc1 = max(c0, math.floor((bx0 - ox) / res)), min(c1, math.ceil((bx1 - ox) / res))
@@ -982,6 +1188,7 @@ def _with_facts(site: Site, level_id: str, element: Element, spots: list[Spot], 
     if Rule.TACTILE_PATH in rules and tactile is not None:
         from .clearance import spot_pieces
 
+        shapely.prepare(tactile)
         tx0, ty0, tx1, ty1 = tactile.bounds
         margin = TACTILE_MARGIN_M - 1e-6
         t_verdicts: list[Verdict] = []
@@ -1064,7 +1271,7 @@ def _spot(ctx: _Context, element: Element, local: shapely.Polygon, front: float,
         radius = element.turning_circle_m / 2.0
         turning = shapely.Point(frame.at((fp_lo + fp_hi) / 2.0, max(fp_front, dock_front) + radius)).buffer(radius, quad_segs=16)
     blocked = shapely.union_all([footprints, docks, clear])
-    corridor = _corridor_width(ctx, frame, blocked, (lo, hi), max(far, dock_front, fp_front), zone=ctx.shapes.get(zone))
+    corridor = _corridor_width(ctx, frame, blocked, (lo, hi), max(far, dock_front, fp_front), zone=ctx.shapes.get(zone), zone_padded=ctx.shapes_padded.get(zone))
     spot = Spot(element, ctx.level_id, zone, index, step, round(centre, 3), round(piece.line.length, 3), frame, tuple(objects), clear, turning, corridor, ())
     # no passage between the spot and the site's walls, pillars and objects closed into a pocket
     pocketed = bool(pinches(ctx, spot, None, PASSAGE_M))
@@ -1116,20 +1323,90 @@ def candidate_spots(
         if not names:
             continue
         ctx = _context(site, level_id, ignore)
+        spot_ctx = ctx
+        if zones is not None and len(names) < len(ctx.shapes):
+            import shapely
+
+            pad = 1.5 * CORRIDOR_CAP_M + 3.0
+            zone_geoms = [ctx.shapes[z] for z in names if z in ctx.shapes]
+            if zone_geoms:
+                zx0, zy0, zx1, zy1 = shapely.union_all(zone_geoms).bounds
+                spot_ctx = ctx.with_cropped_grid((zx0 - pad, zy0 - pad, zx1 + pad, zy1 + pad))
         peds = None if peds_zones is None else [ctx.shapes[name] for name in peds_zones if name in ctx.shapes]
         here: list[Spot] = []
         for zone in names:
-            for index, piece in enumerate(gen.wall_pieces(ctx.shapes[zone], ctx.wall_segments)):
+            for index, piece in enumerate(ctx.wall_pieces_for(zone)):
                 length = piece.line.length
                 if length + 1e-9 < span:
                     continue
                 count = math.floor((length - span) / step_m + 1e-9) + 1
                 first = span / 2.0 + (length - span - (count - 1) * step_m) / 2.0
-                here += [_spot(ctx, element, local, front, zone, index, piece, k, first + k * step_m, peds) for k in range(count)]
+                here += [_spot(spot_ctx, element, local, front, zone, index, piece, k, first + k * step_m, peds) for k in range(count)]
         out += _with_walkway(site, _with_clearance(site, _with_facts(site, level_id, element, here, facts), facts), facts)
     spots = tuple(out)
     _SPOTS[key] = spots
     return spots
+
+
+def recompute_spots_in_region(
+    site: Site,
+    element: str | Element,
+    base_spots: Sequence[Spot],
+    level_id: str,
+    affected_region: BaseGeometry,
+    *,
+    peds_zones: Sequence[str] | None = None,
+    step_m: float = STEP_M,
+    facts: SiteFacts | None = None,
+) -> list[Spot]:
+    """Recompute only the spots of `base_spots` on `level_id` whose `taken` footprint intersects `affected_region`,
+    preserving the exact spot ordering and untouched verdicts of `base_spots`."""
+    import shapely
+
+    from . import generate as gen
+
+    if not base_spots or affected_region.is_empty:
+        return list(base_spots)
+    shapely.prepare(affected_region)
+    wanted: dict[str, set[tuple[int, int]]] = {}
+    affected_taken: list[BaseGeometry] = []
+    for s in base_spots:
+        if s.level == level_id and affected_region.intersects(s.taken):
+            wanted.setdefault(s.zone, set()).add((s.piece, s.step))
+            affected_taken.append(s.taken)
+    if not wanted:
+        return list(base_spots)
+
+    element = element_named(element)
+    local = resolve_element(site, element)
+    front = gen.front_angle(site.root, element.model)
+    turned_dock = _turned(element.dock, -front)
+    span = _span(_turned(tuple(local.exterior.coords)[:-1], -front), turned_dock, element)
+    ignore = frozenset(f"obj:{name}" for name in element.members)
+    ctx = _context(site, level_id, ignore)
+    pad = 1.5 * CORRIDOR_CAP_M + 3.0
+    ax0, ay0, ax1, ay1 = shapely.union_all(affected_taken).bounds
+    spot_ctx = ctx.with_cropped_grid((ax0 - pad, ay0 - pad, ax1 + pad, ay1 + pad))
+    peds = None if peds_zones is None else [ctx.shapes[name] for name in peds_zones if name in ctx.shapes]
+    here: list[Spot] = []
+    for zone, idx_steps in wanted.items():
+        if zone not in ctx.shapes:
+            continue
+        wanted_pieces = {p_idx for p_idx, _ in idx_steps}
+        for index, piece in enumerate(ctx.wall_pieces_for(zone)):
+            if index not in wanted_pieces:
+                continue
+            length = piece.line.length
+            if length + 1e-9 < span:
+                continue
+            count = math.floor((length - span) / step_m + 1e-9) + 1
+            first = span / 2.0 + (length - span - (count - 1) * step_m) / 2.0
+            for k in range(count):
+                if (index, k) in idx_steps:
+                    here.append(_spot(spot_ctx, element, local, front, zone, index, piece, k, first + k * step_m, peds))
+    evaluated = _with_walkway(site, _with_clearance(site, _with_facts(site, level_id, element, here, facts), facts), facts)
+    by_key = {(s.level, s.zone, s.piece, s.step): s for s in evaluated}
+    return [by_key.get((s.level, s.zone, s.piece, s.step), s) for s in base_spots]
 
 
 def _turned(points: Sequence[Sequence[float]], angle: float) -> shapely.Polygon:
@@ -1162,8 +1439,15 @@ def pinches(ctx: _Context, spot: Spot, others: Mapping[str, shapely.Geometry] | 
     taken = spot.taken
     x0, y0, x1, y1 = taken.buffer(max(pinch_min_m, CORRIDOR_CAP_M) + JOIN_M).bounds
     named = {name: shapely.clip_by_rect(g, x0, y0, x1, y1) for name, g in (others or {}).items()}
-    parts = [shapely.clip_by_rect(ctx.walls, x0, y0, x1, y1), shapely.clip_by_rect(ctx.obstacle_union, x0, y0, x1, y1), *named.values()]
-    merged = shapely.union_all([p for p in parts if not p.is_empty]).buffer(JOIN_M / 2.0).buffer(-JOIN_M / 2.0)
+    if not named:
+        merged = _clip_tiled(ctx.pinch_base, ctx.pinch_tiles, ctx.pinch_tiles_tree, x0, y0, x1, y1)
+    else:
+        parts = [
+            _clip_tiled(ctx.walls, ctx.wall_tiles, ctx.wall_tiles_tree, x0, y0, x1, y1),
+            _clip_tiled(ctx.obstacle_union, ctx.obs_tiles, ctx.obs_tiles_tree, x0, y0, x1, y1),
+            *named.values(),
+        ]
+        merged = shapely.union_all([p for p in parts if not p.is_empty]).buffer(JOIN_M / 2.0).buffer(-JOIN_M / 2.0)
     components = [g for g in getattr(merged, "geoms", [merged]) if not g.is_empty and g.area > 0]
     lo, hi, back, _ = spot.frame.extent(taken)
     behind = spot.frame.rect(lo, hi, back - 2.0 * JOIN_M, back + JOIN_M)

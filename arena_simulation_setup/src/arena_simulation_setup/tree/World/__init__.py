@@ -13,6 +13,8 @@ from .model import (
     ZoneWalls,
     anchor_light,
     entity_lights,
+    is_door_static_shut,
+    static_shut_doors,
 )
 from .parse import WorldFormatError, parse_world
 from .view import WorldIdentifier, WorldView, point_scenario_assets, save_snapshot, world_assets
@@ -43,6 +45,8 @@ __all__ = [
     'ZoneWalls',
     'anchor_light',
     'entity_lights',
+    'is_door_static_shut',
     'parse_world',
+    'static_shut_doors',
     'write_world',
 ]
