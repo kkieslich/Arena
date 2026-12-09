@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import http.client
 import http.server
+import importlib.util
 import json
 import os
 import pathlib
@@ -44,7 +45,25 @@ LAUNCH_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:=")
 SSH_SPEC_RE = re.compile(r"^(?:(?P<name>[^=:\s]+)=)?(?P<host>\[[^\]]+\]|[^=:\s]+)(?::(?P<remote>\S+))?$")
 MAX_BODY_BYTES = 65536
 MAX_HEADER_BYTES = 131072
-PAGE = pathlib.Path(__file__).resolve().parents[2] / "arena_evaluation" / "arena_evaluation" / "arena_evaluation" / "benchmark" / "dashboard.html"
+
+
+def _default_page(repo_root: pathlib.Path | None = None) -> pathlib.Path:
+    root = repo_root if repo_root is not None else pathlib.Path(__file__).resolve().parents[2]
+    repo_page = root / "arena_evaluation" / "arena_evaluation" / "arena_evaluation" / "benchmark" / "dashboard.html"
+    if repo_page.is_file():
+        return repo_page
+    for entry in sys.path:
+        if entry and (candidate := pathlib.Path(entry) / "arena_evaluation" / "benchmark" / "dashboard.html").is_file():
+            return candidate.resolve()
+    with contextlib.suppress(ImportError, ValueError):
+        parent = importlib.util.find_spec("arena_evaluation")
+        if parent is not None and parent.origin and (spec := importlib.util.find_spec("arena_evaluation.benchmark")) is not None and spec.origin:
+            if (installed := pathlib.Path(spec.origin).resolve().with_name("dashboard.html")).is_file():
+                return installed
+    return repo_page
+
+
+PAGE = _default_page()
 PLACEHOLDER_RE = re.compile(r"[\w=.:@/-]*<\w+>[\w=.:@/-]*|\[[^\]]*\]")
 HUB_META = b'<meta name="arena-hub" content="1">'
 ENGINES = ("auto", "docker", "podman")

@@ -932,3 +932,23 @@ def test_streaming_proxy_preserves_range_206_wasm_rerun_viewer_html_grpc_web_tra
         state.close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_default_page_falls_back_to_importable_arena_evaluation_package(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty_repo = tmp_path / "standalone_repo"
+    empty_repo.mkdir()
+    site_pkgs = tmp_path / "site_pkgs"
+    bench_pkg = site_pkgs / "arena_evaluation" / "benchmark"
+    bench_pkg.mkdir(parents=True)
+    (site_pkgs / "arena_evaluation" / "__init__.py").write_text("")
+    (bench_pkg / "__init__.py").write_text("")
+    installed_html = bench_pkg / "dashboard.html"
+    installed_html.write_text("<html><head><title>installed</title></head></html>")
+
+    monkeypatch.syspath_prepend(str(site_pkgs))
+    assert web._default_page(empty_repo) == installed_html.resolve()
+
+    repo_html = empty_repo / "arena_evaluation" / "arena_evaluation" / "arena_evaluation" / "benchmark" / "dashboard.html"
+    repo_html.parent.mkdir(parents=True)
+    repo_html.write_text("<html><head><title>repo</title></head></html>")
+    assert web._default_page(empty_repo) == repo_html
