@@ -496,6 +496,7 @@ class EnvironmentManager(NodeInterface):
             for fid, level in _world.levels.items()
             if _match_level_id(fid)
         )
+        self._simulator._planar_levels = {str(fid): level for fid, level in _world.levels.items() if _match_level_id(fid)}
         self._human_simulator.spawn_stairs(stairs)
         statics = tuple(self._on_footing(self._realizer.realize(s, fid)) for fid, level in _world.levels.items() if _match_level_id(fid) for s in level.all_static_entities)
         if self._skip_obstacles:
@@ -837,6 +838,7 @@ class EnvironmentManager(NodeInterface):
         await self._human_simulator.remove_obstacles(purge=purge)
         await self._remove_episode_lights(list(self._episode_lights))
         if purge >= ObstacleLayer.WORLD:
+            self._simulator._planar_levels = {}
             self._world_objects = {}
             self._world_object_polygons = {}
             self._taken_over = set()

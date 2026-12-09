@@ -48,6 +48,7 @@ from .planar import drive_model
 if typing.TYPE_CHECKING:
     import shapely
     from arena_robots.caps import RobotCaps
+    from arena_simulation_setup.tree.World import Level
     from rclpy.impl.rcutils_logger import RcutilsLogger
 
 SERVER = '/flatsim'
@@ -57,6 +58,7 @@ SERVICE_QOS = rclpy.qos.QoSProfile(depth=100)
 _EPS = 1e-6
 _PED_HEIGHT = 1.8
 _OBSTACLE_HEIGHT = 1.0
+_FLOOR_REBASE_MARGIN = 0.10
 _TOPIC_QUEUE = 100
 _SERVER_TIMEOUT = 30.0
 _SHUTDOWN_TIMEOUT = 2.0
@@ -216,6 +218,7 @@ class FlatsimSimulator(BaseSim):
         self._wall_names: list[str] = []
         self._floor_names: list[str] = []
         self._box_sizes: dict[str, tuple[float, float, float]] = {}
+        self._box_z_offsets: dict[str, float] = {}
 
     def _name(self, name: str) -> str:
         """The world-wide name of an entity of this env."""
@@ -351,7 +354,7 @@ class FlatsimSimulator(BaseSim):
                 base_frame=caps.body.base_frame,
                 x=position.x,
                 y=position.y,
-                z=position.z,
+                z=self._rebase_planar_robot_z(position.x, position.y, position.z),
                 yaw=robot.pose.orientation.to_yaw(),
                 footprint=body_ring(caps, robot.name, self._logger),
                 radius=robot_footprint_radius(caps),
@@ -380,7 +383,8 @@ class FlatsimSimulator(BaseSim):
     async def set_robot_pose(self, sim_path: str, pose: Pose) -> bool:
         if sim_path not in self._robots:
             return False
-        request = SetRobotPose.Request(name=self._name(sim_path), x=pose.position.x, y=pose.position.y, z=pose.position.z, yaw=pose.orientation.to_yaw())
+        rebased_z = self._rebase_planar_robot_z(pose.position.x, pose.position.y, pose.position.z)
+        request = SetRobotPose.Request(name=self._name(sim_path), x=pose.position.x, y=pose.position.y, z=rebased_z, yaw=pose.orientation.to_yaw())
         return _answer(await self._set_robot_pose.call_timeout(request)).success
 
     async def robot_move(self, robots: Sequence[Robot]) -> Sequence[bool]:
@@ -389,6 +393,75 @@ class FlatsimSimulator(BaseSim):
     async def robot_delete(self, robots: Sequence[Robot]) -> Sequence[bool]:
         return await asyncio.gather(*(self._release(robot.sim_path) for robot in robots))
 
+    def _planar_floor_z_at_point(self, sim_x: float, sim_y: float, *, level_hint: str = '', placement_zone: str = '') -> float:
+        levels: dict[str, Level] = getattr(self, '_planar_levels', None) or {}
+        wm = getattr(getattr(self, '_NodeInterface__node', None), '_world_manager', None)
+        if not levels and wm is not None:
+            world = getattr(wm, 'world', None)
+            levels = {str(k): v for k, v in (getattr(world, 'levels', None) or {}).items()}
+        if not levels:
+            return 0.0
+
+        realizer = getattr(self, '_realizer', None)
+        cfg = realizer.get_config() if realizer is not None and callable(getattr(realizer, 'get_config', None)) else None
+        abs_x = sim_x - (float(cfg.x) if cfg is not None else 0.0)
+        abs_y = sim_y - (float(cfg.y) if cfg is not None else 0.0)
+
+        resolved_id = ''
+        if not placement_zone and level_hint and str(level_hint) in levels:
+            resolved_id = str(level_hint)
+        if not resolved_id and wm is not None and callable(getattr(wm, 'level_of_point', None)):
+            resolved_id = str(wm.level_of_point(abs_x, abs_y))
+        if not resolved_id and len(levels) > 1:
+            origins_map: dict[str, tuple[float, float]] = dict(getattr(realizer, '_level_origins', None) or {})
+            for lid, cand_lvl in levels.items():
+                ox, oy = origins_map.get(lid, (0.0, 0.0))
+                corners = [c for z in cand_lvl.zones for c in z.polygon]
+                if corners:
+                    xs = [c.x + ox for c in corners]
+                    ys = [c.y + oy for c in corners]
+                    if min(xs) <= abs_x <= max(xs) and min(ys) <= abs_y <= max(ys):
+                        resolved_id = lid
+                        break
+        if not resolved_id and realizer is not None and callable(getattr(realizer, 'placement_level', None)):
+            resolved_id = str(realizer.placement_level(placement_zone, level_hint, next(iter(levels)) if len(levels) == 1 else ''))
+        if not resolved_id and len(levels) == 1:
+            resolved_id = next(iter(levels))
+
+        level = levels.get(resolved_id)
+        if level is None:
+            return 0.0
+
+        ox, oy = 0.0, 0.0
+        rel_origins: dict[str, tuple[float, float]] = dict(getattr(realizer, '_level_origins', None) or {})
+        if resolved_id in rel_origins:
+            ox, oy = rel_origins[resolved_id]
+        elif wm is not None:
+            wm_origins = getattr(getattr(wm, '_map', None), 'level_origins', None) or {}
+            if resolved_id in wm_origins:
+                ox, oy = wm_origins[resolved_id]
+        return float(level.floor_z_at(abs_x - ox, abs_y - oy))
+
+    @staticmethod
+    def _rebase_planar_span(span: Extent, floor_z: float, *, preserve_2d_zero_base: bool = False) -> Extent:
+        if floor_z == 0.0:
+            return span
+        if floor_z < 0.0 and preserve_2d_zero_base and abs(span[0]) < _EPS and span[1] >= 0.5:
+            return span
+        if floor_z > 0.0 and -_FLOOR_REBASE_MARGIN <= span[0] < floor_z - _FLOOR_REBASE_MARGIN:
+            return span
+        return (span[0] - floor_z, span[1] - floor_z)
+
+    def _rebase_planar_robot_z(self, sim_x: float, sim_y: float, z: float) -> float:
+        floor_z = self._planar_floor_z_at_point(sim_x, sim_y)
+        if abs(floor_z) > _FLOOR_REBASE_MARGIN and abs(z - floor_z) <= 0.5 and abs(z - floor_z) < abs(z):
+            return z - floor_z
+        return z
+
+    def _planar_floor_z(self, obstacle: Obstacle) -> float:
+        pos = obstacle.pose.position
+        return self._planar_floor_z_at_point(pos.x, pos.y, level_hint=obstacle.level, placement_zone=obstacle.placement_zone)
+
     async def _obstacle_outline(self, key: str, obstacle: Obstacle) -> Outline | None:
         poly = await obstacle.footprint()
         if poly is None:
@@ -396,6 +469,7 @@ class FlatsimSimulator(BaseSim):
             return None
         z = obstacle.pose.position.z
         span = await obstacle.span() or (z, z + _OBSTACLE_HEIGHT)
+        span = self._rebase_planar_span(span, self._planar_floor_z(obstacle))
         return _outline(key, [_ring(poly.exterior), *map(_ring, poly.interiors)], span)
 
     async def _send_outlines(self, outlines: Sequence[Outline]) -> bool:
@@ -484,7 +558,11 @@ class FlatsimSimulator(BaseSim):
         for wall_segments, wall_obstacles in await asyncio.gather(*(wall.assets() for wall in walls)):
             for segment in wall_segments:
                 name = self._name(self._realizer.realize(f'wall_{next(self._wall_counter)}'))
-                outlines.append(_outline(name, [_segment_ring(segment)], (min(segment.start.z, segment.end.z), max(segment.start.z, segment.end.z) + segment.height)))
+                raw_span = (min(segment.start.z, segment.end.z), max(segment.start.z, segment.end.z) + segment.height)
+                mid_x = 0.5 * (segment.start.x + segment.end.x)
+                mid_y = 0.5 * (segment.start.y + segment.end.y)
+                span = self._rebase_planar_span(raw_span, self._planar_floor_z_at_point(mid_x, mid_y), preserve_2d_zero_base=True)
+                outlines.append(_outline(name, [_segment_ring(segment)], span))
             for obstacle in wall_obstacles:
                 embedded.append((self._name(self._realizer.realize(f'obstacle_{next(self._wall_counter)}')), obstacle))
 
@@ -512,20 +590,34 @@ class FlatsimSimulator(BaseSim):
         await self._remove(names)
         return True
 
+    def _planar_box_extent(self, pose: Pose, height: float) -> Extent:
+        floor_z = self._planar_floor_z_at_point(pose.position.x, pose.position.y)
+        return self._rebase_planar_span(_box_extent(pose, height), floor_z, preserve_2d_zero_base=True)
+
     async def spawn_box(self, name: str, size: tuple[float, float, float], pose: Pose, material: MaterialIdentifier | None = None, *, velocity: tuple[float, float, float] | None = None, comb: bool = False) -> bool:
         del material, velocity, comb
-        z_min, z_max = _box_extent(pose, size[2])
+        raw_min, _ = _box_extent(pose, size[2])
+        z_min, z_max = self._planar_box_extent(pose, size[2])
         box = Box(name=self._name(name), size_x=size[0], size_y=size[1], x=pose.position.x, y=pose.position.y, yaw=pose.orientation.to_yaw(), z_min=z_min, z_max=z_max)
         response = _answer(await self._spawn_boxes.call_timeout(SpawnBoxes.Request(boxes=[box])))
         if response.success:
             self._box_sizes[name] = size
+            getattr(self, '_box_z_offsets', {}).setdefault(name, 0.0)
+            if hasattr(self, '_box_z_offsets'):
+                self._box_z_offsets[name] = z_min - raw_min
         return response.success
 
     def _box_pose(self, name: str, pose: Pose) -> EntityPose | None:
         size = self._box_sizes.get(name)
         if size is None:
             return None
-        z_min, z_max = _box_extent(pose, size[2])
+        z_offsets = getattr(self, '_box_z_offsets', None)
+        if isinstance(z_offsets, dict) and name in z_offsets:
+            raw_min, raw_max = _box_extent(pose, size[2])
+            shift = z_offsets[name]
+            z_min, z_max = raw_min + shift, raw_max + shift
+        else:
+            z_min, z_max = self._planar_box_extent(pose, size[2])
         return EntityPose(name=self._name(name), x=pose.position.x, y=pose.position.y, yaw=pose.orientation.to_yaw(), z_min=z_min, z_max=z_max)
 
     async def move_box(self, name: str, pose: Pose) -> bool:
@@ -547,6 +639,8 @@ class FlatsimSimulator(BaseSim):
 
     async def delete_box(self, name: str) -> bool:
         self._box_sizes.pop(name, None)
+        if hasattr(self, '_box_z_offsets'):
+            self._box_z_offsets.pop(name, None)
         return all(await self._remove([self._name(name)]))
 
     async def _leave_world(self) -> None:
@@ -566,3 +660,5 @@ class FlatsimSimulator(BaseSim):
         self._wall_names.clear()
         self._floor_names.clear()
         self._box_sizes.clear()
+        if hasattr(self, '_box_z_offsets'):
+            self._box_z_offsets.clear()

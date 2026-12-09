@@ -114,9 +114,10 @@ def route_phases(
     climbs: Collection[str] = (),
     walks: Collection[str] = (),
     unavailable: Collection[str] = (),
+    start_level: str = "",
 ) -> list[TaskPhase]:
     """Insert elevator rides and crossings of the stair kinds in `climbs` for a robot disc of `robot_radius` before GoTo phases in the abstract frame: explicit `via` hops, then the fewest-hop route to the goal level. Stair kinds in `walks` route without phases, the robot's planner crosses them."""
-    current_level = world_manager.level_of_point(start.x, start.y) if start is not None else ""
+    current_level = (world_manager.level_of_point(start.x, start.y) if start is not None else "") or start_level
     walked = frozenset(walks)
     climbed = frozenset(climbs) | walked
     blocked = frozenset(unavailable)

@@ -12,32 +12,72 @@ import PIL.ImageDraw
 import yaml
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
 
     import shapely
-    from arena_simulation_setup.shared import Door
+    from arena_simulation_setup.shared import Door, Elevator
 
     from arena_runtime.sim._semantics import SemanticEntitySnapshot
 
 _PASSABLE_STATES = frozenset({'open', 'opening'})
-_GATE_FIELDS = frozenset({'locked', 'blocked'})
+_GATE_FIELDS = frozenset({'locked', 'blocked', 'gate'})
 
 
-def gate_config(door: Door) -> tuple[bool, frozenset[str], bool]:
-    """(has gate, authorized agent names, initial locked) from a door's `semantics:` list."""
+def gate_config(door: Door | Elevator) -> tuple[bool, frozenset[str], bool]:
+    """(has gate, authorized agent names, initial locked) from an entity's `semantics:` list, defaulting initial_locked=True like GateSemantics.attach."""
     is_gate = False
     authorized: set[str] = set()
-    locked = False
+    explicit_locked: bool | None = None
     for cfg in door.semantics:
         if cfg.name not in _GATE_FIELDS:
             continue
         is_gate = True
         authorized.update(str(a) for a in cfg.params.get('authorized', []) or [])
         if cfg.name == 'locked' and cfg.value is not None:
-            locked = bool(cfg.value)
-        elif 'locked' in cfg.params:
-            locked = bool(cfg.params['locked'])
+            explicit_locked = bool(cfg.value)
+        elif 'locked' in cfg.params and cfg.params['locked'] is not None:
+            explicit_locked = bool(cfg.params['locked'])
+    locked = (explicit_locked if explicit_locked is not None else True) if is_gate else False
     return is_gate, frozenset(authorized), locked
+
+
+def gate_unlock_regime(entity: Door | Elevator) -> str | None:
+    """The `unlock_on` regime configured on `entity`'s gate semantics, or None."""
+    for cfg in entity.semantics:
+        if cfg.name in _GATE_FIELDS:
+            unlock_on = cfg.params.get('unlock_on')
+            if unlock_on:
+                return str(unlock_on)
+    return None
+
+
+def gate_locked_for_agents(
+    entity: Door | Elevator,
+    realized_name: str,
+    agents: Sequence[str],
+    *,
+    semantics: object = None,
+    semantic_value: Callable[[str, str], object] | None = None,
+    active_regimes: Collection[str] = (),
+) -> bool:
+    """Single-source-of-truth check whether `entity`'s gate currently locks out `agents`."""
+    gate_fn = getattr(semantics, 'gate_locked_for', None)
+    if callable(gate_fn) and realized_name:
+        live = gate_fn(realized_name, agents)
+        if isinstance(live, bool):
+            return live
+    is_gate, authorized, initial_locked = gate_config(entity)
+    if not is_gate or authorized_match(agents, authorized):
+        return False
+    unlock_on = gate_unlock_regime(entity)
+    if unlock_on:
+        regime_fn = getattr(semantics, 'regime', None)
+        if (callable(regime_fn) and bool(regime_fn(unlock_on))) or unlock_on in active_regimes:
+            return False
+    live_locked = semantic_value(entity.name, 'locked') if callable(semantic_value) else None
+    if live_locked is not None:
+        return live_locked is True or str(live_locked).lower() == 'true'
+    return initial_locked
 
 
 def authorized_match(agents: Iterable[str], authorized: frozenset[str]) -> bool:

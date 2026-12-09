@@ -57,7 +57,8 @@ private:
     const std::string & env_map_frame,
     const std::string & flow_topic,
     double manual_off_x,
-    double manual_off_y) const;
+    double manual_off_y,
+    bool * tf_pending_out = nullptr) const;
   rcl_interfaces::msg::SetParametersResult dynamicParametersCallback(
     std::vector<rclcpp::Parameter> parameters);
 

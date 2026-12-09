@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
 from dataclasses import dataclass
@@ -270,7 +271,7 @@ def encode_flow_grid_message(bundle: FlowBundle) -> Float32MultiArray:
         parts.append(mask)
     payload = np.concatenate(parts)
     msg = Float32MultiArray()
-    msg.data = payload.tolist()
+    msg.data = array.array("f", np.ascontiguousarray(payload, dtype=np.float32).tobytes())
     return msg
 
 

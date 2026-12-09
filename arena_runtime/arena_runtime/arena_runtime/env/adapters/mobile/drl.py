@@ -95,7 +95,12 @@ class DrlAdapter(MobileAdapter):
         self._depends_global_plan: bool = bool(depends.get("global_plan", False))
         self._controls_orientation: bool = bool(manifest_dict.get("controls_orientation", True))
         self._signals: frozenset[str] = frozenset(str(s) for s in manifest_dict.get("signals") or ())
-        self._global_planner: str = str(bringup_kwargs.get("global_planner", "nav2/navfn"))
+        raw_gp = str(bringup_kwargs.get("global_planner", "nav2/navfn"))
+        if raw_gp == "cflow":
+            raw_gp = "cflow/directional"
+        elif raw_gp == "cflow_isotropic":
+            raw_gp = "cflow/isotropic"
+        self._global_planner: str = raw_gp
 
         self._handler_metadata: dict = {}
         if self._needs_global_plan():

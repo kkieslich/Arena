@@ -517,3 +517,75 @@ TEST(CFlowBranchHysteresis, InitialSwitchMidCorridorStabilityAndOnlineBayesianFl
   EXPECT_FALSE(mid_rerouted.kept_previous_branch);
   EXPECT_GT(countNorthSouth(mid_rerouted).second, 0);
 }
+
+TEST(CFlowBranchHysteresis, MaxMarginCapsRelativeHysteresisOnLongRoutes)
+{
+  // Build a wide 500x50 symmetric loop (50 m long at 0.1 m/cell) so continuation cost exceeds 50 m-eq
+  // (where uncapped 10% relative margin > 5.0 m-eq would suppress a 4.0 m-eq branch improvement).
+  const int W = 500;
+  const int H = 50;
+  std::vector<unsigned char> cmap(static_cast<std::size_t>(W * H), 0);
+  // Central obstacle island separating North (y > 25) and South (y < 25) corridors across x in [30, 470)
+  for (int r = 18; r < 32; ++r) {
+    for (int c = 30; c < 470; ++c) {
+      cmap[static_cast<std::size_t>(r * W + c)] = 254;
+    }
+  }
+  const double res = 0.1;
+
+  FlowParams params{};
+  params.alpha_standing = 5.0;
+  params.enable_branch_hysteresis = true;
+  params.branch_separation_m = 1.0;
+  params.corridor_tube_radius_m = 0.8;
+  params.hysteresis_abs_margin = 0.75;
+  params.hysteresis_rel_margin = 0.10;
+  params.hysteresis_max_margin = 3.0;
+  params.hysteresis_uturn_margin = 1.0;
+
+  FlowGrid p_south_congested;
+  p_south_congested.resolution = res;
+  p_south_congested.ny = H;
+  p_south_congested.nx = W;
+  p_south_congested.pb.assign(static_cast<std::size_t>(H * W * kTotalBins), 0.0);
+  for (int r = 0; r < 18; ++r) {
+    for (int c = 60; c < 180; ++c) {
+      p_south_congested.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + kStandingBin)] = 0.60;
+    }
+  }
+
+  // Initial route from (15, 25) -> (485, 25) takes North corridor (~50 m-eq total cost).
+  const std::vector<std::pair<int, int>> no_prev;
+  const auto init_north = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 15, 25, 485, 25, &p_south_congested, params, no_prev);
+  ASSERT_TRUE(init_north.success);
+  EXPECT_GT(init_north.total_cost, 45.0);
+
+  // Before entering the split (at x=20, y=25, forward fork into South with zero U-turn penalty),
+  // North develops ~4.2 m-eq standing queue (> max_margin=3.0, but < uncapped 0.10 * 50 = 5.0!).
+  FlowGrid p_north_moderate;
+  p_north_moderate.resolution = res;
+  p_north_moderate.ny = H;
+  p_north_moderate.nx = W;
+  p_north_moderate.pb.assign(static_cast<std::size_t>(H * W * kTotalBins), 0.0);
+  for (int r = 32; r < 50; ++r) {
+    for (int c = 60; c < 145; ++c) {
+      p_north_moderate.pb[static_cast<std::size_t>((r * W + c) * kTotalBins + kStandingBin)] = 0.10;
+    }
+  }
+
+  // With hysteresis_max_margin = 3.0, planner switches cleanly to South!
+  const auto capped = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 20, 25, 485, 25, &p_north_moderate, params, init_north.cells);
+  ASSERT_TRUE(capped.success);
+  EXPECT_FALSE(capped.kept_previous_branch);
+
+  // Without the cap (hysteresis_max_margin = 100.0), relative margin ~5.2 m-eq suppresses the switch.
+  FlowParams uncapped_params = params;
+  uncapped_params.hysteresis_max_margin = 100.0;
+  const auto uncapped = arena_cflow_planner::planOnCostmapWithHysteresis(
+    cmap.data(), W, H, res, 0.0, 0.0, 20, 25, 485, 25, &p_north_moderate, uncapped_params, init_north.cells);
+  ASSERT_TRUE(uncapped.success);
+  EXPECT_TRUE(uncapped.kept_previous_branch);
+}
+

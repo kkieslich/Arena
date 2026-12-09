@@ -205,7 +205,15 @@ class WorldManagerROS(MapServerHandler, WorldManager):
         t.transform.translation.y = ref_y
         t.transform.translation.z = 0.0
         t.transform.rotation.w = 1.0
-        self.node._static_tf_broadcaster.sendTransform(t)
+        broadcaster = self.node._static_tf_broadcaster
+        child_ids = getattr(broadcaster, '_child_frame_ids', None)
+        if isinstance(child_ids, set):
+            child_ids.discard(t.child_frame_id)
+        net_msg = getattr(broadcaster, 'net_message', None)
+        transforms = getattr(net_msg, 'transforms', None)
+        if isinstance(transforms, list):
+            transforms[:] = [existing for existing in transforms if existing.child_frame_id != t.child_frame_id]
+        broadcaster.sendTransform(t)
 
     async def _render_world_map(
         self,

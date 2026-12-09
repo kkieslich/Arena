@@ -627,6 +627,10 @@ class RobotManager(TickInFlight, NodeInterface):
         await self._clear_on_cabin_open()
         if state is None:
             return self._runner.step(sample, zones, None, (None, None))
+        if await self._reroute_on_connector_outage(sample):
+            state = self._runner.active_state
+            if state is None:
+                return Transition()
         if not state.dispatched:
             await self._dispatch(state.index)
             state = self._runner.active_state
@@ -789,6 +793,241 @@ class RobotManager(TickInFlight, NodeInterface):
             facing = math.atan2(origin.y - position.y, origin.x - position.x)
         return attrs.evolve(phase, pose=Pose(position=position, orientation=Orientation.from_yaw(facing)))
 
+    def _active_schedule_regimes(self) -> set[str]:
+        world_manager = getattr(self.node, "_world_manager", None)
+        semantic_value: typing.Any = getattr(self.node, "_semantic_value", None)
+        regimes: set[str] = set()
+        if world_manager is None or not callable(semantic_value):
+            return regimes
+        for sched in getattr(world_manager.world, "schedules", ()) or ():
+            if str(semantic_value(sched.name, "active") or "").lower() == "true":
+                for cfg in getattr(sched, "semantics", ()) or ():
+                    regime = cfg.params.get("regime")
+                    if regime:
+                        regimes.add(str(regime))
+        return regimes
+
+    def _is_elevator_recalled_or_oos(self, elevator_name: str, *, active_regimes: set[str] | None = None) -> bool:
+        world_manager = getattr(self.node, "_world_manager", None)
+        if world_manager is None:
+            return False
+        semantic_value: typing.Any = getattr(self.node, "_semantic_value", None)
+        simulator: typing.Any = getattr(self.node, "_simulator", None)
+        semantics: typing.Any = getattr(simulator, "_semantics", None)
+        regimes = active_regimes if active_regimes is not None else self._active_schedule_regimes()
+        env_mgr: typing.Any = getattr(self, "_environment_manager", None)
+        realizer: typing.Any = getattr(env_mgr, "_realizer", None)
+
+        for level_id, level in world_manager.world.levels.items():
+            for elevator in level.all_elevators:
+                if elevator.name != elevator_name:
+                    continue
+                if not elevator.accept_outside_calls:
+                    return True
+                recall_regime = getattr(elevator, "recall_on", None)
+                if recall_regime:
+                    if semantics is not None and callable(getattr(semantics, "regime", None)) and bool(semantics.regime(recall_regime)):
+                        return True
+                    if recall_regime in regimes:
+                        return True
+                    if semantics is not None and callable(getattr(semantics, "elevator_recalled", None)) and realizer is not None and callable(getattr(realizer, "prefix", None)):
+                        now_s = self.node.sim_time.to_seconds() if hasattr(self.node, "sim_time") else 0.0
+                        if bool(semantics.elevator_recalled(str(realizer.prefix(elevator.name, str(level_id))), now_s)):
+                            return True
+                if callable(semantic_value) and str(semantic_value(elevator.name, "out_of_service") or "").lower() == "true":
+                    return True
+        return False
+
+    def _unavailable_connectors(self) -> set[str]:
+        """Authored names of elevators and escalators currently out of service for this robot (no outside calls, recalled regime, unauthorized locked gate, or stopped belt)."""
+        from arena_runtime.env.world_manager import mechanism_map
+
+        world_manager = getattr(self.node, "_world_manager", None)
+        if world_manager is None:
+            return set()
+        unavailable: set[str] = set()
+        sim_path = getattr(getattr(self, "_robot", None), "sim_path", "") or ""
+        agents = (self.name, sim_path) if sim_path else (self.name,)
+        semantic_value: typing.Any = getattr(self.node, "_semantic_value", None)
+        simulator: typing.Any = getattr(self.node, "_simulator", None)
+        semantics: typing.Any = getattr(simulator, "_semantics", None)
+        env_mgr: typing.Any = getattr(self, "_environment_manager", None)
+        realizer: typing.Any = getattr(env_mgr, "_realizer", None)
+        active_schedule_regimes = self._active_schedule_regimes()
+
+        for level_id, level in world_manager.world.levels.items():
+            for elevator in level.all_elevators:
+                if self._is_elevator_recalled_or_oos(elevator.name, active_regimes=active_schedule_regimes):
+                    unavailable.add(elevator.name)
+                    continue
+                realized_name = str(realizer.prefix(elevator.name, str(level_id))) if realizer is not None and callable(getattr(realizer, "prefix", None)) else ""
+                if mechanism_map.gate_locked_for_agents(
+                    elevator,
+                    realized_name,
+                    agents,
+                    semantics=semantics,
+                    semantic_value=semantic_value if callable(semantic_value) else None,
+                    active_regimes=active_schedule_regimes,
+                ):
+                    unavailable.add(elevator.name)
+            for stair in level.stairs:
+                if stair.kind == "escalator":
+                    authored_running = stair.speed > 0.0
+                    for cfg in getattr(stair, "semantics", ()):
+                        if cfg.name == "running" and cfg.value is not None:
+                            authored_running = bool(cfg.value)
+                    live_running = semantic_value(stair.name, "running") if callable(semantic_value) else None
+                    running = (live_running is True or str(live_running).lower() == "true") if live_running is not None else authored_running
+                    if not running:
+                        unavailable.add(stair.name)
+        return unavailable
+
+    @staticmethod
+    def _connector_board_level(world_manager: object, connector_name: str) -> str:
+        world = getattr(world_manager, "world", None)
+        for level_id, level in (getattr(world, "levels", None) or {}).items():
+            if any(e.name == connector_name for e in level.all_elevators):
+                return str(level_id)
+            if any(st.name == connector_name or st.to == connector_name for st in level.stairs):
+                return str(level_id)
+        return ""
+
+    async def _reroute_on_connector_outage(self, sample: Sample) -> bool:
+        """Abort an active elevator/escalator approach or pre-departure wait when the targeted connector goes out of service, replanning via an operational connector."""
+        from arena_simulation_setup.shared.judge import PhaseMonitor
+
+        from arena_runtime.env.request import ElevatorLegPhase, ElevatorRidePhase, GoToPhase, StairsLegPhase, StairsRidePhase, TaskKind
+        from arena_runtime.env.robot_manager.elevator_routing import parse_via, route_phases
+
+        state = self._runner.active_state
+        if state is None:
+            return False
+
+        semantic_value: typing.Any = getattr(self.node, "_semantic_value", None)
+        target_connector: str | None = None
+        active_ride: ElevatorRidePhase | None = None
+        if isinstance(state.phase, ElevatorLegPhase):
+            nxt_idx = state.index + 1
+            if nxt_idx < len(self._runner.phases) and self._runner.phases[nxt_idx].outcome == "pending":
+                nxt_phase = self._runner.phases[nxt_idx].phase
+                if isinstance(nxt_phase, ElevatorRidePhase):
+                    target_connector = nxt_phase.target
+        elif isinstance(state.phase, ElevatorRidePhase):
+            target = state.phase.target
+            if not target:
+                return False
+            in_transit = callable(semantic_value) and str(semantic_value(target, "in_transit") or "").lower() == "true"
+            if in_transit:
+                return False
+            boarded = bool(state.monitor.held or state.monitor.arrived_at is not None)
+            if boarded:
+                if not self._is_elevator_recalled_or_oos(target):
+                    return False
+                departing = callable(semantic_value) and str(semantic_value(target, "departing") or "false").lower() == "true"
+                raw_door = semantic_value(target, "cabin_door") if callable(semantic_value) else None
+                if departing or str(raw_door or "").lower() not in ("open", "opening"):
+                    return False
+            target_connector = target
+            active_ride = state.phase
+        elif isinstance(state.phase, StairsLegPhase):
+            nxt_idx = state.index + 1
+            if nxt_idx < len(self._runner.phases) and self._runner.phases[nxt_idx].outcome == "pending":
+                nxt_phase = self._runner.phases[nxt_idx].phase
+                if isinstance(nxt_phase, StairsRidePhase):
+                    target_connector = nxt_phase.target
+
+        if not target_connector:
+            return False
+        unavailable = self._unavailable_connectors()
+        if target_connector not in unavailable:
+            return False
+
+        loop_run = state.loop
+        remaining_goals = [s.phase for s in self._runner.phases[state.index :] if s.outcome == "pending" and s.loop is loop_run and not isinstance(s.phase, (ElevatorLegPhase, ElevatorRidePhase, StairsLegPhase, StairsRidePhase))]
+        if not remaining_goals:
+            return False
+
+        observed = self.pose
+        if observed is not None:
+            here_pos = self._environment_manager.ezilear(observed).position
+        elif self.name in sample.robots:
+            rx, ry = sample.robots[self.name][:2]
+            here_pos = Position(float(rx), float(ry), 0.0)
+        else:
+            here_pos = self._start_pos.position
+
+        world_manager = self.node._world_manager
+        board_level = self._connector_board_level(world_manager, target_connector)
+        current_level = world_manager.level_of_point(here_pos.x, here_pos.y) or board_level
+
+        first_goal = next((g for g in remaining_goals if isinstance(g, GoToPhase) and g.pose is not None), None)
+        first_goal_level = ""
+        if first_goal is not None and first_goal.pose is not None:
+            if first_goal.via:
+                via_pos = world_manager.via_position(parse_via(first_goal.via[0])[0])
+                if via_pos is not None:
+                    first_goal_level = world_manager.level_of_point(via_pos.x, via_pos.y)
+            if not first_goal_level:
+                first_goal_level = world_manager.level_of_point(first_goal.pose.position.x, first_goal.pose.position.y)
+
+        if current_level and first_goal_level and first_goal_level != current_level:
+            if not world_manager.level_hops(current_level, first_goal_level, self._climbs, unavailable=unavailable):
+                return False
+
+        mobile = self._adapters.get(TaskKind.GOTO_POSE)
+        walks = self._climbs if mobile is not None and mobile.routes_levels else frozenset()
+        new_routed = route_phases(
+            remaining_goals,
+            here_pos,
+            world_manager,
+            robot_radius=self.radius,
+            goal_tolerance=float(self.node.conf.Robot.GOAL_TOLERANCE_RADIUS.value),
+            climbs=self._climbs - walks,
+            walks=walks,
+            unavailable=unavailable,
+            start_level=current_level,
+        )
+        new_rides = [p for p in new_routed if isinstance(p, (ElevatorRidePhase, StairsRidePhase))]
+        if any(r.target in unavailable for r in new_rides):
+            return False
+        first_new_ride = new_rides[0] if new_rides else None
+        if current_level and first_goal_level and first_goal_level != current_level and not (mobile is not None and mobile.routes_levels) and first_new_ride is None:
+            return False
+
+        if active_ride is not None:
+            self._set_elevator_target(active_ride, release=True)
+        if self._publish_goal_task is not None:
+            self._publish_goal_task.cancel()
+            self._publish_goal_task = None
+        if mobile is not None and state.dispatched:
+            await mobile.cancel_and_wait((TaskKind.GOTO_POSE,))
+
+        for pending_state in self._runner.phases[state.index :]:
+            if pending_state.outcome == "pending" and pending_state.loop is loop_run:
+                pending_state.outcome = "dropped"
+
+        first_idx = len(self._runner.phases)
+        replacement_phases = [self._with_defaults(p) for p in new_routed]
+        new_states = [
+            PhaseState(
+                index=first_idx + offset,
+                phase=phase,
+                monitor=PhaseMonitor(phase, self._runner.robot),
+                loop=loop_run,
+                slot=offset,
+                request=state.request,
+                task=state.task,
+            )
+            for offset, phase in enumerate(replacement_phases)
+        ]
+        self._runner.phases.extend(new_states)
+        self._runner.active = first_idx if new_states else None
+        self._runner.changed = True
+        self._phase_failure = None
+        self.node.on_task_submitted(self)
+        self._logger.info(f"robot {self.name!r}: connector {target_connector!r} out of service; rerouted via {first_new_ride.target if first_new_ride is not None else 'direct'}")
+        return True
+
     async def submit_task(self, request: TaskRequest, start: Pose | None = None, pedestrians: Iterable[str] = ()) -> None:
         """Resolve a typed TaskRequest and append it to this episode's phases, dropping the unfinished ones of the previous request: with `stop_task` the way to reassign the robot. Phase poses are abstract until dispatch. `start` is the abstract pose the robot begins from, its current pose when omitted, `pedestrians` names the episode's declared pedestrians that are not spawned yet."""
         from arena_runtime.env.request import GoToPhase, LoopPhase, TaskKind, kind_of, leaf_phases
@@ -807,40 +1046,7 @@ class RobotManager(TickInFlight, NodeInterface):
                 return attrs.evolve(phase, phases=[resolve(inner) for inner in phase.phases])
             return self.resolve_target(phase) if isinstance(phase, GoToPhase) else phase
 
-        from arena_runtime.env.world_manager import mechanism_map
-
-        unavailable_connectors: set[str] = set()
-        sim_path = getattr(getattr(self, "_robot", None), "sim_path", "") or ""
-        agents = (self.name, sim_path) if sim_path else (self.name,)
-        semantic_value = getattr(self.node, "_semantic_value", None)
-        for level in world_manager.world.levels.values():
-            for elevator in level.all_elevators:
-                if not elevator.accept_outside_calls:
-                    unavailable_connectors.add(elevator.name)
-                    continue
-                is_gate, authorized, initial_locked = False, frozenset(), False
-                for cfg in elevator.semantics:
-                    if cfg.name in ("locked", "blocked"):
-                        is_gate = True
-                        authorized |= frozenset(str(a) for a in cfg.params.get("authorized", []) or [])
-                        if cfg.name == "locked" and cfg.value is not None:
-                            initial_locked = bool(cfg.value)
-                        elif "locked" in cfg.params:
-                            initial_locked = bool(cfg.params["locked"])
-                live_locked = semantic_value(elevator.name, "locked") if callable(semantic_value) else None
-                locked = (live_locked is True or str(live_locked).lower() == "true") if live_locked is not None else initial_locked
-                if is_gate and locked and not mechanism_map.authorized_match(agents, authorized):
-                    unavailable_connectors.add(elevator.name)
-            for stair in level.stairs:
-                if stair.kind == "escalator":
-                    authored_running = stair.speed > 0.0
-                    for cfg in getattr(stair, "semantics", ()):
-                        if cfg.name == "running" and cfg.value is not None:
-                            authored_running = cfg.value is True or str(cfg.value).lower() == "true"
-                    live_running = semantic_value(stair.name, "running") if callable(semantic_value) else None
-                    running = (live_running is True or str(live_running).lower() == "true") if live_running is not None else authored_running
-                    if not running:
-                        unavailable_connectors.add(stair.name)
+        unavailable_connectors = self._unavailable_connectors()
 
         mobile = self._adapters.get(TaskKind.GOTO_POSE)
         walks = self._climbs if mobile is not None and mobile.routes_levels else frozenset()
