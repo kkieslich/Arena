@@ -1,4 +1,9 @@
-"""DisplayKind.POINTS_3D renderer: sensor_msgs/PointCloud2 -> rr.Points3D of its finite points in sensor frame, strided to `MAX_POINTS`."""
+"""DisplayKind.POINTS_3D renderer: sensor_msgs/PointCloud2 -> rr.Points3D of its finite points in sensor frame.
+
+A cloud keeps one point per voxel as wide as a drawn point (points closer than that overlap on screen anyway), then is
+strided to `MAX_POINTS`: a lidar ring of thousands of returns costs a few hundred points, not tens of kilobytes a scan
+per robot (four parked robots' lidars were 93 % of a crowd twin's live stream).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,8 @@ from rerun_utils.entity_paths import display_path, in_frame
 from rerun_utils.renderers._registry import RendererCtx, register
 
 MAX_POINTS = 20_000
+POINT_RADIUS = 0.02
+VOXEL_M = 2 * POINT_RADIUS
 
 
 def _read_xyz(msg: PointCloud2) -> np.ndarray:
@@ -27,9 +34,13 @@ def _read_xyz(msg: PointCloud2) -> np.ndarray:
     return pts
 
 
-def thinned(pts: np.ndarray, cap: int = MAX_POINTS) -> np.ndarray:
-    """The finite points, every k-th of them for the smallest k that keeps at most `cap`."""
+def thinned(pts: np.ndarray, cap: int = MAX_POINTS, voxel: float = VOXEL_M) -> np.ndarray:
+    """The finite points, the first of each `voxel`-wide cube (none when `voxel` is 0), then every k-th of them for the
+    smallest k that keeps at most `cap`."""
     pts = pts[np.isfinite(pts).all(axis=1)]
+    if voxel > 0 and len(pts):
+        _, first = np.unique(np.floor(pts / voxel).astype(np.int64), axis=0, return_index=True)
+        pts = pts[np.sort(first)]
     return pts[:: -(-len(pts) // cap)] if len(pts) > cap else pts
 
 
@@ -45,7 +56,7 @@ def render_points3d(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: Rende
         pts = thinned(_read_xyz(msg))
         if pts.size == 0:
             return
-        ctx.stream.log(entity, rr.Points3D(pts, colors=[color], radii=0.02), *in_frame(msg.header.frame_id), stamp=msg.header.stamp)
+        ctx.stream.log(entity, rr.Points3D(pts, colors=[color], radii=POINT_RADIUS), *in_frame(msg.header.frame_id), stamp=msg.header.stamp)
 
     qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
     ctx.node.create_subscription(PointCloud2, d.topic, ctx.stream.subscriber(d.topic, cb), qos)

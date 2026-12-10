@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import rerun as rr
 import yaml
 from arena_people_msgs.msg import Pedestrians
@@ -32,7 +33,7 @@ from rerun_utils.blueprint import blueprint
 from rerun_utils.entity_paths import display_path, env_root, frame_name, in_frame
 from rerun_utils.marker_geometry import world_lines
 from rerun_utils.renderers import REGISTRY, RendererCtx
-from rerun_utils.renderers.pedestrians import HEIGHT, IDLE, RADIUS, WALKING, log_pedestrians
+from rerun_utils.renderers.pedestrians import Crowd, CrowdLog, crowd_of, person_label
 from rerun_utils.renderers.pose import _yaw_to_dir
 from rerun_utils.scene import SceneBounds
 from rerun_utils.stream import RawSubscriber, Stream
@@ -53,7 +54,7 @@ except ImportError:
     _Ros2DecoderFactory = None
 
 #: Part of a cached `.rrd`'s key: bump it with every change to what a conversion draws, or old conversions keep being served.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -466,6 +467,7 @@ class _ReplaySession:
         self.env_id = env_id
         self.tf_mirror = TFMirror(node, stream, env_id, "", defer_roots=True, subscribe=False)
         self.world = SceneBounds()
+        self.crowds: dict[str, CrowdLog] = {}
         self.ctx = RendererCtx(env_id=env_id, node=node, stream=stream, env_namespace="", world=self.world)
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
@@ -814,6 +816,13 @@ class _ReplaySession:
             atype = str(types[idx]) if idx < len(types) else ""
             self.agent_meta[int(aid)] = (name, atype)
 
+    def crowd_log(self, entity: str) -> CrowdLog:
+        """The one `CrowdLog` per crowd entity, the live bridge's own pedestrian logging."""
+        log = self.crowds.get(entity)
+        if log is None:
+            log = self.crowds[entity] = CrowdLog(self.stream, entity)
+        return log
+
     def on_agent_frame(self, entity: str, msg: object) -> None:
         header = getattr(msg, "header", None)
         frame_id = str(getattr(header, "frame_id", "") or "map")
@@ -821,14 +830,12 @@ class _ReplaySession:
         stamp = _to_time(getattr(header, "stamp", None))
         if hasattr(msg, "agents"):
             humans = [a for a in getattr(msg, "agents", ()) if int(getattr(a, "kind", 0)) == 0]
-            if not humans:
-                self.stream.log(entity, rr.Clear(recursive=True), stamp=stamp)
-                return
-            centers = [[float(a.pose.x), float(a.pose.y), RADIUS] for a in humans]
-            origins = [[float(a.pose.x), float(a.pose.y), HEIGHT * 0.6] for a in humans]
-            vectors = [[float(a.velocity.x) * 0.6, float(a.velocity.y) * 0.6, 0.0] for a in humans]
-            colors = [WALKING if int(getattr(a, "animation_state", 1)) != 0 or math.hypot(float(a.velocity.x), float(a.velocity.y)) > 0.05 else IDLE for a in humans]
-            labels = [f"{a.name or f'ped_{a.agent_id}'} ({a.agent_type})" if getattr(a, "agent_type", "") else (str(a.name) or f"ped_{a.agent_id}") for a in humans]
+            crowd = Crowd(
+                positions=np.array([[float(a.pose.x), float(a.pose.y), 0.0] for a in humans], dtype=float).reshape(-1, 3),
+                velocities=np.array([[float(a.velocity.x), float(a.velocity.y)] for a in humans], dtype=float).reshape(-1, 2),
+                walking=[int(getattr(a, "animation_state", 1)) != 0 or math.hypot(float(a.velocity.x), float(a.velocity.y)) > 0.05 for a in humans],
+                labels=[person_label(str(a.name) or f"ped_{a.agent_id}", str(getattr(a, "agent_type", ""))) for a in humans],
+            )
         else:
             ids = [int(v) for v in getattr(msg, "agent_id", ())]
             xs = [float(v) for v in getattr(msg, "x", ())]
@@ -838,40 +845,13 @@ class _ReplaySession:
             kinds = [int(v) for v in getattr(msg, "kind", ())]
             anims = [int(v) for v in getattr(msg, "animation_state", ())]
             idxs = [i for i in range(len(ids)) if (kinds[i] if i < len(kinds) else 0) == 0]
-            if not idxs:
-                self.stream.log(entity, rr.Clear(recursive=True), stamp=stamp)
-                return
-            centers = [[xs[i], ys[i], RADIUS] for i in idxs]
-            origins = [[xs[i], ys[i], HEIGHT * 0.6] for i in idxs]
-            vectors = [[vxs[i] * 0.6, vys[i] * 0.6, 0.0] for i in idxs]
-            colors = [WALKING if (anims[i] if i < len(anims) else (1 if math.hypot(vxs[i], vys[i]) > 0.05 else 0)) != 0 else IDLE for i in idxs]
-            labels = []
-            for i in idxs:
-                aid = ids[i]
-                mname, mtype = self.agent_meta.get(aid, ("", ""))
-                base = mname.rsplit("/", 1)[-1] if mname else f"ped_{aid}"
-                labels.append(f"{base} ({mtype})" if mtype else base)
-
-        frame = in_frame(frame_id)
-        self.stream.log(
-            f"{entity}/bodies",
-            rr.Capsules3D(
-                lengths=[HEIGHT - 2 * RADIUS] * len(centers),
-                radii=[RADIUS] * len(centers),
-                translations=centers,
-                colors=colors,
-                labels=labels,
-                fill_mode="solid",
-            ),
-            *frame,
-            stamp=stamp,
-        )
-        self.stream.log(
-            f"{entity}/headings",
-            rr.Arrows3D(origins=origins, vectors=vectors, colors=[WALKING]),
-            *frame,
-            stamp=stamp,
-        )
+            crowd = Crowd(
+                positions=np.array([[xs[i], ys[i], 0.0] for i in idxs], dtype=float).reshape(-1, 3),
+                velocities=np.array([[vxs[i], vys[i]] for i in idxs], dtype=float).reshape(-1, 2),
+                walking=[(anims[i] if i < len(anims) else (1 if math.hypot(vxs[i], vys[i]) > 0.05 else 0)) != 0 for i in idxs],
+                labels=[person_label(name or f"ped_{ids[i]}", kind) for i in idxs for name, kind in [self.agent_meta.get(ids[i], ("", ""))]],
+            )
+        self.crowd_log(entity)(crowd, frame_id, stamp)
 
     def _world_layout(self, world_name: str) -> _WorldLayout:
         cached = self.world_cache.get(world_name)
@@ -1023,7 +1003,7 @@ class _ReplaySession:
 
             def _on_peds(msg: Pedestrians, ent: str = entity) -> None:
                 self.note_frame(str(msg.header.frame_id))
-                log_pedestrians(self.stream, ent, msg)
+                self.crowd_log(ent)(crowd_of(list(msg.pedestrians)), msg.header.frame_id, msg.header.stamp)
 
             self.node.create_subscription(Pedestrians, topic, self.stream.subscriber(topic, _on_peds), 5)
             return True

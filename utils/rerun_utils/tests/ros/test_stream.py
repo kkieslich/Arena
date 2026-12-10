@@ -145,6 +145,16 @@ def test_clouds_keep_their_finite_points_strided_under_the_cap() -> None:
     assert len(thinned(np.zeros((1001, 3), np.float32), cap=100)) <= 100
 
 
+def test_a_dense_lidar_ring_keeps_one_point_per_drawn_point_width() -> None:
+    from rerun_utils.renderers.points3d import VOXEL_M
+
+    angles = np.linspace(0.0, 2 * np.pi, 6800, endpoint=False)
+    ring = np.column_stack([6.6 * np.cos(angles), 6.6 * np.sin(angles), np.zeros_like(angles)]).astype(np.float32)
+    kept = thinned(ring)
+    assert 2 * np.pi * 6.6 / VOXEL_M * 0.5 < len(kept) < 2 * np.pi * 6.6 / VOXEL_M * 2
+    assert len(thinned(ring, voxel=0.0)) == len(ring)
+
+
 def test_the_layout_adds_side_views_only_for_cameras_and_series() -> None:
     displays = [
         (DisplayKind.LASER_SCAN, "env_0/robots/r/scan", "r/scan"),
@@ -293,3 +303,35 @@ def test_a_crowd_adds_no_stream_entities_however_many_people_walk(tmp_path: Path
         mirror.on_tf(_tfmsg(*(("map", f"env_0/flow_{i}/base_link") for i in range(300)), x=float(step)))
     chunks = _chunks(rec, path)
     assert not [entity for entity in chunks if entity.startswith("/env_0/tf/")]
+
+
+def test_a_crowd_resends_names_only_when_the_roster_changes(tmp_path: Path) -> None:
+    from rerun_utils.renderers.pedestrians import Crowd, CrowdLog
+
+    def crowd(n: int, step: int) -> Crowd:
+        return Crowd(np.full((n, 3), float(step)), np.ones((n, 2)), [i > 0 for i in range(n)], [f"flow_{i} (adult)" for i in range(n)])
+
+    path = tmp_path / "names.rrd"
+    rec = _recording(path)
+    log = CrowdLog(Stream(rec, max_rate_hz=0.0, sim_now=lambda: 0.0), "env_0/Pedestrians")
+    for step, n in enumerate((3, 3, 3, 4, 4)):
+        log(crowd(n, step), "map", Time(sec=step + 1))
+    rec.flush()
+    rec.disconnect()
+    named: dict[int, list[str]] = {}
+    static: set[str] = set()
+    for chunk in RrdReader(path).stream():
+        if chunk.entity_path != "/env_0/Pedestrians/bodies":
+            continue
+        batch = chunk.to_record_batch()
+        fields = {name.split(":")[-1]: batch.column(name).to_pylist() for name in batch.schema.names}
+        if chunk.is_static:
+            static |= set(fields)
+            continue
+        assert not {"lengths", "radii", "fill_mode"} & set(fields)
+        for row, centers in enumerate(fields["translations"]):
+            if (labels := fields.get("labels", [None] * batch.num_rows)[row]) is not None:
+                named[int(centers[0][0])] = labels
+    assert {step: len(labels) for step, labels in named.items()} == {0: 3, 3: 4}
+    assert named[0][2] == "flow_2 (adult)"
+    assert {"lengths", "radii", "fill_mode"} <= static

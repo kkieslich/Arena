@@ -27,7 +27,7 @@ ros2 launch rerun_utils rerun_bridge.launch.py ns:=/env_0 \
 | `ns` | required | Env namespace, e.g. `/env_0`. |
 | `web_port` | `9090` | Port of the rerun web viewer. |
 | `grpc_port` | `9876` | Port of the rerun gRPC server. |
-| `memory_limit` | `128MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it. |
+| `memory_limit` | `128MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it, behind the live data (`newest_first`). |
 | `max_rate_hz` | `30.0` | Most updates a second logged per topic and per tf frame, `0` = uncapped. |
 | `idle_timeout_s` | `0.0` | Exit after this many seconds without a viewer on the gRPC port (counted from the start too), `0` = run until stopped. On-demand views (`viz_rerun_start`, the cockpit's Watch Live) pass `60`. |
 
@@ -64,7 +64,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 `rerun_utils/stream.py` decides how everything reaches the viewer:
 
-- The recording flushes its batches once per `max_rate_hz` period (33 ms by default and when uncapped).
+- The recording flushes its batches once per `max_rate_hz` period, but at most 10 times a second (`MIN_FLUSH_TICK_S`): every flush makes one chunk with ~1 KB of framing per entity that logged, which both the stream and the web viewer pay for.
 - Streams are logged on the `sim_time` timeline from their header stamps (the node's sim clock for unstamped ones).
 - One-time data is logged static: `tf_static`, the ties of tf roots, the map (costmaps stay temporal), latched marker
   arrays and the IMU series names. When the buffer is full the server drops the oldest temporal data first, so a
@@ -77,7 +77,8 @@ The bridge follows the same lifecycle as `rviz_utils`:
 - A dynamic transform that moved less than 1e-5 from the last one logged into its frame is skipped.
 - 8-bit color and mono images are sent as JPEG (quality 80), `16UC1` and `32FC1` depth as 16-bit PNG in millimeters,
   other images raw.
-- Point clouds keep their finite points, every k-th of them when there are more than 20000.
+- Point clouds keep one finite point per 4 cm cube, the width of a drawn point, and every k-th of those when more than 20000 are left.
+- A crowd sends positions, colors and headings per tick; its labels go out when the roster changes (and every 100 ticks), its capsule size once.
 
 ## MCP tools
 
@@ -129,7 +130,7 @@ renderer.
 | `TRAJECTORY` | warn-and-skip (MoveIt-only) |
 | `PLANNING_SCENE` | warn-and-skip (MoveIt-only) |
 | `INTERACTIVE_MARKERS` | nothing logged (rviz-only drag handles) |
-| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, lightened to stay readable on the dark background (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
+| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, of a middle luminance that reads on the viewer's dark and light themes (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
 
 Marker fidelity against rviz. Arrow shafts follow `scale` (two-point arrows: `scale.x`; pose arrows: `scale.y`); the
 arrow head size is fixed by rerun. Not drawn: mesh resources (`MESH_RESOURCE`, `mesh_use_embedded_materials`), per-point

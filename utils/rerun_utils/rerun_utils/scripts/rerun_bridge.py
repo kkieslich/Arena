@@ -130,6 +130,7 @@ class RerunBridge(ArenaMixinNode):
         grpc_uri = rr.serve_grpc(
             grpc_port=grpc_port,
             server_memory_limit=self._memory_limit.value,
+            newest_first=True,  # oldest first holds live data back until a joining viewer has the whole history, which blocks the bridge
             recording=rec,
         )
         rr.serve_web_viewer(
