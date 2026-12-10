@@ -166,3 +166,36 @@ def test_composite_later_sub_modes_keep_out_of_the_zones_of_earlier_ones() -> No
     assert plan.forbidden_zones == [zone]
     assert plan.robots["r0"].start_pose.position.x >= zone.radius
     assert plan.robots["r0"].task.phases[0].pose.position.x >= zone.radius
+
+
+def test_stationary_and_null_modes_give_the_robots_no_task_and_a_composite_has_one_when_any_sub_mode_does() -> None:
+    """A parked robot has nothing to finish: its episodes run out their budget as NO_TASK, not as a failed timeout."""
+    pytest.importorskip("rclpy")
+    from task_generator.tasks.robots.composite import TM_Composite, TM_Null
+    from task_generator.tasks.robots.random.impl import TM_Random
+    from task_generator.tasks.robots.stationary.impl import TM_Stationary
+
+    kwargs = {"ctx": _ctx(_World(), ["r0", "r1"]), "namespace": _namespace(), "node": _node()}
+    stationary, null, random = TM_Stationary(**kwargs), TM_Null(**kwargs), TM_Random(**kwargs)
+    assert (stationary.has_task, null.has_task, random.has_task) == (False, False, True)
+    assert TM_Composite(sub_modes=[stationary, null], **kwargs).has_task is False
+    assert TM_Composite(sub_modes=[stationary, random], **kwargs).has_task is True
+    assert TM_Composite(sub_modes=[], **kwargs).has_task is False
+
+
+def test_the_task_reports_its_robot_mode_task_to_the_episode_node() -> None:
+    pytest.importorskip("rclpy")
+    from arena_runtime.env.task_layer import RobotTaskAware, has_robot_task
+    from task_generator.tasks.robots.random.impl import TM_Random
+    from task_generator.tasks.robots.stationary.impl import TM_Stationary
+    from task_generator.tasks.task import Task
+
+    kwargs = {"ctx": _ctx(_World(), ["r0"]), "namespace": _namespace(), "node": _node()}
+    task = object.__new__(Task)
+    assert isinstance(task, RobotTaskAware)
+    assert has_robot_task(task) is True  # no robot mode bound yet: as before, a task
+    task._Task__tm_robots = TM_Stationary(**kwargs)
+    assert has_robot_task(task) is False
+    task._Task__tm_robots = TM_Random(**kwargs)
+    assert has_robot_task(task) is True
+    assert has_robot_task(SimpleNamespace(done=None)) is True  # a task layer that does not say (casper) keeps a task

@@ -15,6 +15,8 @@ uint8 SUCCESS = 2
 uint8 FAILED  = 3
 uint8 SKIPPED = 4
 uint8 FATAL   = 5
+# ran its full budget with no robot task to finish (a stationary robot in a crowd-only run): neither success nor failure
+uint8 NO_TASK = 6
 uint8 outcome_state
 string outcome_info
 string goal_uuid

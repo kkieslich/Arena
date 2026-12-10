@@ -228,6 +228,21 @@ class EpisodeTask(typing.Protocol):
     async def teardown(self) -> None: ...
 
 
+@typing.runtime_checkable
+class RobotTaskAware(typing.Protocol):
+    """An EpisodeTask that can tell whether its robots have a task to finish; one that is not counts as having one."""
+
+    def has_robot_task(self) -> bool:
+        """False when the bound modes give the robots nothing to finish (a parked robot in a crowd-only run): an episode
+        that runs out its budget then ends NO_TASK, not as a FAILED timeout."""
+        ...
+
+
+def has_robot_task(task: object) -> bool:
+    """Whether task gives its robots a task to finish, True for a task that does not say."""
+    return not isinstance(task, RobotTaskAware) or task.has_robot_task()
+
+
 class TaskLayer(typing.Protocol):
     """What an env needs from the package that holds the task modes."""
 
