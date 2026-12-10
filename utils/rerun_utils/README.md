@@ -52,6 +52,10 @@ The bridge follows the same lifecycle as `rviz_utils`:
    log through the bridge's `Stream`.
 8. Send the layout: the 3D scene on `/`, and beside it a 2D view per IMAGE display and a plot of the last 10 s per IMU
    display. Panels start collapsed.
+   Once the env's world geometry is in (the env-level latched marker arrays such as the walls and objects, and the
+   map), resolved into the root through the mirrored tf and unchanged for a second, the layout is sent again with the
+   3D view's eye on that box (`scene.py`), so a robot parked outside the world (a stationary robot at (1000, 1000))
+   does not make the scene a kilometre wide. It is re-sent only when the world changes by more than 5 %.
 9. With `idle_timeout_s` set, count the TCP connections established to the gRPC port once a second and shut down
    when there has been none for that long; the launch ends with the bridge, so the view's pid is gone too. SIGINT and
    SIGTERM tear the node down cleanly.

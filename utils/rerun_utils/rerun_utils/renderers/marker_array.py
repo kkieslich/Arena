@@ -148,12 +148,15 @@ class ExpiryTimer:
             self._on_expired()
 
 
-def subscribe_marker_array(ctx: RendererCtx, d: AdapterDisplay, base: str) -> None:
-    """Subscribe to a MarkerArray topic and log its markers under `base/<namespace>/<frame>/<kind>`."""
+def subscribe_marker_array(ctx: RendererCtx, d: AdapterDisplay, base: str, *, world: bool = False) -> None:
+    """Subscribe to a MarkerArray topic and log its markers under `base/<namespace>/<frame>/<kind>`; `world` markers
+    (an env's latched static geometry) also bound the world the 3D view frames."""
     store = MarkerStore()
     log = MarkerLog(base)
 
-    emit = ctx.stream.fixed if StyleSpec.from_json(d.style_json).latched else ctx.stream.log
+    latched = StyleSpec.from_json(d.style_json).latched
+    emit = ctx.stream.fixed if latched else ctx.stream.log
+    bounds = ctx.world if world and latched else None
 
     def flush() -> None:
         for entry in log.entries(store.take_dirty()):
@@ -161,6 +164,8 @@ def subscribe_marker_array(ctx: RendererCtx, d: AdapterDisplay, base: str) -> No
                 emit(entry.entity, rr.Clear(recursive=False))
             else:
                 emit(entry.entity, entry.archetype, *in_frame(entry.frame))
+                if bounds is not None:
+                    bounds.add(entry.frame, entry.archetype)
 
     def offer_flush() -> None:
         ctx.stream.offer(d.topic, flush)
@@ -186,4 +191,4 @@ def render_marker_array(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: R
     style = StyleSpec.from_json(d.style_json)
     if not style.enabled:
         return
-    subscribe_marker_array(ctx, d, display_path(ctx.env_id, robot, d.name))
+    subscribe_marker_array(ctx, d, display_path(ctx.env_id, robot, d.name), world=robot is None)

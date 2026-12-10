@@ -30,6 +30,7 @@ from rerun_utils.entity_paths import display_path
 from rerun_utils.idle import POLL_PERIOD_S, IdleWatch, viewer_count
 from rerun_utils.params import GRPC_PORT, IDLE_TIMEOUT_S, MAX_RATE_HZ, MEMORY_LIMIT, WEB_PORT
 from rerun_utils.renderers import REGISTRY, RendererCtx
+from rerun_utils.scene import Bounds, SceneBounds, moved
 from rerun_utils.stream import RawSubscriber, Stream, recording
 from rerun_utils.tf_mirror import TFMirror
 
@@ -144,11 +145,32 @@ class RerunBridge(ArenaMixinNode):
         if stream.period > 0:
             self.create_timer(stream.period, stream.flush, clock=steady)
         self._tf_mirror = TFMirror(self, stream, self._env_id, self._tf_namespace)
-        self._ctx = RendererCtx(env_id=self._env_id, node=self, stream=stream, env_namespace=env_namespace(self._TASKGEN_NODE), tf=self._tf_mirror)
+        self._world = SceneBounds()
+        self._ctx = RendererCtx(env_id=self._env_id, node=self, stream=stream, env_namespace=env_namespace(self._TASKGEN_NODE), tf=self._tf_mirror, world=self._world)
         self._dispatch_manifest()
         rr.send_blueprint(blueprint(self._dispatched), recording=rec)
+        self._frame_world(rec, steady)
         if (timeout_s := self._idle_timeout_s.value) > 0:
             self._watch_viewers(grpc_port, timeout_s, steady)
+
+    def _frame_world(self, rec: rr.RecordingStream, clock: rclpy.clock.Clock) -> None:
+        """Point the 3D view at the world once its geometry and tf have settled (the same box two seconds running), and
+        again only when the world changes, so the viewer's own camera moves are not reset."""
+        sent: list[Bounds] = []
+        last: list[Bounds] = []
+
+        def check() -> None:
+            bounds = self._world.resolve(self._tf_mirror.to_root)
+            if bounds is None:
+                return
+            settled = bool(last) and not moved(last[0], bounds, tolerance=0.01)
+            last[:] = [bounds]
+            if settled and (not sent or moved(sent[0], bounds)):
+                sent[:] = [bounds]
+                rr.send_blueprint(blueprint(self._dispatched, world=bounds), recording=rec)
+                self.get_logger().info(f"3D view framed on the world: {bounds[0].round(1).tolist()} .. {bounds[1].round(1).tolist()}")
+
+        self.create_timer(1.0, check, clock=clock)
 
     def _watch_viewers(self, grpc_port: int, timeout_s: float, clock: rclpy.clock.Clock) -> None:
         """End the bridge once no viewer has been on its gRPC port for `timeout_s`: an on-demand view lives as long as

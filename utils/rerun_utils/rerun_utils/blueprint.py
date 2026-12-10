@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import rerun.blueprint as rrb
 from arena_viz import DisplayKind
 
+from rerun_utils.scene import Bounds, eye
 from rerun_utils.stream import TIMELINE
 
 PLOT_WINDOW_S = 10.0
@@ -31,9 +32,11 @@ def side_view(kind: DisplayKind, entity: str, name: str) -> rrb.View:
 def blueprint(
     displays: Sequence[tuple[DisplayKind, str, str]],
     series: Sequence[tuple[str, str]] = (),
+    world: Bounds | None = None,
 ) -> rrb.Blueprint:
-    """The layout for the dispatched `(kind, entity, name)` displays and optional `(entity, name)` time-series plots."""
-    scene = rrb.Spatial3DView(origin="/", name="scene")
+    """The layout for the dispatched `(kind, entity, name)` displays and optional `(entity, name)` time-series plots, the
+    3D view's eye on the `world` box when it is known (rerun frames everything drawn otherwise)."""
+    scene = rrb.Spatial3DView(origin="/", name="scene", eye_controls=eye(world) if world is not None else None)
     side: list[rrb.View] = [side_view(kind, entity, name) for kind, entity, name in displays if kind in SIDE_KINDS]
     side.extend(time_series_view(entity, name) for entity, name in series)
     root = rrb.Horizontal(scene, rrb.Vertical(*side), column_shares=[3, 2]) if side else scene

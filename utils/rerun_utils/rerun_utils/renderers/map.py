@@ -117,11 +117,10 @@ def render_map(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: RendererCt
             ctx.stream.log(entity, rr.Points3D(centers, colors=colors, radii=msg.info.resolution / 2), *in_frame(msg.header.frame_id), stamp=msg.header.stamp)
             return
         corners, uv = grid_quad(msg, z)
-        ctx.stream.fixed(
-            entity,
-            rr.Mesh3D(vertex_positions=corners, triangle_indices=[[0, 1, 2], [0, 2, 3]], vertex_texcoords=uv, albedo_texture=grid_texture(downsample(cells))),
-            *in_frame(msg.header.frame_id),
-        )
+        mesh = rr.Mesh3D(vertex_positions=corners, triangle_indices=[[0, 1, 2], [0, 2, 3]], vertex_texcoords=uv, albedo_texture=grid_texture(downsample(cells)))
+        ctx.stream.fixed(entity, mesh, *in_frame(msg.header.frame_id))
+        if robot is None and ctx.world is not None:
+            ctx.world.add(msg.header.frame_id, mesh)
 
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     ctx.node.create_subscription(OccupancyGrid, d.topic, ctx.stream.subscriber(d.topic, cb), qos)
