@@ -175,11 +175,26 @@ async def _ping(pinger: typing.Any, *, new_episode: bool = False) -> str | None:
     return await pinger.round(TIMEOUT, new_episode=new_episode)
 
 
+async def _judged(pinger: typing.Any, name: str, rounds: int = 3) -> list[str | None]:
+    """What the next `rounds` rounds that judge `name` return. A round most nodes missed counts for nobody: a loaded runner
+    that holds the host past the ping timeout costs a round, not a miss, so a fixed number of rounds would not name a hung
+    node on time. A round judged `name` when it named a node or moved `name`'s miss count."""
+    results: list[str | None] = []
+    for _ in range(30):  # liveness bound: 30 rounds in a row that most nodes missed
+        before = pinger._tally._misses.get(name)
+        result = await _ping(pinger)
+        if result is not None or pinger._tally._misses.get(name) != before:
+            results.append(result)
+            if len(results) == rounds:
+                return results
+    raise AssertionError(f"only {results} of {rounds} rounds judged {name}")
+
+
 async def _until_all_answer(pinger: typing.Any, count: int) -> None:
     for _ in range(150):
         await _ping(pinger)
         await asyncio.sleep(0.2)
-        if len(pinger._tally._misses) == count:
+        if len(pinger._tally._misses) == count and not any(pinger._tally._misses.values()):  # all tracked, none owes a miss
             return
     raise AssertionError(f"only {sorted(pinger._tally._misses)} answered")
 
@@ -243,7 +258,7 @@ def test_a_frozen_process_is_named(rclpy_context: object, side: bool) -> None:
     async def scenario(pinger: typing.Any, children: dict[str, subprocess.Popen]) -> None:
         await _until_all_answer(pinger, 4)
         os.kill(children["victim"].pid, signal.SIGSTOP)
-        assert [await _ping(pinger) for _ in range(3)] == [None, None, f"{NS}/victim"]
+        assert await _judged(pinger, f"{NS}/victim") == [None, None, f"{NS}/victim"]
 
     _with_pinger(scenario, side=side)
 
@@ -283,7 +298,7 @@ def test_nodes_of_the_host_executor_are_not_pinged(rclpy_context: object) -> Non
             assert f"{NS}/jackal_0/collision_tracker" not in pinger._targets()
             await _until_all_answer(pinger, 4)
             os.kill(children["victim"].pid, signal.SIGSTOP)
-            assert [await _ping(pinger) for _ in range(3)] == [None, None, f"{NS}/victim"]
+            assert await _judged(pinger, f"{NS}/victim") == [None, None, f"{NS}/victim"]
         finally:
             pinger._node.executor.remove_node(tracker)
             tracker.destroy_node()
@@ -349,8 +364,7 @@ def test_a_node_that_dies_mid_episode_is_named(rclpy_context: object) -> None:
         await _until_all_answer(pinger, 4)
         children["victim"].kill()
         children["victim"].wait()
-        results = [await _ping(pinger) for _ in range(3)]
-        assert results == [None, None, f"{NS}/victim"]
+        assert await _judged(pinger, f"{NS}/victim") == [None, None, f"{NS}/victim"]
 
     _with_pinger(scenario)
 
@@ -363,7 +377,10 @@ def test_healthy_nodes_never_fault(rclpy_context: object) -> None:
     _with_pinger(scenario)
 
 
-def test_a_deactivated_lifecycle_node_is_named(rclpy_context: object) -> None:
+@pytest.mark.parametrize("loaded", [False, True], ids=["idle", "loaded_host"])
+def test_a_deactivated_lifecycle_node_is_named(rclpy_context: object, loaded: bool) -> None:
+    """loaded_host: the host executor is held past the ping timeout right after the deactivation, as a loaded runner holds
+    it, so the next rounds count for nobody and the node is named on its third judged round, not its third round."""
     from lifecycle_msgs.msg import Transition
     from lifecycle_msgs.srv import ChangeState
 
@@ -374,7 +391,11 @@ def test_a_deactivated_lifecycle_node_is_named(rclpy_context: object) -> None:
         request = ChangeState.Request()
         request.transition.id = Transition.TRANSITION_DEACTIVATE
         assert (await client.call_timeout(request)).success
-        assert [await _ping(pinger) for _ in range(3)] == [None, None, f"{NS}/planner"]
+        if loaded:
+            await _held(_block(pinger._node, 2 * TIMEOUT))
+            assert await _ping(pinger) is None
+            assert pinger._tally._misses == dict.fromkeys(pinger._tally._misses, 0)  # the round counted for nobody
+        assert await _judged(pinger, f"{NS}/planner") == [None, None, f"{NS}/planner"]
 
     _with_pinger(scenario)
 
