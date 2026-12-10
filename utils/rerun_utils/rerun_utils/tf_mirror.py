@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import rclpy.clock
 import rclpy.qos
 import rerun as rr
@@ -84,6 +85,24 @@ class TransformMemo:
         self._last[child] = (parent, values)
         return True
 
+    def last(self, child: str) -> tuple[str, tuple[float, ...]] | None:
+        """The parent and (x, y, z, qx, qy, qz, qw) last logged into `child`."""
+        return self._last.get(child)
+
+
+def rotation_matrix(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    n = qx * qx + qy * qy + qz * qz + qw * qw
+    if n < 1e-12:
+        return np.eye(3)
+    s = 2.0 / n
+    return np.array(
+        [
+            [1 - s * (qy * qy + qz * qz), s * (qx * qy - qz * qw), s * (qx * qz + qy * qw)],
+            [s * (qx * qy + qz * qw), 1 - s * (qx * qx + qz * qz), s * (qy * qz - qx * qw)],
+            [s * (qx * qz - qy * qw), s * (qy * qz + qx * qw), 1 - s * (qx * qx + qy * qy)],
+        ]
+    )
+
 
 class TFMirror:
     """Long-lived `<tf_namespace>/tf` subscriber that logs transforms as child -> parent frame relations.
@@ -157,6 +176,20 @@ class TFMirror:
         """The frames whose dynamic transforms are mirrored (all seen ones after `mirror_all`)."""
         with self._lock:
             return frozenset(self._parent) if self._mirror_all else frozenset(self._needed)
+
+    def to_root(self, frame_id: str) -> tuple[np.ndarray, np.ndarray]:
+        """Rotation and translation from `frame_id` into the root of its tree, through the transforms logged so far
+        (identity for a root or a frame no logged transform reaches)."""
+        rotation, translation = np.eye(3), np.zeros(3)
+        frame, seen = frame_name(frame_id), set()
+        with self._lock:
+            while frame and frame not in seen and (last := self._memo.last(frame)) is not None:
+                seen.add(frame)
+                parent, (x, y, z, qx, qy, qz, qw) = last
+                step = rotation_matrix(qx, qy, qz, qw)
+                rotation, translation = step @ rotation, step @ translation + np.array([x, y, z])
+                frame = parent
+        return rotation, translation
 
     def _note_ties(self, ties: list[Tie]) -> None:
         now = self._clock()

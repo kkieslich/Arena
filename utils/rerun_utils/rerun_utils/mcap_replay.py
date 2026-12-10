@@ -32,6 +32,7 @@ from rerun_utils.entity_paths import display_path, env_root, frame_name, in_fram
 from rerun_utils.renderers import REGISTRY, RendererCtx
 from rerun_utils.renderers.pedestrians import HEIGHT, IDLE, RADIUS, WALKING, log_pedestrians
 from rerun_utils.renderers.pose import _yaw_to_dir
+from rerun_utils.scene import SceneBounds
 from rerun_utils.stream import RawSubscriber, Stream
 from rerun_utils.tf_mirror import TFMirror
 
@@ -492,7 +493,8 @@ class _ReplaySession:
         self.node = node
         self.env_id = env_id
         self.tf_mirror = TFMirror(node, stream, env_id, "", defer_roots=True, subscribe=False)
-        self.ctx = RendererCtx(env_id=env_id, node=node, stream=stream, env_namespace="")
+        self.world = SceneBounds()
+        self.ctx = RendererCtx(env_id=env_id, node=node, stream=stream, env_namespace="", world=self.world)
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
         self.tf_children: set[str] = set()
@@ -920,11 +922,9 @@ class _ReplaySession:
         if not self.has_map_grid and not self.walls_logged and layout.walls:
             self.walls_logged = True
             self.note_frame(sem_frame)
-            self.stream.fixed(
-                f"{env_root(self.env_id)}/world_walls",
-                rr.LineStrips3D(layout.walls, colors=[(75, 80, 90)], radii=[0.06]),
-                *in_frame(sem_frame),
-            )
+            walls = rr.LineStrips3D(layout.walls, colors=[(75, 80, 90)], radii=[0.06])
+            self.stream.fixed(f"{env_root(self.env_id)}/world_walls", walls, *in_frame(sem_frame))
+            self.world.add(sem_frame, walls)
 
         door_centers: list[list[float]] = []
         door_sizes: list[list[float]] = []
@@ -1289,8 +1289,10 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float, progress
             stream.flush()
             node.fire_timers()
             session.finalize_frames()
-            if wanted_topics is None:
-                rr.send_blueprint(blueprint(session.dispatched, series=session.telemetry_series()), recording=rec)
+            # Again at the end when it learnt something: the channels bound on the way, the world's box for the 3D view's eye.
+            world = session.world.resolve(session.tf_mirror.to_root)
+            if wanted_topics is None or world is not None:
+                rr.send_blueprint(blueprint(session.dispatched, series=session.telemetry_series(), world=world), recording=rec)
         finally:
             rec.flush()
             rec.disconnect()
