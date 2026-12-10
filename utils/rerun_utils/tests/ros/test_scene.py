@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import pytest
 import rerun as rr
 
 from rerun_utils.blueprint import blueprint
@@ -37,14 +38,25 @@ def test_the_world_box_is_resolved_through_each_frame_into_the_root() -> None:
     assert SceneBounds().resolve(lambda frame: None) is None
 
 
-def test_the_eye_looks_at_the_world_center_from_a_world_sized_distance() -> None:
-    bounds = (np.array([5.0, 5.0, 0.0]), np.array([105.0, 31.0, 0.0]))
+@pytest.mark.parametrize("size", [(100.0, 26.0), (160.0, 308.0), (20.0, 20.0)])  # wide, deeper than wide, square
+def test_the_eye_looks_at_the_world_center_and_sees_all_of_it(size: tuple[float, float]) -> None:
+    lo = np.array([5.0, 5.0, 0.0])
+    bounds = (lo, lo + [*size, 0.0])
     controls = eye(bounds)
-    assert span(bounds) == 100.0
     look = np.array(controls.look_target.as_arrow_array().to_pylist()[0])
     position = np.array(controls.position.as_arrow_array().to_pylist()[0])
-    assert look.tolist() == [55.0, 18.0, 0.0]
-    assert 90.0 < np.linalg.norm(position - look) < 110.0 and position[2] > 0.0
+    assert look.tolist() == ((bounds[0] + bounds[1]) / 2.0).tolist()
+    forward = (look - position) / np.linalg.norm(look - position)
+    up = np.cross([1.0, 0.0, 0.0], forward)
+    corners = np.array([[x, y, 0.0] for x in (bounds[0][0], bounds[1][0]) for y in (bounds[0][1], bounds[1][1])]) - position
+    angles = np.degrees(np.arctan2(np.maximum(np.abs(corners[:, 0]), np.abs(corners @ up)), corners @ forward))
+    # rerun's eye sees 27.5 degrees either side; the farthest-out corner nearly fills that
+    assert angles.max() == pytest.approx(25.0, abs=0.1)
+
+
+def test_the_view_moves_only_with_the_world() -> None:
+    bounds = (np.array([5.0, 5.0, 0.0]), np.array([105.0, 31.0, 0.0]))
+    assert span(bounds) == 100.0
     assert not moved(bounds, (bounds[0] + 1.0, bounds[1] + 1.0)) and moved(bounds, (bounds[0], bounds[1] + 50.0)) and moved(None, bounds)
 
 

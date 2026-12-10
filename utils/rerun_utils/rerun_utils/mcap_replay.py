@@ -19,6 +19,7 @@ import rerun as rr
 import yaml
 from arena_people_msgs.msg import Pedestrians
 from arena_runtime_msgs.msg import AdapterDisplay, RobotDescriptor
+from arena_simulation_setup.tree.World.view import WorldView
 from arena_viz import DisplayKind, StyleSpec
 from builtin_interfaces.msg import Time
 from mcap.reader import make_reader
@@ -52,7 +53,7 @@ except ImportError:
     _Ros2DecoderFactory = None
 
 #: Part of a cached `.rrd`'s key: bump it with every change to what a conversion draws, or old conversions keep being served.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -382,8 +383,8 @@ class _WorldLayout:
 
 
 def _load_world_layout(world_name: str, mcap_path: Path) -> _WorldLayout:
-    """The walls, doors and elevators of the episode's world, from the copy the benchmark keeps in `<run>/worlds` (a
-    suite's own worlds are installed nowhere) or else the installed one."""
+    """The walls (those the simulator builds), doors and elevators of the episode's world, from the copy the benchmark
+    keeps in `<run>/worlds` (a suite's own worlds are installed nowhere) or else the installed one."""
     layout = _WorldLayout()
     names = [world_name]
     with contextlib.suppress(OSError, yaml.YAMLError):
@@ -404,56 +405,32 @@ def _load_world_layout(world_name: str, mcap_path: Path) -> _WorldLayout:
             roots.append(candidate_dir)
             break
 
-    world_file: Path | None = None
-    for name in candidates:
-        for root in roots:
-            wf = root / name / "world.yaml"
-            if wf.is_file():
-                world_file = wf
-                break
-        if world_file is not None:
-            break
-    if world_file is None:
+    world_dir = next((root / name for name in candidates for root in roots if (root / name / "world.yaml").is_file()), None)
+    if world_dir is None:
         _log.warning("%s: no world.yaml for %s, the replay has no walls and frames everything drawn", mcap_path.name, candidates or "an unnamed world")
         return layout
+    try:
+        world = WorldView(world_dir).load(validate=False, derive="off")
+    except Exception:
+        _log.warning("%s: could not load %s, the replay has no walls and frames everything drawn", mcap_path.name, world_dir, exc_info=True)
+        return layout
 
-    with contextlib.suppress(Exception):
-        doc = yaml.safe_load(world_file.read_text()) or {}
-        for level in doc.get("levels") or []:
-            lid = str(level.get("id", "0"))
-            cabin_boxes: dict[str, tuple[float, float, float, float]] = {}
-            for zone in level.get("zones") or []:
-                zname = str(zone.get("name", ""))
-                poly = zone.get("polygon") or []
-                if zname.endswith("_cabin") and len(poly) >= 3:
-                    xs = [float(pt[0]) for pt in poly]
-                    ys = [float(pt[1]) for pt in poly]
-                    cabin_boxes[zname.removesuffix("_cabin")] = (
-                        0.5 * (min(xs) + max(xs)),
-                        0.5 * (min(ys) + max(ys)),
-                        max(max(xs) - min(xs), 0.5),
-                        max(max(ys) - min(ys), 0.5),
-                    )
-            for door in level.get("doors") or []:
-                dname = str(door.get("name", ""))
-                span = door.get("span") or []
-                if dname and len(span) >= 2:
-                    p0 = (float(span[0][0]), float(span[0][1]))
-                    p1 = (float(span[1][0]), float(span[1][1]))
-                    layout.doors[f"{dname}/{lid}"] = (p0, p1)
-                    layout.doors.setdefault(dname, (p0, p1))
-            for elev in level.get("elevators") or []:
-                ename = str(elev.get("name", ""))
-                pos = elev.get("position") or []
-                if ename and len(pos) >= 2:
-                    box = cabin_boxes.get(ename, (float(pos[0]), float(pos[1]), 2.0, 2.0))
-                    layout.elevators[f"{ename}/{lid}"] = box
-                    layout.elevators.setdefault(ename, box)
-            if lid == "0":
-                for wall in level.get("walls") or []:
-                    pts = [[float(pt[0]), float(pt[1]), 0.0] for pt in (wall.get("path") or []) if len(pt) >= 2]
-                    if len(pts) >= 2:
-                        layout.walls.append(pts)
+    for lid, level in world.levels.items():
+        cabins: dict[str, tuple[float, float, float, float]] = {}
+        for zone in level.zones:
+            if zone.name.endswith("_cabin") and len(zone.polygon) >= 3:
+                xs, ys = [p.x for p in zone.polygon], [p.y for p in zone.polygon]
+                cabins[zone.name.removesuffix("_cabin")] = (0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), max(max(xs) - min(xs), 0.5), max(max(ys) - min(ys), 0.5))
+        for door in level.doors:
+            span = ((door.start.x, door.start.y), (door.end.x, door.end.y))
+            layout.doors[f"{door.name}/{lid}"] = span
+            layout.doors.setdefault(door.name, span)
+        for elevator in level.elevators:
+            box = cabins.get(elevator.name, (elevator.position.x, elevator.position.y, elevator.size[0], elevator.size[1]))
+            layout.elevators[f"{elevator.name}/{lid}"] = box
+            layout.elevators.setdefault(elevator.name, box)
+        if lid == "0":
+            layout.walls = [[[*start, 0.0], [*end, 0.0]] for start, end in level.closed_wall_segments()]
     return layout
 
 
