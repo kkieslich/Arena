@@ -29,6 +29,7 @@ ros2 launch rerun_utils rerun_bridge.launch.py ns:=/env_0 \
 | `grpc_port` | `9876` | Port of the rerun gRPC server. |
 | `memory_limit` | `512MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. |
 | `max_rate_hz` | `30.0` | Most updates a second logged per topic and per tf frame, `0` = uncapped. |
+| `idle_timeout_s` | `0.0` | Exit after this many seconds without a viewer on the gRPC port (counted from the start too), `0` = run until stopped. On-demand views (`viz_rerun_start`, the cockpit's Watch Live) pass `60`. |
 
 Then open `http://localhost:9090/` in any browser. No X server, no desktop
 environment, works inside a container.
@@ -40,14 +41,20 @@ The bridge follows the same lifecycle as `rviz_utils`:
 3. Wait for one latched `state/robots` (fleet) and one latched
    `state/viz_manifest` (the env + per-robot display list).
 4. Start `rr.serve_web()`.
-5. Start a `<tf_namespace>/tf` + `<tf_namespace>/tf_static` mirror that logs every transform as a named-frame
+5. Start a `<tf_namespace>/tf` + `<tf_namespace>/tf_static` mirror that logs transforms as named-frame
    `rr.Transform3D(child_frame=..., parent_frame=...)` under `env_<id>/tf/<child_frame>`, so rerun chains the
-   frames as tf does. A frame that is no transform's child (the env's `map`) is tied to the env's origin.
+   frames as tf does. A frame that is no transform's child (the env's `map`) is tied to the env's origin. Static
+   transforms are all logged; dynamic ones only into the frames something is drawn in and their ancestors (the stream
+   reports every `rr.CoordinateFrame` it logs), or into every frame once the TF display is enabled. A crowd's hundreds
+   of per-agent frames therefore cost nothing in the stream: the PEDESTRIANS display draws the crowd.
 6. Walk the manifest, dispatch each `AdapterDisplay` to its renderer.
 7. Each renderer creates a ROS subscription on the bridge node; callbacks
    log through the bridge's `Stream`.
 8. Send the layout: the 3D scene on `/`, and beside it a 2D view per IMAGE display and a plot of the last 10 s per IMU
    display. Panels start collapsed.
+9. With `idle_timeout_s` set, count the TCP connections established to the gRPC port once a second and shut down
+   when there has been none for that long; the launch ends with the bridge, so the view's pid is gone too. SIGINT and
+   SIGTERM tear the node down cleanly.
 
 ## Logging
 
@@ -60,7 +67,9 @@ The bridge follows the same lifecycle as `rviz_utils`:
   viewer that connects late still gets these. Streams logged static would be dropped together with them.
 - Each topic and each tf frame logs at most `max_rate_hz` times a second. A message that arrives too early waits,
   replaced by any newer one, and is logged once its slot comes, so the view always ends on the latest message. A
-  message that waits is converted only when it is logged.
+  message that waits is converted only when it is logged, and the live bridge subscribes to `Stream.subscriber`
+  topics serialized, so a dropped message is never decoded either. A subscriber may cap its key lower than the stream
+  (the pedestrian roster: 10 Hz).
 - A dynamic transform that moved less than 1e-5 from the last one logged into its frame is skipped.
 - 8-bit color and mono images are sent as JPEG (quality 80), `16UC1` and `32FC1` depth as 16-bit PNG in millimeters,
   other images raw.
@@ -70,7 +79,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 The package registers the `viz` MCP domain (`rerun_utils/mcp.py`, entry point `arena_mcp.domains`), which runs the same launch file for an env without a terminal:
 
-- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="512MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`.
+- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="512MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`. The bridge ends itself 60 s after its last viewer left (`views.IDLE_TIMEOUT_S`, or 60 s after the start when no viewer came), so closing the browser tab or losing the tunnel stops it.
 - `viz_rerun_stop(env_id=None)` sends SIGINT to the group, then SIGTERM and SIGKILL after the reaper grace windows: `{env_id, stopped}`.
 - `viz_rerun_list()` returns `{views: [{env_id, ns, pid, web_port, grpc_port, url, alive}]}`.
 
@@ -101,7 +110,7 @@ renderer.
 | Kind | Status |
 |---|---|
 | `MAP` | `rr.Mesh3D` quad at the grid's metric size, origin and frame, textured free / cost / occupied / unknown; a grid styled as a costmap is `rr.Points3D` of its cells with a cost, slightly above the map |
-| `TF` | no-op (handled by `TFMirror` unconditionally) |
+| `TF` | when enabled, `TFMirror` mirrors the whole tree; otherwise only the frames drawings are in |
 | `PATH` | `rr.LineStrips3D` in the path's frame |
 | `POSE` | `rr.Arrows3D` (one arrow at pose+yaw) in the pose's frame |
 | `ODOM` | `rr.Arrows3D` in the odometry's frame |
@@ -110,7 +119,7 @@ renderer.
 | `IMAGE` | `rr.EncodedImage` (JPEG) for 8-bit color and mono, `rr.EncodedDepthImage` (PNG) for depth, `rr.Image` otherwise |
 | `IMU` | one `rr.Scalars` series each for `accel` and `gyro`, named `x`, `y`, `z` |
 | `POLYGON` | `rr.LineStrips3D` (closed loop) in the polygon's frame |
-| `PEDESTRIANS` | a reduced capsule view (one capsule and a heading arrow per person) of `<env ns>/arena_peds`, standing on the pose z; the display's ROS4HRI topic has no rerun skeleton plugin |
+| `PEDESTRIANS` | a reduced capsule view (one capsule and a heading arrow per person) of `<env ns>/arena_peds` at most 10 times a second, standing on the pose z; the display's ROS4HRI topic has no rerun skeleton plugin |
 | `ROBOT_MODEL` | URDF via `rerun-loader-urdf-python` (optional, warn-and-skip if absent) |
 | `FOOT_CONTACT` | warn-and-skip |
 | `TRAJECTORY` | warn-and-skip (MoveIt-only) |
@@ -130,7 +139,7 @@ frame's transform at the time it is logged).
 
 - env-level displays: `env_<id>/<display_name>`
 - per-robot displays: `env_<id>/robots/<robot.name>/<display_name>`
-- TF tree: one entity per frame, `env_<id>/tf/<child_frame>`, holding the transform into that frame
+- TF tree: one entity per mirrored frame, `env_<id>/tf/<child_frame>`, holding the transform into that frame
 - frame names are global to a recording: the bridge names the recording `arena_env_<id>`, so run one bridge per env (the
   `env_<id>` entity root is only the tie-in point of the env's tf roots, not a frame namespace)
 - data in a ROS frame logs `rr.CoordinateFrame(<frame_id>)` next to it (`entity_paths.in_frame`), so it rides the TF

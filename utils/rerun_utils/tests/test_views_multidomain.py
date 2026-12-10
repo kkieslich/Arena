@@ -18,6 +18,8 @@ args = dict(a.split(":=", 1) for a in sys.argv[1:] if ":=" in a)
 ports = [int(args["web_port"]), int(args["grpc_port"])]
 if "DomainMarker" in os.environ:
     pathlib.Path(os.environ["DomainMarker"]).write_text(os.environ.get("ROS_DOMAIN_ID", ""))
+if "ArgsMarker" in os.environ:
+    pathlib.Path(os.environ["ArgsMarker"]).write_text(" ".join(sys.argv[1:]))
 socks = []
 for port in ports:
     s = socket.socket()
@@ -143,3 +145,14 @@ def test_stop_escalates_past_ignored_sigint(isolated_views: Path, monkeypatch: p
     assert views.stop(3, domain_id=31, grace_s=0.15) is True
     assert not v.alive
     assert views.load(3, domain_id=31) is None
+
+
+def test_an_on_demand_view_ends_itself_once_idle_unless_the_caller_says_otherwise(isolated_views: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = isolated_views / "args.txt"
+    monkeypatch.setenv("ArgsMarker", str(marker))
+    views.spawn(4, "/env_4", domain_id=41)
+    assert f"idle_timeout_s:={views.IDLE_TIMEOUT_S}" in marker.read_text().split()
+    views.spawn(5, "/env_5", extras=["idle_timeout_s:=0", "max_rate_hz:=10.0"], domain_id=41)
+    args = marker.read_text().split()
+    assert [a for a in args if a.startswith("idle_timeout_s:=")] == ["idle_timeout_s:=0"]
+    assert "max_rate_hz:=10.0" in args

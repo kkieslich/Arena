@@ -56,14 +56,17 @@ class Stream:
         self._sim_now = sim_now
         self._clock = clock
         self._last: dict[object, float] = {}
+        self._periods: dict[object, float] = {}
         self._waiting: dict[object, Callable[[], None]] = {}
         self._lock = threading.Lock()
+        #: Told every frame data is logged in (`rr.CoordinateFrame`), so tf mirrors the frames drawings need.
+        self.on_frame: Callable[[str], None] | None = None
 
     def offer(self, key: object, thunk: Callable[[], None]) -> None:
         with self._lock:
             now = self._clock()
             self._waiting.pop(key, None)
-            if now - self._last.get(key, -float("inf")) >= self.period:
+            if now - self._last.get(key, -float("inf")) >= self._periods.get(key, self.period):
                 self._last[key] = now
                 thunk()
             else:
@@ -73,19 +76,32 @@ class Stream:
         """Run the waiting thunks whose slot has come."""
         with self._lock:
             now = self._clock()
-            for key in [k for k in self._waiting if now - self._last.get(k, -float("inf")) >= self.period]:
+            for key in [k for k in self._waiting if now - self._last.get(k, -float("inf")) >= self._periods.get(k, self.period)]:
                 self._last[key] = now
                 self._waiting.pop(key)()
 
-    def subscriber[M](self, key: object, cb: Callable[[M], None]) -> RawSubscriber[M]:
-        """A subscription callback that converts and logs only the messages `offer` lets through."""
+    def subscriber[M](self, key: object, cb: Callable[[M], None], max_rate_hz: float | None = None) -> RawSubscriber[M]:
+        """A subscription callback that decodes, converts and logs only the messages `offer` lets through, the key
+        capped lower than the stream at `max_rate_hz` (an uncapped stream stays uncapped)."""
+        if max_rate_hz and self.period > 0:
+            self._periods[key] = max(self.period, 1.0 / max_rate_hz)
         return RawSubscriber(self, key, cb)
 
+    def _note_frames(self, components: tuple[rr.AsComponents, ...]) -> None:
+        if self.on_frame is None:
+            return
+        for component in components:
+            if isinstance(component, rr.CoordinateFrame) and component.frame is not None:
+                for frame in component.frame.as_arrow_array().to_pylist():
+                    self.on_frame(str(frame))
+
     def log(self, entity: str, *components: rr.AsComponents, stamp: Time | None = None) -> None:
+        self._note_frames(components)
         seconds = stamp.sec + stamp.nanosec * 1e-9 if stamp is not None else 0.0
         rr.set_time(TIMELINE, duration=seconds or self._sim_now(), recording=self._recording)
         rr.log(entity, *components, recording=self._recording)
 
     def fixed(self, entity: str, *components: rr.AsComponents) -> None:
         """Log static, which the gRPC server keeps for late viewers after it drops older temporal data."""
+        self._note_frames(components)
         rr.log(entity, *components, static=True, recording=self._recording)

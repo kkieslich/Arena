@@ -21,7 +21,6 @@ from arena_people_msgs.msg import Pedestrians
 from arena_runtime_msgs.msg import AdapterDisplay, RobotDescriptor
 from arena_viz import DisplayKind, StyleSpec
 from builtin_interfaces.msg import Time
-from geometry_msgs.msg import TransformStamped
 from mcap.reader import make_reader
 from mcap.records import Channel, Schema
 from rclpy.serialization import deserialize_message
@@ -497,11 +496,6 @@ class _ReplaySession:
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
         self.tf_children: set[str] = set()
-        # Dynamic tf is mirrored only for the frames something is drawn in and their ancestors; the rest (a crowd's
-        # thousands of per-agent frames) keep their latest transform here until a drawing needs them.
-        self.tf_needed: set[str] = set()
-        self.tf_parent: dict[str, str] = {}
-        self.tf_latest: dict[str, TransformStamped] = {}
         self.series: set[str] = set()
         self.robots: dict[str, _RobotVisualState] = {}
         self.robots_with_cmd_vel: set[str] = set()
@@ -524,21 +518,11 @@ class _ReplaySession:
         return state
 
     def note_frame(self, frame_id: str) -> None:
+        """Draw in `frame_id`: tie it to the origin at the end if it stays a root, mirror its tf (TFMirror.need_frame)."""
         clean = frame_name(frame_id)
         if clean:
             self.used_frames.add(clean)
-            self.need_frame(clean)
-
-    def need_frame(self, frame: str) -> None:
-        """Mirror `frame` and its ancestors from now on, logging the transforms that arrived before they were needed."""
-        pending: list[TransformStamped] = []
-        while frame and frame not in self.tf_needed:
-            self.tf_needed.add(frame)
-            if (latest := self.tf_latest.pop(frame, None)) is not None:
-                pending.append(latest)
-            frame = self.tf_parent.get(frame, "")
-        if pending:
-            self.tf_mirror.on_tf(TFMessage(transforms=pending[::-1]))
+            self.tf_mirror.need_frame(clean)
 
     def note_msg_frame(self, msg: object) -> None:
         header = getattr(msg, "header", None)
@@ -641,21 +625,10 @@ class _ReplaySession:
         self.tf_mirror.on_tf_static(msg)
 
     def on_tf_dynamic(self, msg: TFMessage) -> None:
-        mirrored: list[TransformStamped] = []
         for t in msg.transforms:
-            child = frame_name(t.child_frame_id)
-            if not child:
-                continue
-            self.tf_children.add(child)
-            parent = frame_name(t.header.frame_id)
-            self.tf_parent[child] = parent
-            if child in self.tf_needed:
-                self.need_frame(parent)
-                mirrored.append(t)
-            else:
-                self.tf_latest[child] = t
-        if mirrored:
-            self.tf_mirror.on_tf(TFMessage(transforms=mirrored))
+            if child := frame_name(t.child_frame_id):
+                self.tf_children.add(child)
+        self.tf_mirror.on_tf(msg)
         for t in msg.transforms:
             child = frame_name(t.child_frame_id)
             rstate = self._robot_for_base_frame(child)

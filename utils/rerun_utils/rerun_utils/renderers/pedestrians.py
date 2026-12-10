@@ -19,6 +19,8 @@ from rerun_utils.stream import Stream
 
 RADIUS, HEIGHT = 0.22, 1.7
 WALKING, IDLE = (60, 130, 230), (150, 150, 160)
+#: The roster costs bytes and decoding per person, so a crowd updates at walking pace, not at the stream's cap.
+CROWD_RATE_HZ = 10.0
 
 
 def _label(p: Pedestrian) -> str:
@@ -78,7 +80,8 @@ def render_pedestrians(d: AdapterDisplay, robot: RobotDescriptor | None, ctx: Re
         log_pedestrians(ctx.stream, entity, msg, color)
 
     topic = peds_topic(ctx.env_namespace)
-    ctx.node.create_subscription(Pedestrians, topic, ctx.stream.subscriber(topic, cb), QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
+    sub = ctx.stream.subscriber(topic, cb, max_rate_hz=CROWD_RATE_HZ)
+    ctx.node.create_subscription(Pedestrians, topic, sub, QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
 
 
 def peds_topic(env_namespace: str) -> str:
