@@ -29,6 +29,7 @@ from tf2_msgs.msg import TFMessage
 
 from rerun_utils.blueprint import blueprint
 from rerun_utils.entity_paths import display_path, env_root, frame_name, in_frame
+from rerun_utils.marker_geometry import world_lines
 from rerun_utils.renderers import REGISTRY, RendererCtx
 from rerun_utils.renderers.pedestrians import HEIGHT, IDLE, RADIUS, WALKING, log_pedestrians
 from rerun_utils.renderers.pose import _yaw_to_dir
@@ -922,7 +923,7 @@ class _ReplaySession:
         if not self.has_map_grid and not self.walls_logged and layout.walls:
             self.walls_logged = True
             self.note_frame(sem_frame)
-            walls = rr.LineStrips3D(layout.walls, colors=[(75, 80, 90)], radii=[0.06])
+            walls = world_lines(layout.walls, [(75, 80, 90)] * len(layout.walls))
             self.stream.fixed(f"{env_root(self.env_id)}/world_walls", walls, *in_frame(sem_frame))
             self.world.add(sem_frame, walls)
 
