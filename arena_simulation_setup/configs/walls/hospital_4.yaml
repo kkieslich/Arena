@@ -1,0 +1,11 @@
+main:
+  - material: Mortar
+    height: 2
+    z: 0
+  - tile:
+      - model: Hospital/SM_Shelf_06f
+        orientation: 0.0 # rotate 90 degrees
+        y: 0.1
+        z: 1
+    every: 5
+    width: 3

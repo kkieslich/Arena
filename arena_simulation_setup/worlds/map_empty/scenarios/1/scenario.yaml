@@ -1,0 +1,13 @@
+format: arena-scenario/2
+objects:
+- {name: shelf1, model: SquareShelf, pose: [13.0, 11.0, -0.5]}
+- {name: shelf2, model: SquareShelf, pose: [12.0, 12.0, -0.5]}
+- {name: shelf3, model: SquareShelf, pose: [14.0, 10.0, -0.5]}
+humans:
+- {name: '1', model: arenian, waypoints: [[2.0, 14.0, 0.0], [14.0, 2.0, 0.0]], pose: [14.0, 2.0, 0.0], hunav: {type: adult}}
+- {name: '2', model: arenian, waypoints: [[8.0, 2.0, 0.0], [8.0, 2.0, 0.0]], pose: [2.0, 8.0, 0.0], hunav: {type: adult}}
+- {name: '3', model: arenian, waypoints: [[2.0, 8.0, 0.0], [8.0, 2.0, 0.0]], pose: [8.0, 2.0, 0.0], hunav: {type: adult}}
+robots:
+- start: [24.0, 20.0, 0.7]
+  phases:
+  - {goto: [2.0, 2.0, 0.0]}

@@ -1,0 +1,72 @@
+# arena update checks out the pinned commit, then moves <branch> onto it (git switch -C).
+# A branch with unpushed commits the pin lacks is kept: switched to when it is ahead of the pin, else left beside a detached pin.
+[submodule "arena_tools"]
+	path = arena_tools
+	url = https://github.com/voshch/arena-tools.git
+	branch = main
+	update = checkout
+[submodule "arena_evaluation"]
+	path = arena_evaluation
+	url = https://github.com/kkieslich/arena-evaluation.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_isaac"]
+	path = arena_isaac
+	url = https://github.com/Arena-Rosnav/arena-isaac
+	branch = isaac6.1.0
+	update = checkout
+[submodule "arena_training"]
+	path = arena_training
+	url = https://github.com/Arena-Rosnav/Arena-Training.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_planners"]
+	path = arena_planners
+	url = https://github.com/kkieslich/arena_planners.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_robots"]
+	path = arena_robots
+	url = https://github.com/kkieslich/arena_robots.git
+	branch = jazzy
+	update = checkout
+[submodule "humansim"]
+	path = humansim
+	url = https://github.com/kkieslich/humansim.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_auditory"]
+	path = arena_auditory
+	url = https://github.com/voshch/arena-auditory.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_assets"]
+	path = arena_assets
+	url = https://github.com/kkieslich/arena-assets.git
+	branch = master
+	update = checkout
+[submodule "arena_hearing"]
+	path = arena_hearing
+	url = https://github.com/voshch/arena-hearing.git
+	branch = jazzy
+	update = checkout
+[submodule "arena_mujoco"]
+	path = arena_mujoco
+	url = https://github.com/voshch/arena-mujoco.git
+	branch = jazzy
+	update = checkout
+[submodule "flatsim"]
+	path = flatsim
+	url = https://github.com/voshch/flatsim.git
+	branch = jazzy
+	update = checkout
+[submodule "utils/arena_rclpy_mixins"]
+	path = utils/arena_rclpy_mixins
+	url = https://github.com/kkieslich/arena-rclpy-mixins.git
+	branch = jazzy
+	update = checkout
+[submodule "task_layers/casper"]
+	path = task_layers/casper
+	url = https://github.com/voshch/arena-casper.git
+	branch = jazzy
+	update = checkout

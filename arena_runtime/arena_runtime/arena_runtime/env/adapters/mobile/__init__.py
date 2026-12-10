@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import math
+import time
+import typing
+from typing import TYPE_CHECKING, ClassVar
+
+import geometry_msgs.msg
+import nav_msgs.msg
+import rclpy.qos
+from arena_viz.kinds import DisplayKind
+from arena_viz.style import StyleSpec
+
+from arena_runtime.env.adapters import ADAPTERS, Adapter, AdapterDisplayHint
+from arena_runtime.env.robot_manager.collision_tracker import CollisionTrackerNode
+
+if TYPE_CHECKING:
+    from arena_runtime.env.adapters import ResetContext
+    from arena_runtime.env.request import GoToPhase
+    from arena_runtime.env.robot_manager.robot_manager import RobotManager
+
+_TRAIL_STEP = 0.05
+_TRAIL_POINTS = 2000
+_TRAIL_QOS = rclpy.qos.QoSProfile(depth=1, durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL)
+#: wall seconds between two looks at the robot's pose for the trail (0.2 m apart at 2 m/s and real time); a wall timer,
+#: not a sim-time one: a sim-time rclpy timer that falls behind is re-dispatched over and over by the EventsExecutor
+_TRAIL_SAMPLE_S = 0.1
+#: wall seconds between two sends of a grown trail; a 2000-pose Path costs ~8 ms to send
+_TRAIL_SEND_S = 0.5
+
+
+class MobileAdapter(Adapter):
+    mappings: ClassVar[frozenset[str]] = frozenset({"static"})
+
+    def __init__(self, robot_manager: RobotManager, **kwargs: object):
+        mapping = kwargs.get("mapping", "static")
+        if mapping not in self.mappings:
+            raise ValueError(f"{robot_manager.namespace}: robot.mobile.mapping:={mapping} is not supported by the {self.kind} adapter, which maps {sorted(self.mappings)}")
+        super().__init__(robot_manager, **kwargs)
+        self._trail = nav_msgs.msg.Path()
+        self._trail.header.frame_id = "map"
+        self._trail_start = self.rm.start_pos
+        self._trail_grown = False
+        self._trail_sent_at = -math.inf
+        self._trail_sent_to = 0
+        self._trail_pub = self.rm.node.create_publisher(nav_msgs.msg.Path, str(self.rm.namespace("trail")), _TRAIL_QOS)
+        self._trail_timer = self.rm.node.wall_timer(_TRAIL_SAMPLE_S, self._extend_trail)
+        self.rm.watch(self._restart_trail)
+        self._collision: CollisionTrackerNode | None = None
+        mobile = self.rm.caps.mobile
+        polys = mobile.polygons_dict
+        footprint = mobile.footprint
+        if footprint is None:
+            self.rm.node.get_logger().warning(f'{self.rm.namespace}: the URDF has no ground collision outline and no footprint is set, collisions are not tracked')
+        if not polys and footprint is None:
+            return
+        self._collision = CollisionTrackerNode(self.rm, polys or {}, footprint=footprint)
+        self._collision_executor().add_node(self._collision)
+
+    def _collision_executor(self) -> typing.Any:  # noqa: ANN401
+        """The env's side executor (its own thread, see `SideExecutor`), else the env node's executor (a host without one)."""
+        side = getattr(self.rm.node, "side_executor", None)
+        return side if side is not None else self.rm.node.executor
+
+    @property
+    def controls_orientation(self) -> bool:
+        return True
+
+    @property
+    def goal_inputs(self) -> tuple[str, ...]:
+        """Goal inputs the planner receives, `pose` and/or `instruction`."""
+        return ("pose",)
+
+    @property
+    def instruction(self) -> dict[str, str] | None:
+        """`source` and `text` of the instruction given for the current phase, None without one."""
+        return None
+
+    cap_displays: ClassVar[tuple[AdapterDisplayHint, ...]] = (
+        *Adapter.cap_displays,
+        AdapterDisplayHint(
+            name="Collisions",
+            topic="{ns}/collision_markers",
+            topic_type="visualization_msgs/MarkerArray",
+            kind=DisplayKind.MARKER_ARRAY,
+        ),
+        AdapterDisplayHint(
+            name="Goal Pose",
+            topic="{ns}/goal_pose",
+            topic_type="geometry_msgs/PoseStamped",
+            kind=DisplayKind.POSE,
+        ),
+        AdapterDisplayHint(
+            name="Plan",
+            topic="{ns}/plan",
+            topic_type="nav_msgs/Path",
+            kind=DisplayKind.PATH,
+            style_json=StyleSpec(alpha=0.5, line_width=0.03).to_json(),
+            topic_must_exist=True,
+            robot_colored=True,
+        ),
+        AdapterDisplayHint(
+            name="Trail",
+            topic="{ns}/trail",
+            topic_type="nav_msgs/Path",
+            kind=DisplayKind.PATH,
+            style_json=StyleSpec(line_width=0.04).to_json(),
+            robot_colored=True,
+        ),
+    )
+
+    def _extend_trail(self) -> None:
+        """Add the robot's pose to the trail every `_TRAIL_SAMPLE_S` (wall) once it moved `_TRAIL_STEP`, and send it.
+
+        A viz topic nothing records: it was extended and sent on every odometry message the robot moved (30 Hz at 2 m/s),
+        a coroutine per message on the env executor and ~8 ms per send once 100 m were driven."""
+        pose = self.rm.pose
+        if pose is not None:
+            poses = self._trail.poses
+            assert isinstance(poses, list)
+            if not poses or math.hypot(pose.position.x - poses[-1].pose.position.x, pose.position.y - poses[-1].pose.position.y) >= _TRAIL_STEP:
+                point = geometry_msgs.msg.PoseStamped()
+                point.header.frame_id = "map"
+                point.pose = pose.to_msg()
+                poses.append(point)
+                del poses[:-_TRAIL_POINTS]
+                self._trail_grown = True
+        self._send_trail()
+
+    def _send_trail(self) -> None:
+        """Send the trail only while the topic has a subscriber: at once to a new one, else a grown trail at most every `_TRAIL_SEND_S` (wall)."""
+        subscribers = self._trail_pub.get_subscription_count()
+        if subscribers == 0:
+            self._trail_sent_to = 0
+            return
+        if subscribers > self._trail_sent_to or (self._trail_grown and time.monotonic() - self._trail_sent_at >= _TRAIL_SEND_S):
+            self._publish_trail()
+
+    def _restart_trail(self, robot: RobotManager) -> None:
+        if robot.start_pos is self._trail_start:
+            return
+        self._trail_start = robot.start_pos
+        self._trail.poses = []
+        self._publish_trail()
+
+    def _publish_trail(self) -> None:
+        self._trail.header.stamp = self.rm.node.sim_time.to_msg()
+        self._trail_pub.publish(self._trail)
+        self._trail_grown = False
+        self._trail_sent_at = time.monotonic()
+        self._trail_sent_to = self._trail_pub.get_subscription_count()
+
+    async def teardown(self) -> None:
+        self.rm.node.destroy_timer(self._trail_timer)
+        self.rm.node.destroy_publisher(self._trail_pub)
+        if self._collision is not None:
+            self._collision_executor().remove_node(self._collision)
+            self._collision.shutdown()
+            self._collision = None
+        await super().teardown()
+
+    async def on_reset(self, robot: RobotManager, ctx: ResetContext) -> None:
+        if ctx.start_pose is not None:
+            await robot.move(ctx.start_pose)
+
+    def _resolve_tolerances(self, phase: GoToPhase, robot: RobotManager) -> tuple[float, float]:
+        """Effective (distance, yaw) tolerances, resolved exactly as the tier-3
+        completion check resolves them."""
+        assert phase.tolerance_radius is not None and phase.tolerance_angle is not None
+        return phase.tolerance_radius, phase.tolerance_angle if self.controls_orientation else 0.0
+
+    async def publish_goal_loop(self) -> None:
+        """Republish `<ns>/goal_pose` at 1Hz until the goal object changes. Override to noop if the adapter has its own goal transport."""
+        rm = self.rm
+        target = rm._goal_pos  # noqa: SLF001
+
+        def publish() -> None:
+            msg = geometry_msgs.msg.PoseStamped()
+            msg.header.frame_id = "map"
+            msg.header.stamp = rm.node.sim_time.to_msg()
+            msg.pose = target.to_msg()
+            rm._goal_pub.publish(msg)  # noqa: SLF001
+
+        publish()
+        with rm.node.sim_time_rate(1.0, 60) as (done, rate):
+            while not done.is_set():
+                await rate.get()
+                if rm._goal_pos is not target:  # noqa: SLF001
+                    break
+                publish()
+
+
+@ADAPTERS["mobile"].register("nav2")
+def _load_nav2() -> type[Adapter]:
+    from .nav2 import Nav2Adapter
+
+    return Nav2Adapter
+
+
+@ADAPTERS["mobile"].register("meshnav")
+def _load_meshnav() -> type[Adapter]:
+    from .meshnav import MeshNavAdapter
+
+    return MeshNavAdapter
+
+
+@ADAPTERS["mobile"].register("external")
+def _load_external() -> type[Adapter]:
+    from .external import ExternalAdapter
+
+    return ExternalAdapter
+
+
+@ADAPTERS["mobile"].register("manual")
+def _load_manual() -> type[Adapter]:
+    from .manual import ManualAdapter
+
+    return ManualAdapter
+
+
+@ADAPTERS["mobile"].register("rosnav_rl")
+def _load_rosnav_rl() -> type[Adapter]:
+    from .rosnav_rl import RosnavRlAdapter
+
+    return RosnavRlAdapter
+
+
+@ADAPTERS["mobile"].register("drl")
+def _load_drl() -> type[Adapter]:
+    from .drl import DrlAdapter
+
+    return DrlAdapter
+
+
+@ADAPTERS["mobile"].register("vla")
+def _load_vla() -> type[Adapter]:
+    from .vla import VlaAdapter
+
+    return VlaAdapter
+
+
+@ADAPTERS["mobile"].register("none")
+def _load_none() -> type[Adapter]:
+    from .none import NoneAdapter
+
+    return NoneAdapter
+
+
+@ADAPTERS["mobile"].register("test-collision")
+def _load_test_collision() -> type[Adapter]:
+    from .test_collision import TestCollisionAdapter
+
+    return TestCollisionAdapter

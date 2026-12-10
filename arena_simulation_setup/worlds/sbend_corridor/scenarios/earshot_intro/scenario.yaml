@@ -1,0 +1,9 @@
+format: arena-scenario/2
+humans:
+- name: passer
+  model: casual_female_caucasian_young
+  pose: [1.5, 3.2, 1.5708]
+  agent: {agent_type: adult, desired_velocity: 1.2}
+  waypoints: [[1.5, 6.6, 1.5708], [8.5, 6.6, 0.0], [8.5, 11.5, 1.5708], [1.5, 11.5, 3.14159]]
+robots:
+- {start: [3.5, 6.5, 0.0], phases: []}

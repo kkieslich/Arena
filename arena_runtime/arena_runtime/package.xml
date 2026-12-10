@@ -1,0 +1,65 @@
+<?xml version='1.0' encoding='utf-8'?>
+<package format="3">
+  <name>arena_runtime</name>
+  <version>0.0.0</version>
+  <description>Simulator engine, world driver and the per-env node with its episode loop</description>
+  <maintainer email="dev@voshch.dev">voshch</maintainer>
+  <license>TODO</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>ros_gz_sim</depend>
+  <depend>ros_gz_interfaces</depend>
+  <depend>gz_transport_vendor</depend>
+  <depend>gz_msgs_vendor</depend>
+
+  <exec_depend>arena_rclpy_mixins</exec_depend>
+  <exec_depend>arena_robots</exec_depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
+  <exec_depend>control_msgs</exec_depend>
+  <exec_depend>joint_state_topic_hardware_interface</exec_depend>
+  <exec_depend>arena_simulation_setup</exec_depend>
+  <exec_depend>arena_runtime_msgs</exec_depend>
+  <exec_depend>rosgraph_msgs</exec_depend>
+  <exec_depend>viewport_control_msgs</exec_depend>
+  <exec_depend>arena_people_msgs</exec_depend>
+  <exec_depend>isaacsim_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>arena_mujoco_msgs</exec_depend>
+  <exec_depend>arena_mcp</exec_depend>
+  <exec_depend>arena_cam_msgs</exec_depend>
+  <exec_depend>interactive_markers</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>arena_assets</exec_depend>
+  <exec_depend>arena_bringup</exec_depend>
+  <exec_depend>arena_planners</exec_depend>
+  <exec_depend>arena_robots_msgs</exec_depend>
+  <exec_depend>arena_viz</exec_depend>
+  <exec_depend>builtin_interfaces</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>arena_humansim</exec_depend>
+  <exec_depend>arena_humansim_msgs</exec_depend>
+  <exec_depend>pose_to_tf</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>rosidl_runtime_py</exec_depend>
+
+  <test_depend>python3-hypothesis</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

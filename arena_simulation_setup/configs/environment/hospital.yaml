@@ -1,0 +1,47 @@
+groups:
+  # - name: "patient_room"
+  #   margin: 3
+  #   rotations: [0,180]
+  #   size: [2,2]
+  #   entities:
+  #     static:
+  #     - position: [0,0,0]
+  #       model: Hospital/SM_HospitalBed_01b
+  #     - position: [-0.75,1,0]
+  #       model: Hospital/SM_BedSideTable_01b
+  #     - position: [0,-0.5,90]
+  #       model: Hospital/Privacy_Curtain_Rail
+        
+  # - name: "hospital_office"
+  #   margin: 4
+  #   size: [2.0, 2.0] # or compute this otf (as area of obstacles plus some padding)
+  #   rotations: [-90, 90]
+  #   entities:
+  #     static:
+  #       - position: [0.0, 0.0, 0.0]
+  #         model: Office/Table_Work_Security
+  #       - position: [1, 0, -90]
+  #         model: Office/Chair_Office
+  #       - position: [1,2,90]
+  #         model: retail_shelfA
+  #       - position: [0,2,90]
+  #         model: retail_shelfA
+  #       - position: [0,-2,90]
+  #         model: retail_shelfA
+  #       - position: [1,-2,90]
+  #         model: retail_shelfA
+
+  - name: hospital_reception
+    margin: 5
+    size: [10.0,10.0]
+    rotations: [0]
+    entities:
+      static:
+      - position: [10,2.0,90]
+        model: Hospital/Reception_Counter
+      - position: [-7,12,-90]
+        model: vending_machine
+      - position: [-6,12,-90]
+        model: vending_machine
+      - position: [-5,12,-90]
+        model: vending_machine

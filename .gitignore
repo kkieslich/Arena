@@ -1,0 +1,101 @@
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# OS
+.DS_Store
+.directory
+
+# Build directory
+build/
+
+# tmp
+*.vim
+*.swp
+*.bak*
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+#vscode
+.vscode/
+.env
+**/.vscode
+
+#dolphin
+
+/**/__pycache__
+
+*.bkup
+*.log
+*install/
+*log/
+
+# markers
+/.installed
+
+# folders
+/_assets
+arena_simulation_setup/assets/*/Animation/
+arena_simulation_setup/worlds/*/assets/*/Animation/
+.venv/
+
+# Local development and test artifacts
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+
+# agents
+/arena_training/agents/
+
+# Generated acoustics inputs and recording outputs. Keep recorder source tracked.
+/arena_simulation_setup/acoustics/worlds/
+/arena_simulation_setup/acoustics/generated/
+/data/audio_train_set/
+/data/audio_train_set_test/
+
+/.uv-workspace/
+
+# FLOWEDIT run scenarios: `flowedit run` and `flowedit suite` write one per crowd settings digest (and robot task digest) and seed into a shipped world, a sweep or suite makes them again
+/arena_simulation_setup/worlds/*/scenarios/flowedit_*_????????_s[0-9]*/
+/arena_simulation_setup/worlds/*/scenarios/flowedit_*_????????_r????????_s[0-9]*/
+
+# the writable local asset root ($ARENA_ASSETS_DIR_LOCAL, _assets/_local links here): saved and edited worlds, layout copies, `flowedit generate` manifests
+/arena_simulation_setup/assets/worlds/
+/arena_simulation_setup/assets/flowedit/

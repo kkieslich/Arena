@@ -1,0 +1,28 @@
+robots:
+- start:
+  - 27.5
+  - 15.945
+  - -2.937
+  goal:
+  - 2.5
+  - 10.755
+  - -2.937
+dynamic:
+- name: partner_0
+  model: Office/office_female_caucasian_young
+  pose:
+  - 22.029
+  - 19.753
+  - -2.155
+  agent:
+    agent_type: ./partner_0.yaml
+    desired_velocity: 1.2
+- name: partner_1
+  model: worker_male_caucasian_young
+  pose:
+  - 14.743
+  - 8.743
+  - 0.986
+  agent:
+    agent_type: ./partner_1.yaml
+    desired_velocity: 1.2

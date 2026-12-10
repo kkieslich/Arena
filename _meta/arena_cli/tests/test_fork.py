@@ -1,0 +1,575 @@
+"""Tests for fork releases, pruning, domain allocation and lane arguments against real trees and git repos."""
+
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import time
+from collections.abc import Iterator
+
+import pytest
+
+from arena_cli import fork
+from arena_cli.common import CLIError
+
+STORE_ENTRY = "0f" * 32
+GIT_ENV = {
+    **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@t",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@t",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], env=GIT_ENV, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def write(path: pathlib.Path, text: str) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.fixture
+def ws(tmp_path: pathlib.Path) -> Iterator[pathlib.Path]:
+    """A workspace with a committed repo in src, a planner venv in build, an install and a venv, set as ARENA_WS_DIR with the repo as ARENA_DIR."""
+    root = tmp_path / "ws"
+    repo = root / "src" / "Arena"
+    write(repo / "pkg" / "a.py", "a = 1\n")
+    write(repo / "pkg" / "b.py", "b = 2\n")
+    write(repo / "_assets" / "big.bin", "asset\n")
+    write(repo / ".venv" / "ignored", "x\n")
+    git(repo, "init", "-q", "-b", "jazzy")
+    git(repo, "add", "pkg")
+    git(repo, "commit", "-q", "-m", "init")
+    write(root / ".uv" / "venvs" / STORE_ENTRY / "pyvenv.cfg", "home = /usr\n")
+    (root / "build" / "planner").mkdir(parents=True)
+    (root / "build" / "planner" / "venv").symlink_to(f"/opt/arena_ws/.venvs/{STORE_ENTRY}")
+    write(root / "build" / "plain" / "colcon_build.rc", "0\n")
+    write(root / "build" / ".uv-cache" / "blob", "cache\n")
+    write(root / "install" / "pkg" / "share" / "pkg" / "package.xml", "<package/>\n")
+    write(root / "venv" / "bin" / "python3", "py\n")
+    (root / ".uv-python").mkdir()
+    keys = ("ARENA_WS_DIR", "ARENA_DIR", "ARENA_VENV_DIR", "ARENA_FORK", "ARENA_FORK_DOMAIN_BASE", "ARENA_IMAGE_TAG", "ARENA_RELEASE", "ARENA_FORKS_DIR")
+    saved = {k: os.environ.get(k) for k in keys}
+    os.environ.update({"ARENA_WS_DIR": str(root), "ARENA_DIR": str(repo), "ARENA_VENV_DIR": str(root / "venv")})
+    for key in ("ARENA_FORK", "ARENA_FORK_DOMAIN_BASE", "ARENA_RELEASE", "ARENA_FORKS_DIR"):
+        os.environ.pop(key, None)
+    os.environ["ARENA_IMAGE_TAG"] = saved["ARENA_IMAGE_TAG"] or "arena-test"
+    try:
+        yield root
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def releases(ws: pathlib.Path) -> pathlib.Path:
+    return ws / "build" / ".forks" / "releases"
+
+
+def age(release: pathlib.Path) -> None:
+    old = time.time() - 2 * fork._PRUNE_GRACE_S
+    os.utime(release / "release.json", (old, old))
+
+
+def same_inode(a: pathlib.Path, b: pathlib.Path) -> bool:
+    return os.path.samestat(os.lstat(a), os.lstat(b))
+
+
+def add_fork(ws: pathlib.Path, name: str, release: str, domain: int, kept: bool = True) -> None:
+    root = ws / "build" / ".forks" / name
+    write(root / "release", f"{release}\n")
+    write(root / "domain", f"{domain}\n")
+    if kept:
+        (root / "kept").touch()
+
+
+def test_freeze_hardlinks_files_unchanged_since_previous_release(tmp_path: pathlib.Path) -> None:
+    src, prev, dst = tmp_path / "src", tmp_path / "prev", tmp_path / "dst"
+    write(src / "same.txt", "same\n")
+    write(src / "edited.txt", "new content\n")
+    fork._freeze(str(src), str(prev), None, fork._walk(str(src)), True)
+    write(src / "edited.txt", "newer content, longer\n")
+    part = fork._freeze(str(src), str(dst), str(prev), fork._walk(str(src)), True)
+    assert same_inode(dst / "same.txt", prev / "same.txt")
+    assert not same_inode(dst / "edited.txt", prev / "edited.txt")
+    assert (dst / "edited.txt").read_text() == "newer content, longer\n"
+    assert (part.files, part.changed, part.bytes) == (2, 1, len("newer content, longer\n"))
+
+
+def test_freeze_detects_same_size_edit_by_content(tmp_path: pathlib.Path) -> None:
+    src, prev, dst = tmp_path / "src", tmp_path / "prev", tmp_path / "dst"
+    write(src / "f.txt", "aaaa\n")
+    fork._freeze(str(src), str(prev), None, fork._walk(str(src)), True)
+    write(src / "f.txt", "bbbb\n")
+    os.utime(src / "f.txt", ns=(0, 0))
+    part = fork._freeze(str(src), str(dst), str(prev), fork._walk(str(src)), True)
+    assert (dst / "f.txt").read_text() == "bbbb\n"
+    assert part.changed == 1
+
+
+def test_freeze_by_mtime_carries_a_touched_stamp_newer_than_its_sources(tmp_path: pathlib.Path) -> None:
+    src, prev, dst = tmp_path / "src", tmp_path / "prev", tmp_path / "dst"
+    write(src / "venv_build.stamp", "")
+    os.utime(src / "venv_build.stamp", ns=(10**18, 10**18))
+    fork._freeze(str(src), str(prev), None, fork._walk(str(src)), False)
+    os.utime(src / "venv_build.stamp", ns=(2 * 10**18, 2 * 10**18))
+    part = fork._freeze(str(src), str(dst), str(prev), fork._walk(str(src)), False)
+    assert not same_inode(dst / "venv_build.stamp", prev / "venv_build.stamp")
+    assert (dst / "venv_build.stamp").stat().st_mtime_ns == 2 * 10**18
+    assert part.changed == 1
+
+
+def test_freeze_by_content_links_a_touched_unchanged_file(tmp_path: pathlib.Path) -> None:
+    src, prev, dst = tmp_path / "src", tmp_path / "prev", tmp_path / "dst"
+    write(src / "weights.yaml", "w\n")
+    fork._freeze(str(src), str(prev), None, fork._walk(str(src)), True)
+    os.utime(src / "weights.yaml", ns=(2 * 10**18, 2 * 10**18))
+    part = fork._freeze(str(src), str(dst), str(prev), fork._walk(str(src)), True)
+    assert same_inode(dst / "weights.yaml", prev / "weights.yaml")
+    assert part.changed == 0
+
+
+def test_freeze_recreates_symlinks_without_following_them(tmp_path: pathlib.Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    write(tmp_path / "store" / "entry" / "lib.so", "lib\n")
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "venv").symlink_to(tmp_path / "store" / "entry")
+    write(src / "plain.txt", "plain\n")
+    (src / "link").symlink_to("plain.txt")
+    part = fork._freeze(str(src), str(dst), None, fork._walk(str(src)), True)
+    assert os.readlink(dst / "pkg" / "venv") == str(tmp_path / "store" / "entry")
+    assert not same_inode(dst / "plain.txt", src / "plain.txt")
+    assert os.readlink(dst / "link") == "plain.txt"
+    assert (part.files, part.changed, part.bytes) == (3, 3, len("plain\n"))
+
+
+def test_freeze_without_destination_only_counts(tmp_path: pathlib.Path) -> None:
+    src, prev = tmp_path / "src", tmp_path / "prev"
+    write(src / "f.txt", "f\n")
+    fork._freeze(str(src), str(prev), None, fork._walk(str(src)), True)
+    write(src / "g.txt", "g\n")
+    part = fork._freeze(str(src), None, str(prev), fork._walk(str(src)), True)
+    assert (part.files, part.changed) == (2, 1)
+    assert sorted(os.listdir(tmp_path)) == ["prev", "src"]
+
+
+def test_freeze_leaves_pycache_and_git_out_of_counts(tmp_path: pathlib.Path) -> None:
+    src = tmp_path / "src"
+    write(src / "__pycache__" / "m.pyc", "c\n")
+    write(src / ".git" / "HEAD", "ref\n")
+    write(src / "m.py", "m\n")
+    part = fork._freeze(str(src), str(tmp_path / "dst"), None, fork._walk(str(src)), True)
+    assert (part.files, part.changed) == (1, 1)
+    assert (tmp_path / "dst" / "__pycache__" / "m.pyc").is_file()
+
+
+def test_walk_prunes_tool_dirs_and_top_level_skips(tmp_path: pathlib.Path) -> None:
+    for rel in (".venv/x", ".ruff_cache/x", "Arena/_assets/x", "Arena/keep/x", "Arena/.pytest_cache/x", "deep/Arena/_assets/x"):
+        write(tmp_path / rel, "x\n")
+    files = sorted(rel for rel, is_dir in fork._walk(str(tmp_path), skip_top=frozenset({"Arena/_assets"})) if not is_dir)
+    assert files == ["Arena/keep/x", "deep/Arena/_assets/x"]
+
+
+def test_without_git_stores_drops_objects_and_worktrees_and_records_stores(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "Arena"
+    sub = repo / "sub"
+    git(tmp_path, "init", "-q", str(repo))
+    git(tmp_path, "init", "-q", str(sub))
+    write(repo / ".git" / "worktrees" / "wt" / "HEAD", "x\n")
+    write(repo / "objects" / "plain.txt", "not a git store\n")
+    stores: list[str] = []
+    kept = [rel for rel, _ in fork._without_git_stores(str(tmp_path), fork._walk(str(tmp_path)), stores)]
+    assert sorted(stores) == ["Arena/.git/objects", "Arena/sub/.git/objects"]
+    assert "Arena/.git/objects" in kept
+    assert not any(rel.startswith(("Arena/.git/objects/", "Arena/.git/worktrees")) for rel in kept)
+    assert "Arena/objects/plain.txt" in kept
+    assert "Arena/.git/HEAD" in kept
+
+
+def test_without_git_stores_keeps_object_stores_whole_for_a_fork(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "Arena"
+    git(tmp_path, "init", "-q", str(repo))
+    write(repo / ".git" / "worktrees" / "wt" / "HEAD", "x\n")
+    write(repo / ".git" / "objects" / "info" / "alternates", "/opt/arena_ws/.dev-src/Arena/.git/objects\n")
+    write(repo / ".git" / "objects" / "ab" / "cdef", "object\n")
+    stores: list[str] = []
+    kept = [rel for rel, _ in fork._without_git_stores(str(tmp_path), fork._walk(str(tmp_path)), stores, keep_objects=True)]
+    assert stores == []
+    assert {"Arena/.git/objects/ab/cdef", "Arena/.git/objects/info/alternates"} <= set(kept)
+    assert not any(rel.startswith("Arena/.git/worktrees") for rel in kept)
+
+
+def as_fork(ws: pathlib.Path, name: str, release: str) -> None:
+    os.environ.update({"ARENA_FORK": name, "ARENA_RELEASE": release, "ARENA_FORKS_DIR": str(ws / "build" / ".forks")})
+
+
+def test_release_of_a_fork_keeps_its_commits_and_leaves_latest_alone(ws: pathlib.Path) -> None:
+    dev = fork._release()
+    as_fork(ws, "a", dev)
+    repo = ws / "src" / "Arena"
+    write(repo / "pkg" / "a.py", "a = 10\n")
+    git(repo, "commit", "-q", "-am", "fork commit")
+    write(repo / "pkg" / "c.py", "c = 3\n")
+    made = fork._release()
+    rel = releases(ws) / made
+    meta = json.loads((rel / "release.json").read_text())
+    assert (meta["from"], meta["parent"]) == ("a", dev)
+    assert fork._latest() == dev
+    assert git(rel / "src" / "Arena", "log", "-1", "--format=%s") == "fork commit"
+    assert (rel / "src" / "Arena" / "pkg" / "c.py").read_text() == "c = 3\n"
+    assert same_inode(rel / "src" / "Arena" / "pkg" / "b.py", releases(ws) / dev / "src" / "Arena" / "pkg" / "b.py")
+    assert fork._release_ids() == sorted([dev, made])
+
+
+def test_release_of_an_unchanged_fork_is_its_own_release_not_the_latest(ws: pathlib.Path) -> None:
+    first = fork._release()
+    a = ws / "src" / "Arena" / "pkg" / "a.py"
+    write(a, "a = 10\n")
+    second = fork._release()
+    assert fork._latest() == second
+    write(a, "a = 1\n")
+    as_fork(ws, "a", first)
+    assert fork._release() == first
+    assert fork._latest() == second
+
+
+def test_release_inside_a_fork_without_the_forks_mount_is_refused(ws: pathlib.Path) -> None:
+    as_fork(ws, "old", "20200101-000000")
+    os.environ["ARENA_FORKS_DIR"] = str(ws / "no-mount")
+    with pytest.raises(CLIError, match="does not see"):
+        fork._release()
+
+
+def mounted_parts(ws: pathlib.Path, at: pathlib.Path) -> dict[str, str]:
+    """Copy the workspace's parts to one root each under at, as the snapshot helper mounts a fork's volumes."""
+    parts = {"src": ws / "src", "build": ws / "build", "install": ws / "install", "venv": ws / "venv", "uv-python": ws / ".uv-python"}
+    for part, path in parts.items():
+        shutil.copytree(path, at / part, symlinks=True)
+    return {part: str(at / part) for part in parts}
+
+
+def test_snapshot_of_mounted_fork_parts_keeps_its_commits_and_edits(ws: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    dev = fork._release()
+    roots = mounted_parts(ws, tmp_path / "mounted")
+    repo = pathlib.Path(roots["src"]) / "Arena"
+    write(repo / "pkg" / "a.py", "a = 10\n")
+    git(repo, "commit", "-q", "-am", "fork commit")
+    write(repo / "pkg" / "c.py", "c = 3\n")
+    with fork._releases_lock():
+        made = fork._snapshot(roots, dev, "old")
+    rel = releases(ws) / made
+    meta = json.loads((rel / "release.json").read_text())
+    assert (meta["from"], meta["parent"]) == ("old", dev)
+    assert meta["repos"] == {"Arena": {"head": git(repo, "rev-parse", "HEAD"), "dirty": False}}
+    assert fork._latest() == dev
+    assert git(rel / "src" / "Arena", "log", "-1", "--format=%s") == "fork commit"
+    assert (rel / "src" / "Arena" / "pkg" / "c.py").read_text() == "c = 3\n"
+    assert same_inode(rel / "build" / "plain" / "colcon_build.rc", releases(ws) / dev / "build" / "plain" / "colcon_build.rc")
+    assert (rel / "src" / "Arena" / ".venv" / "bin" / "python3").read_text() == "py\n"
+    assert not (rel / "build" / ".uv-cache").exists()
+    assert (rel / ".built").is_file()
+
+
+def test_snapshot_of_unchanged_mounted_fork_parts_is_the_fork_release(ws: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    dev = fork._release()
+    roots = mounted_parts(ws, tmp_path / "mounted")
+    with fork._releases_lock():
+        assert fork._snapshot(roots, dev, "old") == dev
+    assert fork._release_ids() == [dev]
+
+
+def test_split_from_takes_the_source_out_of_the_arguments() -> None:
+    assert fork._split_from(["b", "--from", "a"]) == ("a", ["b"])
+    assert fork._split_from(["--from=a", "b"]) == ("a", ["b"])
+    assert fork._split_from(["b"]) == (None, ["b"])
+    with pytest.raises(CLIError, match="needs a value"):
+        fork._split_from(["b", "--from"])
+
+
+def test_new_inside_a_fork_refuses_another_source_and_stray_arguments(ws: pathlib.Path) -> None:
+    as_fork(ws, "a", "20200101-000000")
+    with pytest.raises(CLIError, match="this is fork a, it forks only itself"):
+        fork.new(["b", "--from", "other"])
+    with pytest.raises(CLIError, match="unexpected argument --lanes"):
+        fork.new(["b", "--lanes", "2"])
+    with pytest.raises(CLIError, match="unexpected argument c"):
+        fork.new(["b", "c"])
+
+
+def test_new_from_a_fork_only_creates(ws: pathlib.Path) -> None:
+    add_fork(ws, "a", "20200101-000000", 20)
+    add_fork(ws, "b", "20200101-000000", 21)
+    with pytest.raises(CLIError, match="no fork 'zz' to fork from"):
+        fork.new(["c", "--from", "zz"])
+    with pytest.raises(CLIError, match="fork b exists, --from only creates"):
+        fork.new(["b", "--from", "a"])
+
+
+def test_release_freezes_every_part_and_reuses_a_matching_release(ws: pathlib.Path) -> None:
+    first = fork._release()
+    rel = releases(ws) / first
+    meta = json.loads((rel / "release.json").read_text())
+    assert fork._latest() == first
+    assert (meta["parent"], meta["format"]) == (None, fork._FORMAT)
+    assert meta["repos"] == {"Arena": {"head": git(ws / "src" / "Arena", "rev-parse", "HEAD"), "dirty": False}}
+    assert (rel / "src" / "Arena" / "pkg" / "a.py").read_text() == "a = 1\n"
+    assert os.listdir(rel / "src" / "Arena" / "_assets") == []
+    assert not (rel / "src" / "Arena" / ".venv" / "ignored").exists()
+    assert os.listdir(rel / "src" / "Arena" / ".git" / "objects") == ["info"]
+    assert (rel / "src" / "Arena" / ".git" / "objects" / "info" / "alternates").read_text() == f"{fork._DEV_SRC}/Arena/.git/objects\n"
+    assert os.readlink(rel / "build" / "planner" / "venv") == f"/opt/arena_ws/.venvs/{STORE_ENTRY}"
+    assert not same_inode(rel / "build" / "plain" / "colcon_build.rc", ws / "build" / "plain" / "colcon_build.rc")
+    assert not (rel / ".uv").exists()
+    assert not (rel / "build" / ".uv-cache").exists()
+    assert not (rel / "build" / ".forks").exists()
+    assert (rel / "src" / "Arena" / ".venv" / "bin" / "python3").read_text() == "py\n"
+    assert (rel / "install" / "pkg" / "share" / "pkg" / "package.xml").is_file()
+    assert (rel / ".built").is_file()
+    assert fork._release() == first
+    assert fork._release_ids() == [first]
+
+
+def test_release_after_edit_links_unchanged_files_and_prunes_the_unused_parent(ws: pathlib.Path) -> None:
+    first = fork._release()
+    age(releases(ws) / first)
+    write(ws / "src" / "Arena" / "pkg" / "a.py", "a = 10\n")
+    second = fork._release()
+    assert second != first
+    rel = releases(ws) / second
+    assert json.loads((rel / "release.json").read_text())["parent"] == first
+    assert json.loads((rel / "release.json").read_text())["repos"]["Arena"]["dirty"]
+    assert (rel / "src" / "Arena" / "pkg" / "a.py").read_text() == "a = 10\n"
+    assert os.stat(rel / "src" / "Arena" / "pkg" / "b.py").st_nlink == 1
+    assert fork._release_ids() == [second]
+    assert fork._latest() == second
+
+
+def test_prune_keeps_a_fresh_unused_release_and_drops_it_once_aged(ws: pathlib.Path) -> None:
+    first = fork._release()
+    write(ws / "src" / "Arena" / "pkg" / "a.py", "a = 10\n")
+    second = fork._release()
+    assert fork._release_ids() == [first, second]
+    age(releases(ws) / first)
+    with fork._releases_lock():
+        fork._prune()
+    assert fork._release_ids() == [second]
+
+
+def test_release_after_edit_shares_inodes_with_a_parent_a_fork_holds(ws: pathlib.Path) -> None:
+    first = fork._release()
+    add_fork(ws, "mine", first, 20)
+    write(ws / "src" / "Arena" / "pkg" / "a.py", "a = 10\n")
+    second = fork._release()
+    assert fork._release_ids() == [first, second]
+    old, new = releases(ws) / first / "src" / "Arena" / "pkg", releases(ws) / second / "src" / "Arena" / "pkg"
+    assert same_inode(old / "b.py", new / "b.py")
+    assert not same_inode(old / "a.py", new / "a.py")
+    assert (old / "a.py").read_text() == "a = 1\n"
+
+
+def test_release_sees_untracked_files_and_deletions(ws: pathlib.Path) -> None:
+    first = fork._release()
+    add_fork(ws, "mine", first, 20)
+    write(ws / "src" / "Arena" / "pkg" / "new.py", "n = 1\n")
+    second = fork._release()
+    assert second != first
+    assert (releases(ws) / second / "src" / "Arena" / "pkg" / "new.py").is_file()
+    add_fork(ws, "mine2", second, 21)
+    (ws / "build" / "plain" / "colcon_build.rc").unlink()
+    third = fork._release()
+    assert third not in (first, second)
+    assert not (releases(ws) / third / "build" / "plain" / "colcon_build.rc").exists()
+
+
+def test_release_follows_a_new_commit(ws: pathlib.Path) -> None:
+    first = fork._release()
+    add_fork(ws, "mine", first, 20)
+    git(ws / "src" / "Arena", "commit", "-q", "--allow-empty", "-m", "next")
+    second = fork._release()
+    assert second != first
+    assert json.loads((releases(ws) / second / "release.json").read_text())["repos"]["Arena"]["head"] == git(ws / "src" / "Arena", "rev-parse", "HEAD")
+
+
+def test_release_clears_an_abandoned_freeze(ws: pathlib.Path) -> None:
+    first = fork._release()
+    age(releases(ws) / first)
+    write(releases(ws) / ".tmp-20200101-000000" / "src" / "half.txt", "half\n")
+    write(ws / "src" / "Arena" / "pkg" / "a.py", "a = 10\n")
+    second = fork._release()
+    assert second != first
+    assert sorted(os.listdir(releases(ws))) == [".lock", second, "latest"]
+
+
+def test_prune_keeps_latest_and_releases_forks_use(ws: pathlib.Path) -> None:
+    for rid in ("20200101-000000", "20200101-000001", "20200101-000002"):
+        (releases(ws) / rid).mkdir(parents=True)
+    os.symlink("20200101-000002", releases(ws) / "latest")
+    add_fork(ws, "old", "20200101-000000", 20)
+    fork._prune()
+    assert fork._release_ids() == ["20200101-000000", "20200101-000002"]
+
+
+def test_free_domain_skips_domains_forks_hold(ws: pathlib.Path) -> None:
+    add_fork(ws, "a", "r", 20)
+    add_fork(ws, "b", "r", 21, kept=False)
+    add_fork(ws, "c", "r", 23)
+    used = {int(d) for d in fork._used_domains() if d.isdigit()} | fork._dds_domains()
+    domain = fork._free_domain()
+    assert domain >= 22
+    assert domain not in {20, 21, 23} | used
+    assert all(d in {20, 21, 23} | used for d in range(20, domain))
+
+
+def test_free_domain_starts_at_the_configured_base_and_stops_at_232(ws: pathlib.Path) -> None:
+    os.environ["ARENA_FORK_DOMAIN_BASE"] = "200"
+    used = {int(d) for d in fork._used_domains() if d.isdigit()} | fork._dds_domains()
+    assert fork._free_domain() == min(set(range(200, 233)) - used)
+    os.environ["ARENA_FORK_DOMAIN_BASE"] = "233"
+    with pytest.raises(CLIError, match="no free ROS domain"):
+        fork._free_domain()
+
+
+def test_free_domain_skips_a_domain_a_ros_process_has_bound(ws: pathlib.Path) -> None:
+    taken = fork._dds_domains()
+    domain = next(d for d in range(60, 100) if d not in taken)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 7400 + 250 * domain + 10))
+        assert domain in fork._dds_domains()
+        os.environ["ARENA_FORK_DOMAIN_BASE"] = str(domain)
+        assert fork._free_domain() > domain
+    assert domain not in fork._dds_domains()
+
+
+def test_forks_lists_complete_fork_dirs_by_kind(ws: pathlib.Path) -> None:
+    add_fork(ws, "kept1", "r1", 20)
+    add_fork(ws, "p1", "r1", 21, kept=False)
+    write(ws / "build" / ".forks" / "half" / "release", "r1\n")
+    add_fork(ws, "Bad", "r1", 22)
+    (releases(ws)).mkdir(parents=True)
+    forks = fork._forks()
+    assert list(forks) == ["kept1", "p1"]
+    assert {n: (f["kind"], f["release"], f["domain"]) for n, f in forks.items()} == {"kept1": ("kept", "r1", "20"), "p1": ("pool", "r1", "21")}
+
+
+def test_fork_verbs_but_new_refuse_inside_a_fork(ws: pathlib.Path) -> None:
+    os.environ["ARENA_FORK"] = "p1"
+    for verb in (fork.ls, fork.down, fork.exec_):
+        with pytest.raises(CLIError, match="this is fork p1"):
+            verb([])
+    with pytest.raises(CLIError, match="fork p1 does not see"):
+        fork.new([])
+
+
+@pytest.mark.parametrize("name", ["Upper", "-dash", "releases", "a" * 64, "sp ace"])
+def test_new_rejects_bad_fork_names(ws: pathlib.Path, name: str) -> None:
+    with pytest.raises(CLIError, match="must be 1-63 lowercase"):
+        fork.new([name])
+
+
+def test_down_rejects_flags_and_unknown_forks(ws: pathlib.Path) -> None:
+    add_fork(ws, "kept1", "r1", 20)
+    with pytest.raises(CLIError, match="unexpected argument --all"):
+        fork.down(["--all"])
+    with pytest.raises(CLIError, match="no fork nope, forks: kept1"):
+        fork.down(["nope"])
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--suite", "s", "--lanes", "3", "--x"], (3, ["--suite", "s", "--x"])),
+        (["--lanes=2", "--suite", "s"], (2, ["--suite", "s"])),
+        (["--suite", "s"], (None, ["--suite", "s"])),
+    ],
+)
+def test_split_lanes_takes_the_lane_count_out(argv: list[str], expected: tuple[int | None, list[str]]) -> None:
+    assert fork.split_lanes(argv) == expected
+
+
+@pytest.mark.parametrize("argv", [["--lanes"], ["--lanes", "0"], ["--lanes=x"], ["--lanes", "-1"]])
+def test_split_lanes_rejects_bad_counts(argv: list[str]) -> None:
+    with pytest.raises(CLIError, match="--lanes takes a lane count"):
+        fork.split_lanes(argv)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--suite", "s", "--viz", "--x"], (True, None, ["--suite", "s", "--x"])),
+        (["--viz-port", "9000", "--viz", "--suite", "s"], (True, "9000", ["--suite", "s"])),
+        (["--viz-port=9001", "--suite", "s"], (False, "9001", ["--suite", "s"])),
+        (["--suite", "s"], (False, None, ["--suite", "s"])),
+    ],
+)
+def test_split_viz_takes_the_dashboard_flags_out(argv: list[str], expected: tuple[bool, str | None, list[str]]) -> None:
+    assert fork.split_viz(argv) == expected
+
+
+@pytest.mark.parametrize(("argv", "match"), [(["--viz", "--viz-port"], "--viz-port needs a value"), (["--viz-port=x"], "--viz-port takes a port number")])
+def test_split_viz_rejects_a_missing_or_bad_port(argv: list[str], match: str) -> None:
+    with pytest.raises(CLIError, match=match):
+        fork.split_viz(argv)
+
+
+def test_flag_reads_both_spellings_and_needs_a_value() -> None:
+    assert fork._flag(["--run-id", "r1"], "--run-id") == "r1"
+    assert fork._flag(["--run-id=r2"], "--run-id") == "r2"
+    assert fork._flag(["--suite", "s"], "--run-id") is None
+    with pytest.raises(CLIError, match="--resume needs a value"):
+        fork._flag(["--resume", "--x"], "--resume")
+
+
+def test_run_shared_refuses_explicit_shared_and_a_bare_resume(ws: pathlib.Path) -> None:
+    with pytest.raises(CLIError, match="--lanes sets --shared itself"):
+        fork.run_shared(2, ["--shared", "tok"])
+    with pytest.raises(CLIError, match="--resume needs a value"):
+        fork.run_shared(2, ["--resume"])
+
+
+def test_a_lane_resolves_assets_from_the_callers_buckets() -> None:
+    # the caller's effective sources win over its .env names; a family it leaves unset is not passed
+    env = {"WORLD_BUCKETS": "default", "ARENA_WORLD_BUCKETS": "default,arena-internal", "ARENA_ASSET_BUCKETS": "default,arena-internal", "PATH": "/bin"}
+    args = fork.lane_env_args(env)
+    assert args == ["-e", "ARENA_WORLD_BUCKETS=default", "-e", "WORLD_BUCKETS=default", "-e", "ARENA_ASSET_BUCKETS=default,arena-internal", "-e", "ASSET_BUCKETS=default,arena-internal"]
+    assert fork.lane_env_args({}) == [] and fork.lane_env_args({"BENCHMARK_BUCKETS": ""}) == []
+
+
+def test_run_shared_starts_every_lane_with_the_callers_buckets(ws: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[list[str]] = []
+
+    class Done:
+        stdout: list[str] = []
+        returncode = 0
+        # run_shared annotates with subprocess.Popen[str], evaluated at its def while the stand-in is patched in
+        __class_getitem__ = classmethod(lambda cls, _: cls)
+
+        def __init__(self, argv: list[str], **_: object) -> None:
+            started.append(argv)
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setenv("WORLD_BUCKETS", "default")
+    monkeypatch.setattr(fork, "_require_dev", lambda: None)
+    monkeypatch.setattr(fork, "_pool", lambda n: [f"p{i + 1}" for i in range(n)])
+    monkeypatch.setattr(fork, "_fork_env", lambda f, *a, **k: {})
+    monkeypatch.setattr(fork.subprocess, "Popen", Done)
+    monkeypatch.setattr(fork.subprocess, "run", lambda *a, **k: None)
+    try:
+        fork.run_shared(2, ["--suite", "s", "--run-id", "r"])
+    except SystemExit:
+        pass
+    assert len(started) == 2
+    for argv in started:
+        exec_at = argv.index("exec")
+        assert argv[exec_at : exec_at + 6] == ["exec", "-T", "-e", "ARENA_WORLD_BUCKETS=default", "-e", "WORLD_BUCKETS=default"]

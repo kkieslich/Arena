@@ -1,0 +1,29 @@
+format: arena-scenario/2
+objects:
+- name: chair_1
+  model: Hospital/SM_Chair_01a
+  pose: [12.0, 5.0, 0.0]
+  humansim: {type: SM_Chair_01a, capacity: 1, interaction_radius: 0.8, seats: [{x: 0.0, y: -0.03, yaw: -1.5708}]}
+humans:
+- {name: talker_1, model: arenian, pose: [4.0, 5.0, 0.0], agent: {agent_type: ./talker.yaml, desired_velocity: 1.0}}
+- {name: talker_2, model: arenian, pose: [5.0, 5.0, 3.14159], agent: {agent_type: ./talker.yaml, desired_velocity: 1.0}}
+- {name: grouper_1, model: arenian, pose: [6.0, 12.0, 0.0], agent: {agent_type: ./grouper.yaml, desired_velocity: 1.0}}
+- {name: grouper_2, model: arenian, pose: [7.0, 12.0, 1.0], agent: {agent_type: ./grouper.yaml, desired_velocity: 1.0}}
+- {name: grouper_3, model: arenian, pose: [8.0, 12.0, -1.0], agent: {agent_type: ./grouper.yaml, desired_velocity: 1.0}}
+- {name: waver_1, model: arenian, pose: [9.0, 5.0, 0.0], agent: {agent_type: ./waver.yaml, desired_velocity: 1.0}}
+- {name: waver_2, model: arenian, pose: [10.0, 5.0, 3.14159], agent: {agent_type: ./waver.yaml, desired_velocity: 1.0}}
+- {name: sitter_1, model: arenian, pose: [11.0, 5.0, 0.0], agent: {agent_type: ./sitter.yaml, desired_velocity: 1.2}}
+- name: walker_1
+  model: arenian
+  pose: [12.0, 8.0, 0.0]
+  agent: {agent_type: adult, desired_velocity: 1.0}
+  waypoints: [[12.0, 16.0], [12.0, 8.0]]
+- name: runner_1
+  model: arenian
+  pose: [13.0, 8.0, 0.0]
+  agent: {agent_type: adult, desired_velocity: 2.0}
+  waypoints: [[22.0, 8.0], [13.0, 8.0]]
+robots:
+- start: [24.0, 20.0, 0.7]
+  phases:
+  - {goto: [-1.0, -1.0, 0.0]}

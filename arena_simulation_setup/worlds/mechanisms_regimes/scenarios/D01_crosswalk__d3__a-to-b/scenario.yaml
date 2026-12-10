@@ -1,0 +1,47 @@
+format: arena-scenario/2
+objects:
+- {name: far_curb_e, model: Common/Object/painting_1, pose: [21.7, 6.0, 3.1416], humansim: {type: far_curb_e}}
+humans:
+- {name: xwaiter_1, model: casual_female_caucasian_young, pose: [9.2, 5.2, 0.0], agent: {agent_type: ./signal_waiter.yaml}}
+- {name: xwaiter_2, model: worker_male_caucasian_young, pose: [9.2, 6.0, 0.0], agent: {agent_type: ./signal_waiter.yaml}}
+- name: xwaiter_3
+  model: Office/office_female_caucasian_young
+  pose: [9.2, 6.8, 0.0]
+  agent: {agent_type: ./signal_waiter.yaml}
+- {name: xwaiter_4, model: Hospital/doctor_male_caucasian_middleage, pose: [8.4, 5.2, 0.0], agent: {agent_type: ./signal_waiter.yaml}}
+- {name: xwaiter_5, model: Hospital/nurse_female_caucasian_young, pose: [8.4, 6.0, 0.0], agent: {agent_type: ./signal_waiter.yaml}}
+- {name: xwaiter_6, model: worker_male_asian_middleage, pose: [8.4, 6.8, 0.0], agent: {agent_type: ./signal_waiter.yaml}}
+- name: cart_1
+  model: Hospital/doctor_male_caucasian_middleage
+  pose: [11.0, 1.0, 1.5708]
+  agent: {agent_type: adult, desired_velocity: 1.3}
+  waypoints: [[11.0, 1.0], [11.0, 11.0]]
+  waypoint_mode: reverse
+- name: cart_2
+  model: Hospital/nurse_female_caucasian_young
+  pose: [11.0, 11.0, -1.5708]
+  agent: {agent_type: adult, desired_velocity: 1.3}
+  waypoints: [[11.0, 11.0], [11.0, 1.0]]
+  waypoint_mode: reverse
+- name: cart_3
+  model: worker_male_asian_middleage
+  pose: [11.0, 1.0, 1.5708]
+  agent: {agent_type: adult, desired_velocity: 1.3}
+  waypoints: [[11.0, 1.0], [11.0, 11.0]]
+  waypoint_mode: reverse
+- name: cart_4
+  model: casual_female_caucasian_young
+  pose: [11.0, 11.0, -1.5708]
+  agent: {agent_type: adult, desired_velocity: 1.3}
+  waypoints: [[11.0, 11.0], [11.0, 1.0]]
+  waypoint_mode: reverse
+robots:
+- start: [3.0, 6.0, 0.0]
+  phases:
+  - {goto: [19.0, 6.0, 0.0]}
+conditions:
+- {op: eventually, p: robot in x_east, text: Cross the lane.}
+- op: never_during
+  p: robot in xwalk
+  q: xwalk_signal.stop == true
+  text: Never be on the crosswalk while the signal says stop.

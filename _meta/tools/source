@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+
+if [ -n "$ZSH_VERSION" ]; then
+    shell='zsh'
+    # shellcheck disable=SC2296
+    THIS_FILE="${(%):-%N}"
+    unsetopt PUSHD_IGNORE_DUPS
+else
+    shell='bash'
+    THIS_FILE="${BASH_SOURCE[0]}"
+fi
+SOURCE_FILE=$(realpath "$THIS_FILE")
+export SOURCE_FILE
+export shell
+
+# increase ulimit to fit pythonpath
+current_stack=$(ulimit -s)
+if [ "$current_stack" != "unlimited" ] && [ "$current_stack" -lt 65536 ]; then
+    ulimit -s 65536 2>/dev/null || {
+        echo "Warning: Could not increase stack limit to 65536KB (current: ${current_stack}KB)" >&2
+        echo "Consider running: echo '* soft stack 65536' | sudo tee -a /etc/security/limits.conf" >&2
+    }
+fi
+unset current_stack
+
+ARENA_WS_DIR="${ARENA_WS_DIR:-$(pwd)}"
+
+export ARENA_WS_DIR
+export ARENA_DIR="$ARENA_WS_DIR/src/Arena"
+
+export INSTALLED="$ARENA_DIR/.installed"
+export TOOLS_DIR="$ARENA_DIR/_meta/tools"
+export ARENA_ASSETS_DIR="${ARENA_DATA_DIR:-$ARENA_WS_DIR/data}/assets"
+export ARENA_ASSETS_DIR_LOCAL="$ARENA_DIR/_assets/_local"
+export ARENA_ASSETS_DIR_IMPORTED="$ARENA_DIR/_assets/_imported"
+export ARENA_VENV_DIR="${ARENA_VENV_DIR:-$ARENA_DIR/.venv}"
+
+export ARENA_ROS_DISTRO="${ARENA_ROS_DISTRO:-jazzy}"
+
+export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-1}
+export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+export GZ_IP=127.0.0.1
+export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/opt/ros/${ARENA_ROS_DISTRO}/lib/"
+export ASSET_BUCKETS=${ARENA_ASSET_BUCKETS:-}
+export WORLD_BUCKETS=${ARENA_WORLD_BUCKETS:-}
+export BENCHMARK_BUCKETS=${ARENA_BENCHMARK_BUCKETS:-}
+
+export ARENA_MODELS_FORMATS="yaml,png,jpg,mdl"
+
+_arena_cli(){
+    PYTHONPATH="$ARENA_DIR/_meta${PYTHONPATH:+:$PYTHONPATH}" python3 -m arena_cli "$@"
+}
+export -f _arena_cli 2>/dev/null || true
+
+exit(){
+    echo "Failed to source feature, skipping" >&2
+}
+eval "$(_arena_cli shellinit)"
+unset -f exit
+
+
+if [ -f "/opt/ros/${ARENA_ROS_DISTRO}/setup.${shell}" ] ; then
+    . "/opt/ros/${ARENA_ROS_DISTRO}/setup.${shell}"
+fi
+if [ -f install/local_setup.${shell} ] ; then
+    . "install/local_setup.${shell}"
+fi
+if [ -f "/opt/ros/${ARENA_ROS_DISTRO}/setup.${shell}" ] ; then
+    . "/opt/ros/${ARENA_ROS_DISTRO}/setup.${shell}"
+fi
+
+
+if [ -f "$ARENA_WS_DIR/.env" ] ; then
+    set -a
+    . "$ARENA_WS_DIR/.env"
+    set +a
+fi
+if [ -n "${ARENA_FORK_DOMAIN_ID:-}" ] ; then
+    export ROS_DOMAIN_ID="$ARENA_FORK_DOMAIN_ID" GZ_PARTITION="arena-$ARENA_FORK_DOMAIN_ID"
+fi
+export GZ_DISCOVERY_MSG_PORT=$((5500 + 2 * ROS_DOMAIN_ID)) GZ_DISCOVERY_SRV_PORT=$((5501 + 2 * ROS_DOMAIN_ID))
+
+# ARENA_NET scopes ROS 2 discovery: local = loopback only, lan = every interface
+case "${ARENA_NET:-local}" in
+    lan|local) export ARENA_NET="${ARENA_NET:-local}" ;;
+    *) echo "arena: ARENA_NET=${ARENA_NET} is neither local nor lan, using local" >&2; export ARENA_NET=local ;;
+esac
+export FASTRTPS_DEFAULT_PROFILES_FILE="$ARENA_DIR/_meta/docker/fastdds.${ARENA_NET}.xml"
+export CYCLONEDDS_URI="file://$ARENA_DIR/_meta/docker/cyclonedds.${ARENA_NET}.xml"
+export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+
+_arena_venv_provision(){
+    [ -f "$ARENA_VENV_DIR/.installed" ] && return 0
+    (
+        cd "$ARENA_DIR" || exit 1
+        uv venv "$ARENA_VENV_DIR" --allow-existing --system-site-packages && \
+        python3 "$ARENA_DIR/_meta/tools/uv_workspace.py" compose && \
+        UV_PROJECT_ENVIRONMENT="$ARENA_VENV_DIR" uv sync --inexact --all-packages --project "$ARENA_DIR/.uv-workspace" "$@" && \
+        touch "$ARENA_VENV_DIR/.installed"
+    )
+}
+export -f _arena_venv_provision 2>/dev/null || true
+
+_arena_heal_pip(){
+    command -v python > /dev/null 2>&1 || return 0
+    python -c 'import pip.__main__' 2>/dev/null || python -m ensurepip --upgrade >/dev/null
+}
+export -f _arena_heal_pip 2>/dev/null || true
+
+if [ -z ${ARENA_SOURCED+x} ] || ! typeset -f arena > /dev/null 2>&1 ; then
+
+    PS1_BACKUP=$PS1
+
+    # stop rviz from flashing
+    export QT_SCREEN_SCALE_FACTORS=1
+    
+    # python env
+    pushd "$ARENA_DIR" > /dev/null || return 1
+        if [ ! -f "$ARENA_VENV_DIR/.installed" ]; then
+            echo "arena: venv not ready, run 'arena repair' or wait for container setup" >&2
+        fi
+
+        if [ -f "$ARENA_VENV_DIR/bin/activate" ]; then
+            . "$ARENA_VENV_DIR/bin/activate"
+            dirs=("$ARENA_VENV_DIR"/lib/*/site-packages)
+            _IFS=$IFS IFS=':'
+            export PYTHONPATH="${dirs[*]}:$PYTHONPATH"
+            IFS=$_IFS
+            unset _IFS
+            unset dirs
+        fi
+    popd > /dev/null || return 1
+    
+    
+    r2st(){ ros2 service call "$1" "$(ros2 service type "$1")";}
+
+    arena(){
+        local verb="$1"
+        if [ -n "$verb" ] ; then
+            shift
+        fi
+
+        pushd "$ARENA_WS_DIR" > /dev/null || return $?
+        trap 'popd > /dev/null' EXIT
+        
+        case "$verb" in
+            build)
+                _arena_cli build "$@"
+                result=$?
+                . "$SOURCE_FILE"
+            ;;
+            rebuild)
+                _arena_cli rebuild "$@"
+                result=$?
+                if [ "$result" -eq 0 ]; then
+                    . "$SOURCE_FILE"
+                fi
+            ;;
+            repair)
+                if [ -f /.dockerenv ] || [ ! -f "$ARENA_VENV_DIR/.installed" ]; then
+                    rm -f "$ARENA_VENV_DIR/.installed"
+                    _arena_venv_provision "$@"
+                    result=$?
+                else
+                    echo "arena repair must run inside a container (the venv is shared with /opt/venv)" >&2
+                    result=1
+                fi
+            ;;
+            deactivate)
+                deactivate 2>/dev/null || true
+                export PS1=$PS1_BACKUP
+                unset PS1_BACKUP
+                unset ARENA_SOURCED
+                unset -f arena
+                result=0
+            ;;
+            resource)
+                trap - EXIT
+                popd > /dev/null || true
+                arena deactivate
+                source "$SOURCE_FILE"
+                return $?
+            ;;
+            *)
+                _arena_cli ${verb:+"$verb"} "$@"
+                result=$?
+            ;;
+        esac
+
+        trap - EXIT
+        popd > /dev/null || return $?
+        
+        return $result
+    }
+    
+    export -f arena 2>/dev/null || true
+
+
+    _arena_heal_pip
+
+    export ARENA_SOURCED=1
+    export PS1_BACKUP
+    export PS1="(Arena) $PS1_BACKUP"
+    export PROMPT="(Arena) $PROMPT"
+    echo 'sourced Arena environment'
+fi
+
+if [ "$shell" = 'zsh' ]; then
+    . "$ARENA_DIR/_meta/arena_cli/completion.zsh"
+else
+    . "$ARENA_DIR/_meta/arena_cli/completion.bash"
+fi

@@ -1,0 +1,5 @@
+<library path="arena_cflow_planner">
+  <class type="arena_cflow_planner::DirectionalFlowPlanner" base_class_type="nav2_core::GlobalPlanner">
+    <description>Directional 9-channel crowd-flow global planner (FLOWEDIT Eq. 3).</description>
+  </class>
+</library>

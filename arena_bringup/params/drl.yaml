@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    action_frequency: 4
+    disable_intermediate_planner: false

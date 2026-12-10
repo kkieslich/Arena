@@ -1,0 +1,385 @@
+"""Process supervisor for `arena launch`.
+
+Spawns arena_runtime + N envs (+ viz / human panel per env),
+discovers readiness via rclpy graph queries, and propagates signals to the
+entire process tree of each child via process-group signaling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+from collections.abc import Callable, Iterable
+
+import rclpy
+import rclpy.node
+from rcl_interfaces.srv import GetParameters
+
+from arena_bringup.reaper import GRACE_INT_S, GRACE_KILL_S, GRACE_TERM_S, Reaper, _exists, stop
+
+REGISTER_ENV_SERVICE = '/arena/register_env'
+VIZ_MANIFEST_SUFFIX = '/state/viz_manifest'
+
+RUNTIME_DISCOVERY_QUIET_S = 3.0
+RUNTIME_DISCOVERY_MAX_S = 15.0
+_DEPRECATED_KNOBS = {'env_n': 'env.n'}
+
+
+def _warn_deprecated(old: str, new: str) -> None:
+    sys.stderr.write(f"\033[33marena launch: '{old}' is deprecated, use '{new}'\033[0m\n")
+
+
+class Supervisor:
+    def __init__(self, node: rclpy.node.Node) -> None:
+        self._node = node
+        self._children: dict[str, subprocess.Popen] = {}
+        self._signal_count = 0
+        self._reaper = Reaper()
+        self._swept: set[str] = set()
+
+    def spawn(self, role: str, cmd: list[str]) -> subprocess.Popen:
+        proc = subprocess.Popen(cmd, start_new_session=True)
+        self._reaper.watch(proc.pid)
+        self._children[role] = proc
+        sys.stderr.write(f'arena launch: spawned {role} (pid={proc.pid})\n')
+        return proc
+
+    def runtime(self) -> subprocess.Popen | None:
+        return self._children.get('runtime')
+
+    def alive(self) -> list[tuple[str, subprocess.Popen]]:
+        """Children whose process group still has a member, an exited leader's orphans included."""
+        return [(r, p) for r, p in self._children.items() if p.poll() is None or _exists(p.pid)]
+
+    def env_failure(self) -> tuple[str, int] | None:
+        """The first env child whose launch exited non-zero, with its exit code."""
+        for role, proc in self._children.items():
+            if role.startswith('env_') and proc.poll() not in (None, 0):
+                return role, proc.returncode
+        return None
+
+    def sweep_exited(self) -> None:
+        """Stop the process group of every child whose leader exited, in the background."""
+        for role, proc in self._children.items():
+            if role in self._swept or proc.poll() is None:
+                continue
+            self._swept.add(role)
+            threading.Thread(target=stop, args=([proc.pid],), daemon=True).start()
+
+    def signal_handler(self, signum: int, _frame: types.FrameType | None) -> None:
+        self._signal_count += 1
+        n = self._signal_count
+        snap = self.alive()
+        if n == 1:
+            sig, label = signal.SIGINT, 'SIGINT'
+        elif n == 2:
+            sig, label = signal.SIGTERM, 'SIGTERM'
+        elif n == 3:
+            sig, label = signal.SIGKILL, 'SIGKILL'
+        else:
+            os._exit(130)
+        sys.stderr.write(f'arena launch: {label} -> {len(snap)} child(ren) (Ctrl-C again to escalate)\n')
+        self._signal_pgs(snap, sig)
+
+    def release(self) -> None:
+        self._reaper.release()
+
+    def cleanup(self) -> None:
+        snap = self.alive()
+        if not snap:
+            return
+        self._signal_pgs(snap, signal.SIGINT)
+        if self._wait(snap, GRACE_INT_S):
+            return
+        sys.stderr.write('arena launch: graceful timeout, sending SIGTERM\n')
+        self._signal_pgs(snap, signal.SIGTERM)
+        if self._wait(snap, GRACE_TERM_S):
+            return
+        sys.stderr.write('arena launch: TERM timeout, sending SIGKILL\n')
+        self._signal_pgs(snap, signal.SIGKILL)
+        self._wait(snap, GRACE_KILL_S)
+
+    @staticmethod
+    def _signal_pgs(children: Iterable[tuple[str, subprocess.Popen]], sig: int) -> None:
+        for _, proc in children:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, sig)
+
+    @staticmethod
+    def _wait(children: Iterable[tuple[str, subprocess.Popen]], timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while any(p.poll() is None or _exists(p.pid) for _, p in children):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def has_service(self, service: str) -> bool:
+        return any(name == service for name, _ in self._node.get_service_names_and_types())
+
+    def discovers(self, service: str, quiet_s: float, within_s: float) -> bool:
+        """Whether service shows up before the ROS graph stops growing for quiet_s, waiting at most within_s."""
+        start = changed = time.monotonic()
+        count = -1
+        while True:
+            names = self._node.get_service_names_and_types()
+            if any(name == service for name, _ in names):
+                return True
+            now = time.monotonic()
+            if len(names) != count:
+                count, changed = len(names), now
+            if now - changed >= quiet_s or now - start >= within_s:
+                return False
+            time.sleep(0.1)
+
+    def viz_namespaces(self) -> set[str]:
+        return {name[: -len(VIZ_MANIFEST_SUFFIX)] for name, _ in self._node.get_topic_names_and_types() if name.endswith(VIZ_MANIFEST_SUFFIX)}
+
+    def get_param_string(self, node_name: str, param: str, timeout_s: float = 5.0) -> str | None:
+        cli = self._node.create_client(GetParameters, f'{node_name}/get_parameters')
+        try:
+            if not cli.wait_for_service(timeout_sec=timeout_s):
+                return None
+            future = cli.call_async(GetParameters.Request(names=[param]))
+            rclpy.spin_until_future_complete(self._node, future, timeout_sec=timeout_s)
+            if not future.done():
+                return None
+            result = future.result()
+            if not result or not result.values:
+                return None
+            return result.values[0].string_value or None
+        finally:
+            self._node.destroy_client(cli)
+
+
+from arena_bringup import viz_backends
+from arena_bringup.defaults import default_human, gz_discovery_env
+from arena_bringup.substitutions import DEPRECATED_LAUNCH_ARGS, resolve_deprecated_args
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Forward every k:=v to both runtime and env. Supervisor-only knobs: env.n / viz / viz.* / human.steering."""
+    env_n = 1
+    headless = False
+    viz = True
+    viz_set = False
+    steering = 'auto'
+    sim: str | None = None
+    human: str | None = None
+    runtime_args: list[str] = []
+    env_args: list[str] = []
+    viz_args: dict[str, str] = {}
+
+    kv: dict[str, str] = {}
+    for arg in argv:
+        if ':=' not in arg:
+            env_args.append(arg)
+            continue
+        key, _, value = arg.partition(':=')
+        kv[key] = value
+    resolve_deprecated_args(kv, _warn_deprecated, {**_DEPRECATED_KNOBS, **DEPRECATED_LAUNCH_ARGS})
+
+    for key, value in kv.items():
+        arg = f'{key}:={value}'
+        if key == 'env.n':
+            env_n = int(value)
+            continue
+        if key == 'viz':
+            viz_set = True
+            viz = value.lower() in ('true', '1')
+            continue
+        if key == 'human.steering':
+            steering = {'1': 'true', '0': 'false'}.get(value.lower(), value.lower())
+            if steering not in ('auto', 'true', 'false'):
+                sys.stderr.write(f'arena launch: human.steering must be auto|true|false, got {value!r}\n')
+                raise SystemExit(2)
+            continue
+        if key.startswith('viz.'):
+            viz_args[key[len('viz.') :]] = value
+            continue
+        if key == 'sim':
+            sim = value
+        elif key == 'human':
+            human = value
+        elif key == 'headless':
+            headless = value.lower() in ('true', '1')
+        runtime_args.append(arg)
+        env_args.append(arg)
+
+    if headless and not viz_set:
+        viz = False
+
+    return argparse.Namespace(
+        env_n=env_n,
+        headless=headless,
+        viz=viz,
+        steering=steering,
+        sim=sim,
+        human=human,
+        runtime_args=runtime_args,
+        env_args=env_args,
+        viz_args=viz_args,
+    )
+
+
+def env_failed(sup: Supervisor) -> int | None:
+    """Exit code to end the launch with when an env child failed, after saying which."""
+    failure = sup.env_failure()
+    if failure is None:
+        return None
+    role, rc = failure
+    sys.stderr.write(f'arena launch: {role} exited with rc={rc}, shutting down\n')
+    return rc
+
+
+def wait_until(
+    predicate: Callable[[], bool],
+    *,
+    sup: Supervisor,
+    runtime_proc: subprocess.Popen | None,
+    label: str,
+    period_s: float = 1.0,
+) -> int | None:
+    """None once predicate holds, else the exit code the launch ends with."""
+    waited = 0
+    while not predicate():
+        if runtime_proc is not None and runtime_proc.poll() is not None:
+            sys.stderr.write(f'arena launch: runtime exited before {label} (rc={runtime_proc.returncode})\n')
+            return 1
+        if (rc := env_failed(sup)) is not None:
+            return rc
+        time.sleep(period_s)
+        waited += 1
+        if waited % 10 == 0:
+            sys.stderr.write(f'arena launch: waiting for {label} ({waited}s elapsed)\n')
+    return None
+
+
+def preload_world(args: argparse.Namespace) -> None:
+    """Warm the asset cache once, before N envs race the same cold fetch."""
+    world = next((a.split(':=', 1)[1].partition('[')[0] for a in (*args.runtime_args, *args.env_args) if a.startswith('world:=')), None)
+    sounds = 'acoustics:=arena' in args.env_args
+    if not world and not sounds:
+        return
+    result = subprocess.run(['ros2', 'run', 'arena_simulation_setup', 'preload_world', *([world] if world else []), *(['--sounds'] if sounds else [])], check=False)
+    if result.returncode != 0:
+        sys.stderr.write(f'arena launch: preload of {"world " + repr(world) if world else "the default sounds"} incomplete, continuing\n')
+
+
+def run(args: argparse.Namespace, sup: Supervisor) -> int:
+    if sup.discovers(REGISTER_ENV_SERVICE, RUNTIME_DISCOVERY_QUIET_S, RUNTIME_DISCOVERY_MAX_S):
+        if args.sim is not None:
+            existing = sup.get_param_string('/arena', 'sim')
+            if existing and existing != args.sim:
+                sys.stderr.write(f'arena launch: sim mismatch (running: {existing}, requested: {args.sim}); shut down the runtime first\n')
+                return 1
+        sys.stderr.write('arena launch: attaching to existing runtime\n')
+        runtime = None
+    else:
+        sup.spawn(
+            'runtime',
+            [
+                'ros2',
+                'launch',
+                'arena_bringup',
+                'arena_runtime.launch.py',
+                *args.runtime_args,
+            ],
+        )
+        runtime = sup.runtime()
+        if (
+            rc := wait_until(
+                lambda: sup.has_service(REGISTER_ENV_SERVICE),
+                sup=sup,
+                runtime_proc=runtime,
+                label='/arena/register_env',
+            )
+        ) is not None:
+            return rc
+
+    existing_ns = sup.viz_namespaces()
+    target_count = len(existing_ns) + args.env_n
+
+    preload_world(args)
+
+    for i in range(args.env_n):
+        sup.spawn(
+            f'env_{i}',
+            [
+                'ros2',
+                'launch',
+                'arena_runtime',
+                'env.launch.py',
+                *args.env_args,
+            ],
+        )
+
+    if args.steering == 'auto':
+        resolved_human = args.human or (default_human(args.sim) if args.sim else None)
+        panel = resolved_human == 'dummy' and not args.headless
+    else:
+        panel = args.steering == 'true'
+
+    if args.viz or panel:
+        if (
+            rc := wait_until(
+                lambda: len(sup.viz_namespaces()) >= target_count,
+                sup=sup,
+                runtime_proc=runtime,
+                label=f'{target_count} env(s)',
+            )
+        ) is not None:
+            return rc
+        for ns in sorted(sup.viz_namespaces() - existing_ns):
+            if args.viz:
+                for role, cmd in viz_backends.viz_commands(ns, viz_backends.env_idx_from_ns(ns), args.viz_args):
+                    sup.spawn(role, cmd)
+            if panel:
+                sup.spawn(
+                    f'human_{viz_backends.env_idx_from_ns(ns)}',
+                    ['rqt', '--standalone', 'human_steering', '--args', '--ns', ns],
+                )
+
+    while runtime.poll() is None if runtime is not None else sup.alive():
+        if (rc := env_failed(sup)) is not None:
+            return rc
+        sup.sweep_exited()
+        time.sleep(1.0)
+    if runtime is not None:
+        return runtime.returncode
+    return env_failed(sup) or 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    args = parse_args(argv)
+
+    os.environ.update(gz_discovery_env(int(os.environ.get('ROS_DOMAIN_ID', '0'))))
+    rclpy.init(args=[])
+    node = rclpy.create_node('arena_supervisor')
+    sup = Supervisor(node)
+
+    signal.signal(signal.SIGINT, sup.signal_handler)
+    signal.signal(signal.SIGTERM, sup.signal_handler)
+
+    try:
+        return run(args, sup)
+    finally:
+        sup.cleanup()
+        sup.release()
+        with contextlib.suppress(Exception):
+            node.destroy_node()
+        with contextlib.suppress(Exception):
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

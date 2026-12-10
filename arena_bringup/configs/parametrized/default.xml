@@ -1,0 +1,19 @@
+<?xml version="1.0" ?>
+<random>
+  <static>
+    <obstacle name="barrel">
+      <min>2</min>
+      <max>7</max>
+      <type>barrel</type>
+      <model>Warehouse/Object/Barrel_Plastic</model>
+    </obstacle>
+  </static>
+  <dynamic>
+    <obstacle name="arenian">
+      <min>1</min>
+      <max>3</max>
+      <type>adult</type>
+      <model>arenian</model>
+    </obstacle>
+  </dynamic>
+</random>

@@ -1,0 +1,14 @@
+format: arena-scenario/2
+sounds:
+- name: bedroom_radio
+  asset_id: radio_loop
+  position: [2.0, 1.0]
+  level: '1'
+  semantics:
+  - {preset: sound, params: {sounding: true, volume_db: 62.0}}
+timeline:
+- {at: 0.0, set: [{entity: door_edge_1_1, field: locked, value: 'true'}]}
+- at: 12.0
+  set:
+  - {entity: fire_alarm, field: active, value: 'true'}
+  - {entity: bedroom_radio, field: sounding, value: 'false'}

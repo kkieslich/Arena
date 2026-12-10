@@ -1,0 +1,4 @@
+# Standing at the push handles: walk_pushwheelchair's mean pose (its harmonics dropped), hands on the handles.
+name: stand_pushwheelchair
+same_as: walk_pushwheelchair
+still: true

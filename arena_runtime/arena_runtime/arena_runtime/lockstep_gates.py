@@ -1,0 +1,239 @@
+"""ROS-free lockstep bookkeeping: channel specs, the per-caller registry and one run's gate ledger.
+Ledger times are sim seconds, `now` relative to the run's `base`, observed stamps absolute."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from collections.abc import Collection, Iterable, Mapping, Sequence
+
+_NS = 1_000_000_000
+
+
+@dataclasses.dataclass(frozen=True)
+class ChannelSpec:
+    name: str
+    topic_template: str
+    type_name: str
+    period_s: float
+    hard: bool
+
+    def __post_init__(self) -> None:
+        if self.period_s <= 0.0:
+            raise ValueError(f"lockstep channel {self.name!r}: period must be > 0")
+
+
+def parse_channel_entry(entry: str) -> ChannelSpec:
+    """`name|topic|type|period_s|role`. Type resolution is the caller's job."""
+    try:
+        name, topic, type_name, period_s, role = entry.split('|')
+    except ValueError as e:
+        raise ValueError(f"lockstep channel {entry!r}: expected name|topic|type|period_s|role") from e
+    if role not in ('hard', 'soft'):
+        raise ValueError(f"lockstep channel {name!r}: unknown role {role!r}")
+    try:
+        period = float(period_s)
+    except ValueError as e:
+        raise ValueError(f"lockstep channel {name!r}: bad period {period_s!r}") from e
+    return ChannelSpec(name=name, topic_template=topic, type_name=type_name, period_s=period, hard=role == 'hard')
+
+
+def env_match(reg_env: str, env: str) -> bool:
+    a = reg_env.strip('/')
+    b = env.strip('/')
+    return a == b or a.startswith(b + '/') or b.startswith(a + '/')
+
+
+def step_slice(target_rtf: float, dt: float) -> float:
+    """Ungated step size: 5% of a target-rtf second, clamped to [dt, 1.0], a full second when unbounded."""
+    if target_rtf <= 0.0:
+        return 1.0
+    return min(max(target_rtf * 0.05, dt), 1.0)
+
+
+class Pacer:
+    """Wall schedule of a paced run that repays an overrun from later slack, up to `max_debt` wall seconds."""
+
+    def __init__(self, rtf: float, max_debt: float, wall: float) -> None:
+        self.rtf = rtf
+        self.max_debt = max_debt
+        self.anchor = wall
+        self.advanced = 0.0
+
+    def delay(self, advanced: float, wall: float) -> float:
+        """Wall seconds to sleep after `advanced` more sim seconds, read at `wall`."""
+        self.advanced += advanced
+        lag = self.anchor + self.advanced / self.rtf - wall
+        if lag < -self.max_debt:
+            self.anchor -= lag + self.max_debt
+            lag = -self.max_debt
+        return max(lag, 0.0)
+
+
+@dataclasses.dataclass(frozen=True)
+class Registration:
+    env: str
+    channels: tuple[ChannelSpec, ...]
+
+
+class ChannelRegistry:
+    """Per-caller registrations. Every mutation bumps `version` so a blocked gate can re-filter."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, Registration] = {}
+        self.version = 0
+
+    def items(self) -> Iterable[tuple[str, Registration]]:
+        return self._entries.items()
+
+    def register(self, caller: str, env: str, channels: Sequence[ChannelSpec]) -> None:
+        """Replace the caller's registration, empty channels clears it."""
+        if not caller:
+            raise ValueError("lockstep register: caller must be nonempty")
+        if channels:
+            self._entries[caller] = Registration(env=env, channels=tuple(channels))
+        else:
+            self._entries.pop(caller, None)
+        self.version += 1
+
+    def drop_env(self, env: str) -> list[str]:
+        """Drop every registration owned by a despawned env, returning the dropped callers."""
+        dropped = [caller for caller, reg in self._entries.items() if reg.env and env_match(reg.env, env)]
+        for caller in dropped:
+            del self._entries[caller]
+        if dropped:
+            self.version += 1
+        return dropped
+
+    def desired(self, env_ids: Iterable[int], skip: Iterable[str] = ()) -> dict[str, tuple[ChannelSpec, str]]:
+        """Union of all registrations keyed by resolved topic, first registrant wins, without the registrations of envs in `skip`."""
+        ids = list(env_ids)
+        skipped = list(skip)
+        desired: dict[str, tuple[ChannelSpec, str]] = {}
+        for reg in self._entries.values():
+            if reg.env and any(env_match(reg.env, env) for env in skipped):
+                continue
+            for spec in reg.channels:
+                if not reg.env and '{env}' in spec.topic_template:
+                    for env_id in ids:
+                        topic = spec.topic_template.replace('{env}', f'env_{env_id}')
+                        desired.setdefault(topic, (spec, f"{spec.name}/env_{env_id}"))
+                else:
+                    desired.setdefault(spec.topic_template, (spec, spec.name))
+        return desired
+
+
+@dataclasses.dataclass
+class Channel:
+    spec: ChannelSpec
+    name: str
+    topic: str
+    period: float
+    next_due: float
+    latest_stamp: float | None = None
+    skipped: bool = False
+
+    @property
+    def hard(self) -> bool:
+        return self.spec.hard
+
+
+@dataclasses.dataclass
+class ChannelCount:
+    name: str
+    due: int = 0
+    received: int = 0
+
+
+class GateLedger:
+    def __init__(self, dt: float, base: float) -> None:
+        self.dt = dt
+        self.base = base
+        self.now = 0.0
+        self.channels: dict[str, Channel] = {}
+        self.gated_ticks = 0
+        self.counts: dict[str, ChannelCount] = {}
+
+    @property
+    def tick(self) -> float:
+        return self.base + self.now
+
+    def rebase(self, sim_now: float) -> float:
+        """Re-anchor on the sim clock in either direction, every window restarts from the
+        new now. Returns the drift absorbed, 0.0 within half a step."""
+        drift = (sim_now - self.base) - self.now
+        if abs(drift) <= self.dt / 2.0:
+            return 0.0
+        self.now += drift
+        for ch in self.channels.values():
+            ch.next_due = self.now + ch.period
+            if drift < 0.0:
+                ch.latest_stamp = None
+        return drift
+
+    def refresh(self, desired: Mapping[str, tuple[ChannelSpec, str]]) -> tuple[list[Channel], list[Channel]]:
+        """Reconcile against the desired set, returning (removed, added) for the subscription owner."""
+        removed = [self.channels.pop(topic) for topic, ch in list(self.channels.items()) if desired.get(topic) != (ch.spec, ch.name)]
+        added: list[Channel] = []
+        for topic, (spec, display) in desired.items():
+            if topic in self.channels:
+                continue
+            # raw period, floored to one sim step
+            period = max(spec.period_s, self.dt)
+            channel = Channel(spec=spec, name=display, topic=topic, period=period, next_due=self.now + period)
+            self.channels[topic] = channel
+            self.counts.setdefault(topic, ChannelCount(name=display)).name = display
+            added.append(channel)
+        return removed, added
+
+    def next_delta(self) -> float:
+        """Sim seconds to the earliest due channel in whole steps, at least one, so every due inside that last step shares the tick."""
+        due = min(ch.next_due for ch in self.active())
+        steps = math.ceil(round((due - self.now) / self.dt, 9))
+        return max(steps, 1) * self.dt
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def steps_to(self, target: float) -> int:
+        """Whole steps from the tick to the absolute sim time `target`, none at or past it."""
+        return max(math.ceil(round((target - self.tick) / self.dt, 9)), 0)
+
+    def due(self) -> list[Channel]:
+        return [ch for ch in self.active() if ch.next_due <= self.now + 1e-9]
+
+    def active(self) -> list[Channel]:
+        return [ch for ch in self.channels.values() if not ch.skipped]
+
+    def skip(self, topics: Collection[str]) -> None:
+        """Leave the channels of `topics` out of gating, still subscribed and observed, a channel gated again is due one period from now."""
+        for topic, ch in self.channels.items():
+            skipped = topic in topics
+            if ch.skipped and not skipped:
+                ch.next_due = self.now + ch.period
+            ch.skipped = skipped
+
+    def covers(self, channel: Channel) -> bool:
+        """Latest stamp within one period of the ledger's tick, at clock resolution."""
+        if channel.latest_stamp is None:
+            return False
+        return round(channel.latest_stamp * _NS) > round((self.now - channel.period) * _NS)
+
+    def observe(self, channel: Channel, stamp: float) -> None:
+        channel.latest_stamp = stamp - self.base
+        self.counts[channel.topic].received += 1
+
+    def waiting(self, channels: Iterable[Channel]) -> list[Channel]:
+        return [ch for ch in channels if not self.covers(ch)]
+
+    def complete(self, channels: Iterable[Channel]) -> None:
+        gated = False
+        for ch in channels:
+            if ch.hard and ch.latest_stamp is not None and ch.latest_stamp + ch.period > self.now:
+                ch.next_due = ch.latest_stamp + ch.period
+            else:
+                ch.next_due += ch.period
+            self.counts[ch.topic].due += 1
+            gated = gated or ch.hard
+        if gated:
+            self.gated_ticks += 1

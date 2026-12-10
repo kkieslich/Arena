@@ -1,0 +1,72 @@
+name: lint
+
+on:
+  push:
+    branches: [jazzy]
+  pull_request:
+    branches: [jazzy]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request to test merged into jazzy
+        required: true
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: voshch/ci/trial-merge@v1
+        with:
+          base: jazzy
+          head: ${{ inputs.pr && format('refs/pull/{0}/head', inputs.pr) || github.event.pull_request.head.sha || github.sha }}
+          submodules: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: git -C arena_training submodule update --init deps/rosnav_rl
+      - uses: pre-commit/action@v3.0.1
+
+  per-commit:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pre-commit
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: lint every new commit and post its status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          walk=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then walk=(--first-parent); fi
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            shas=$(git rev-list --reverse "${walk[@]}" "$BASE..$HEAD")
+          else
+            shas=$HEAD
+          fi
+          for sha in $shas; do
+            echo "::group::$(git log -1 --format='%h %s' "$sha")"
+            git submodule deinit -q --all --force
+            git checkout -q -f --detach "$sha"
+            git clean -ffdq
+            git submodule update -q --init --force
+            git -C arena_training submodule update -q --init --force deps/rosnav_rl
+            if pre-commit run --all-files; then state=success; else state=failure; fi
+            echo "::endgroup::"
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state="$state" -f context="lint / per commit" -f target_url="$RUN_URL" > /dev/null
+          done
