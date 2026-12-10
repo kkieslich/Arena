@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import signal
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -182,6 +184,35 @@ def test_flow_io_people_bins_dirichlet_and_formats(tmp_path: Path) -> None:
     assert updated[5, 8, _east_bin()] > (raw / raw.sum())[5, 8, _east_bin()]
 
 
+@contextlib.contextmanager
+def _planner_server(log: Path, *ros_args: str) -> Iterator[subprocess.Popen[bytes]]:
+    """A nav2 planner_server in a session of its own, its output in `log`.
+
+    `ros2 run` runs the server as its child, swallows SIGINT and waits for the child, which only gets the signal from a
+    terminal's process group. A SIGINT sent to the wrapper alone never reached the server: the wrapper was killed after the
+    wait and the server lived on as an orphan, its action server answering the goals meant for the next server. The whole
+    session gets the signal instead, and is killed only if it outlives the liveness bound.
+    """
+    with log.open("wb") as out:
+        proc = subprocess.Popen(["ros2", "run", "nav2_planner", "planner_server", "--ros-args", *ros_args], stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            yield proc
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGINT)
+            try:
+                proc.wait(timeout=30.0)  # liveness bound: a clean nav2 shutdown takes well under a second
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
+def _tail(log: Path, lines: int = 40) -> str:
+    """The end of a server log, for an assertion message."""
+    return "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+
+
 def _polyline_cflow_cost(xy: np.ndarray, bundle: FlowBundle, par: float, opp: float, stand: float) -> float:
     ctr = bin_centres()
     total = 0.0
@@ -309,7 +340,8 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
     if not rclpy.ok():
         rclpy.init()
     node = Node("test_cflow_harness")
-    proc: subprocess.Popen[bytes] | None = None
+    server_log = tmp_path / "planner_server.log"
+    stack = contextlib.ExitStack()
     try:
         latched_qos = QoSProfile(
             depth=1,
@@ -342,19 +374,7 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
         occ_msg.data = occ_grid.ravel().tolist()
         map_pub.publish(occ_msg)
 
-        proc = subprocess.Popen(
-            [
-                "ros2",
-                "run",
-                "nav2_planner",
-                "planner_server",
-                "--ros-args",
-                "--params-file",
-                str(params_yaml),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        stack.enter_context(_planner_server(server_log, "--params-file", str(params_yaml)))
 
         change_cli = node.create_client(ChangeState, "/planner_server/change_state")
         assert change_cli.wait_for_service(timeout_sec=15.0), "planner_server change_state service did not appear"
@@ -365,7 +385,7 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
             fut = change_cli.call_async(req)
             rclpy.spin_until_future_complete(node, fut, timeout_sec=15.0)
             resp = fut.result()
-            assert resp is not None and resp.success, f"Lifecycle transition {transition_id} failed"
+            assert resp is not None and resp.success, f"Lifecycle transition {transition_id} failed:\n{_tail(server_log)}"
 
         action_cli = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
         assert action_cli.wait_for_server(timeout_sec=10.0), "/compute_path_to_pose action server unavailable"
@@ -470,12 +490,7 @@ def test_nav2_planner_server_compute_path_to_pose_and_f2_parity(tmp_path: Path) 
         assert (queue_east_xy[:, 1] < 2.75).sum() > (queue_east_xy[:, 1] > 2.75).sum()
 
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        stack.close()
         node.destroy_node()
 
 
@@ -603,12 +618,15 @@ def test_multi_env_confirm_world_tf_and_namespaced_flow_grid_env0_and_env1(tmp_p
         transforms.append(t)
     static_tf.sendTransform(transforms)
 
-    procs: list[subprocess.Popen[str]] = []
+    stack = contextlib.ExitStack()
     try:
         for env_name, ref_x, ref_y in envs:
             map_topic = f"/arena/{env_name}/map_{uid}"
             flow_topic = normalize_flow_topic(f"flow_grid_{uid}", f"/arena/{env_name}")
             server_name = f"planner_server_{env_name}_{uid}"
+            # each server's action of its own: a client must never reach the other env's server
+            action_name = f"/{server_name}/compute_path_to_pose"
+            server_log = tmp_path / f"{server_name}.log"
 
             map_pub = node.create_publisher(OccupancyGrid, map_topic, latched_qos)
             flow_pub = node.create_publisher(Float32MultiArray, flow_topic, latched_qos)
@@ -673,38 +691,22 @@ def test_multi_env_confirm_world_tf_and_namespaced_flow_grid_env0_and_env1(tmp_p
                 encoding="utf-8",
             )
 
-            proc = subprocess.Popen(
-                [
-                    "ros2",
-                    "run",
-                    "nav2_planner",
-                    "planner_server",
-                    "--ros-args",
-                    "-r",
-                    f"__node:={server_name}",
-                    "--params-file",
-                    str(params_yaml),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            procs.append(proc)
+            stack.enter_context(_planner_server(server_log, "-r", f"__node:={server_name}", "-r", f"compute_path_to_pose:={action_name}", "--params-file", str(params_yaml)))
 
             change_cli = node.create_client(ChangeState, f"/{server_name}/change_state")
-            assert change_cli.wait_for_service(timeout_sec=15.0)
+            assert change_cli.wait_for_service(timeout_sec=15.0), f"{env_name}: no change_state service\n{_tail(server_log)}"
             for trans_id in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
                 req = ChangeState.Request()
                 req.transition.id = trans_id
                 fut = change_cli.call_async(req)
                 rclpy.spin_until_future_complete(node, fut, timeout_sec=15.0)
-                assert fut.result() is not None and fut.result().success
+                assert fut.result() is not None and fut.result().success, f"{env_name}: transition {trans_id} got {fut.result()}\n{_tail(server_log)}"
 
             # Wait briefly for costmap + flow_grid latched delivery
             for _ in range(15):
                 rclpy.spin_once(node, timeout_sec=0.05)
 
-            act_cli = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
+            act_cli = ActionClient(node, ComputePathToPose, action_name)
             assert act_cli.wait_for_server(timeout_sec=10.0)
 
             goal_msg = ComputePathToPose.Goal()
@@ -726,23 +728,15 @@ def test_multi_env_confirm_world_tf_and_namespaced_flow_grid_env0_and_env1(tmp_p
             res_fut = gh.get_result_async()
             rclpy.spin_until_future_complete(node, res_fut, timeout_sec=10.0)
             poses = res_fut.result().result.path.poses
-            assert len(poses) > 10
+            assert len(poses) > 10, f"{env_name}: status {res_fut.result().status}, {len(poses)} poses\n{_tail(server_log)}"
 
             local_y = np.array([p.pose.position.y - (authored_flow_oy + ref_y) for p in poses])
             # Eastbound leg meets opposing westbound crowd in North corridor (y > 2.75) -> detours via South (y < 2.75)!
             assert (local_y < 2.75).sum() > (local_y > 2.75).sum(), f"{env_name} failed coordinate alignment: expected South detour, got y range [{local_y.min():.2f}, {local_y.max():.2f}]"
 
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5.0)
-            procs.remove(proc)
+            stack.close()  # this env's server is gone before the next one starts
     finally:
-        for p in procs:
-            if p.poll() is None:
-                p.kill()
+        stack.close()
         node.destroy_node()
 
 
