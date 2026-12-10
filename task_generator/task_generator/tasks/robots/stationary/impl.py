@@ -44,6 +44,10 @@ class TM_Stationary(TM_Robots):
     async def done(self) -> bool:
         return False
 
+    @property
+    def has_task(self) -> bool:
+        return False
+
     async def set_position(self, pose: Pose):
         for robot in self._ctx.robots.values():
             await robot.move(pose)

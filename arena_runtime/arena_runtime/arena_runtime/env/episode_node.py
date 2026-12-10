@@ -79,6 +79,7 @@ from arena_runtime.env.task_layer import (
     decode_modes,
     encode_modes,
     encode_namespaces,
+    has_robot_task,
     registered_modes,
     task_layer,
     task_layer_name,
@@ -191,6 +192,7 @@ class EpisodeNode(EnvNode):
         self._task = None
         self._force_reset = False
         self._abort_reason: str | None = None
+        self._abort_state = arena_runtime_msgs.action.RunEpisode.Result.FAILED
         self._consecutive_reset_failures = 0
         self._reset_sim_time = 0
         # the episode budget on the sim clock, checked where /clock arrives: a busy event loop cannot hold the episode end
@@ -896,7 +898,7 @@ class EpisodeNode(EnvNode):
                     continue
                 self._close_condition_scopes()
                 if self._abort_reason is not None:
-                    fut.set_result((arena_runtime_msgs.action.RunEpisode.Result.FAILED, self._abort_reason))
+                    fut.set_result((self._abort_state, self._abort_reason))
                 else:
                     fut.set_result((arena_runtime_msgs.action.RunEpisode.Result.SUCCESS, ""))
         except asyncio.CancelledError:
@@ -965,23 +967,38 @@ class EpisodeNode(EnvNode):
             manager.finish_episode()
         self._publish_semantics_snapshot()
 
+    def _budget_outcome(self) -> tuple[int, str]:
+        """How an episode that ran out its budget ends: NO_TASK when the bound task gives its robots nothing to finish
+        (a parked robot in a crowd-only run never gets done), else FAILED 'timeout'."""
+        if has_robot_task(self._task):
+            return arena_runtime_msgs.action.RunEpisode.Result.FAILED, "timeout"
+        return arena_runtime_msgs.action.RunEpisode.Result.NO_TASK, "no robot task"
+
     def _on_deadline(self, episode_id: int, now_s: float) -> None:
-        """The episode's budget ran out (on the /clock listener's thread, not the event loop): publish its record as
-        FAILED 'timeout' at once, which ends it for the runner and the recorder however far behind the event loop is,
-        and hand the abort to the loop, which finishes the episode as for any timeout when it gets to it."""
+        """The episode's budget ran out (on the /clock listener's thread, not the event loop): publish its record with
+        the budget outcome (FAILED 'timeout', or NO_TASK without a robot task) at once, which ends it for the runner and
+        the recorder however far behind the event loop is, and hand the abort to the loop, which finishes the episode
+        as for any expired budget when it gets to it."""
         record = self._episodes.current
         if record.episode_id != episode_id or record.outcome_state != arena_runtime_msgs.action.RunEpisode.Result.RUNNING:
             return
-        ended = attrs.evolve(record, outcome_state=arena_runtime_msgs.action.RunEpisode.Result.FAILED, outcome_info="timeout")
+        state, info = self._budget_outcome()
+        ended = attrs.evolve(record, outcome_state=state, outcome_info=info)
         msg = self._record_to_msg(ended, self._mode_params(ended.modes))
         msg.human_params = [RclParameter(name=k, value=v) for k, v in self._human_params.items()]
         self._pub_state_episode.publish(msg)
-        self.get_logger().warning(f"episode {episode_id}: budget {self.conf.Robot.TIMEOUT.value:g} s reached at sim {now_s:.1f} s, ended from the clock")
-        self.event_loop.call_soon_threadsafe(self.abort_episode, "timeout")
+        self.get_logger().warning(f"episode {episode_id}: budget {self.conf.Robot.TIMEOUT.value:g} s reached at sim {now_s:.1f} s, ended from the clock ({info})")
+        self.event_loop.call_soon_threadsafe(self._end_on_budget, state, info)
 
     def abort_episode(self, reason: str) -> None:
         self._abort_reason = reason
+        self._abort_state = arena_runtime_msgs.action.RunEpisode.Result.FAILED
         self._force_reset = True
+
+    def _end_on_budget(self, state: int, info: str) -> None:
+        """Abort the running episode because its budget ran out, ending it as state (FAILED or NO_TASK) with info."""
+        self.abort_episode(info)
+        self._abort_state = state
 
     def force_reset(self) -> None:
         self._force_reset = True
@@ -991,7 +1008,7 @@ class EpisodeNode(EnvNode):
         if self._force_reset:
             return True
         if (self.sim_time.sec - self._reset_sim_time) > self.conf.Robot.TIMEOUT.value:
-            self.abort_episode("timeout")
+            self._end_on_budget(*self._budget_outcome())
             return True
         return await self._task.done
 
@@ -999,6 +1016,7 @@ class EpisodeNode(EnvNode):
         assert self._task is not None and self._robots_manager is not None
         self._force_reset = False
         self._abort_reason = None
+        self._abort_state = arena_runtime_msgs.action.RunEpisode.Result.FAILED
         self._reset_sim_time = self.sim_time.sec
         environment = self._environment_manager
         try:
@@ -1607,6 +1625,7 @@ class EpisodeNode(EnvNode):
                     arena_runtime_msgs.action.RunEpisode.Result.FAILED: "failed",
                     arena_runtime_msgs.action.RunEpisode.Result.FATAL: "failed",
                     arena_runtime_msgs.action.RunEpisode.Result.SKIPPED: "skipped",
+                    arena_runtime_msgs.action.RunEpisode.Result.NO_TASK: "ended without a robot task",
                 }.get(outcome_state, "ended")
                 outcome_info = f"{verb} after {elapsed:.1f}s"
 
@@ -1626,6 +1645,7 @@ class EpisodeNode(EnvNode):
                     arena_runtime_msgs.action.RunEpisode.Result.FAILED: "FAILED",
                     arena_runtime_msgs.action.RunEpisode.Result.SKIPPED: "SKIPPED",
                     arena_runtime_msgs.action.RunEpisode.Result.FATAL: "FATAL",
+                    arena_runtime_msgs.action.RunEpisode.Result.NO_TASK: "NO_TASK",
                 }.get(outcome_state, str(outcome_state))
                 duration = self.sim_time.to_seconds() - self._start_time.to_seconds()
                 log = self.get_logger()
@@ -1661,7 +1681,7 @@ class EpisodeNode(EnvNode):
                 arena_runtime_msgs.action.RunEpisode.Result.FATAL,
             ):
                 goal_handle.abort()
-            else:
+            else:  # SUCCESS, and NO_TASK: an episode with no robot task ran its budget as asked
                 goal_handle.succeed()
 
         fatal = outcome_state == arena_runtime_msgs.action.RunEpisode.Result.FATAL

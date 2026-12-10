@@ -215,6 +215,10 @@ class Task(NodeInterface["ArenaMixinNode"]):
     async def done(self) -> bool:
         return await self.tm_robots.done
 
+    def has_robot_task(self) -> bool:
+        """Whether the bound robot mode gives the robots a task to finish (arena_runtime's RobotTaskAware), True while none is bound."""
+        return self.__tm_robots is None or self.__tm_robots.has_task
+
     async def tick(self, ended: Mapping[str, PhaseState], assigned: Collection[str]) -> None:
         await self.tm_robots.tick(ended, assigned)
 

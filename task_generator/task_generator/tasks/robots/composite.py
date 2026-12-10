@@ -78,6 +78,10 @@ class TM_Composite(TM_Robots):
         results = await asyncio.gather(*(m.done for m in self._sub_modes))
         return all(results)
 
+    @property
+    def has_task(self) -> bool:
+        return any(m.has_task for m in self._sub_modes)
+
     def goal_editing_robots(self) -> frozenset[str]:
         return frozenset().union(*(m.goal_editing_robots() for m in self._sub_modes))
 
@@ -101,6 +105,10 @@ class TM_Null(TM_Robots):
 
     @property
     async def done(self) -> bool:
+        return False
+
+    @property
+    def has_task(self) -> bool:
         return False
 
     async def set_position(self, pose: Pose):

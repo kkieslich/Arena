@@ -34,6 +34,12 @@ class TM_Robots(TaskMode):
     async def teardown(self) -> None:
         """Release everything this mode drives; called when the mode is replaced or the task ends."""
 
+    @property
+    def has_task(self) -> bool:
+        """Whether this mode gives its robots a task to finish; an episode of one that does not runs out its budget as
+        NO_TASK, not as a failed timeout."""
+        return True
+
     def goal_editing_robots(self) -> frozenset[str]:
         """Names of robots whose goals this mode already exposes an editor for."""
         return frozenset()

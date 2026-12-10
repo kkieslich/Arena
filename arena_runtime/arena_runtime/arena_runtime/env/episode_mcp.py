@@ -53,7 +53,7 @@ def _state(name: str) -> int:
 def _terminal() -> frozenset[int]:
     from arena_runtime_msgs.msg import EpisodeRecord
 
-    return frozenset((EpisodeRecord.SUCCESS, EpisodeRecord.FAILED, EpisodeRecord.SKIPPED, EpisodeRecord.FATAL))
+    return frozenset((EpisodeRecord.SUCCESS, EpisodeRecord.FAILED, EpisodeRecord.SKIPPED, EpisodeRecord.FATAL, EpisodeRecord.NO_TASK))
 
 
 def _json(text: str, empty: object) -> object:

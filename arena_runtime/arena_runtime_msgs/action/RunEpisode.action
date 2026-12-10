@@ -10,6 +10,8 @@ uint8 FAILED  = 3
 uint8 SKIPPED = 4
 # env never reached a runnable state; do not retry
 uint8 FATAL   = 5
+# ran its full budget with no robot task to finish (a stationary robot in a crowd-only run): neither success nor failure
+uint8 NO_TASK = 6
 uint8 state
 string info
 uint32 episode_id

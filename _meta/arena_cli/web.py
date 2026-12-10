@@ -34,7 +34,8 @@ VIZ_PREFIX = "viz: "
 CONTROL_HEADER = "X-Arena-Dashboard"
 CONNECT_TIMEOUT_S = 90.0
 TUNNEL_TIMEOUT_S = 15.0
-PROXY_TIMEOUT_S = 90.0
+PROXY_CONNECT_TIMEOUT_S = 5.0
+PROXY_HEADER_TIMEOUT_S = 30.0
 STATUS_TIMEOUT_S = 6.0
 REFRESH_S = 1.0
 DISCOVER_S = 10.0
@@ -792,6 +793,13 @@ def _created_sort_key(item: dict[str, typing.Any]) -> tuple[float, str, str]:
     return (-1.0, raw, str(item.get("run_id") or ""))
 
 
+def _backend_gone(target: Target, exc: OSError) -> bool:
+    """Whether a failed proxy request means the target's dashboard is gone (refused, or its serve or tunnel exited), not just slow."""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    return any(proc is not None and proc.poll() is not None for proc in (target.dashboard, target.tunnel))
+
+
 def _decode_chunked(data: bytes) -> bytes:
     out, pos = bytearray(), 0
     while pos < len(data) and (end := data.find(b"\r\n", pos)) >= 0:
@@ -1038,9 +1046,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         raw_request = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1") + body
         headers_received = False
         try:
-            with socket.create_connection((target.host, port), timeout=PROXY_TIMEOUT_S) as sock:
+            with socket.create_connection((target.host, port), timeout=PROXY_CONNECT_TIMEOUT_S) as sock:
                 with contextlib.suppress(OSError):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(PROXY_HEADER_TIMEOUT_S)
                 sock.sendall(raw_request)
                 buf = bytearray()
                 while b"\r\n\r\n" not in buf and (chunk := sock.recv(16384)):
@@ -1050,6 +1059,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 if b"\r\n\r\n" not in buf:
                     raise OSError("upstream closed connection before sending headers")
                 headers_received = True
+                sock.settimeout(None)
                 raw_head, _, remainder = bytes(buf).partition(b"\r\n\r\n")
                 head_lines = raw_head.decode("iso-8859-1").split("\r\n")
                 status_parts = head_lines[0].split(" ", 2)
@@ -1113,10 +1123,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                 self.wfile.write(body_chunk)
                                 self.wfile.flush()
                     return
+        except TimeoutError as exc:
+            if not headers_received:
+                raise HubError(504, f"the dashboard of {target.id} sent no response headers within {PROXY_HEADER_TIMEOUT_S:g} s", "it keeps running; retry, or check its log if this repeats") from exc
+            raise HubError(502, f"upstream connection to {target.id} dropped: {exc}", "reload to reconnect") from exc
         except OSError as exc:
             if not headers_received:
-                hub.stop(target)
-                raise HubError(502, f"the dashboard of {target.id} did not answer: {exc}", "reload to reconnect") from exc
+                if _backend_gone(target, exc):
+                    hub.stop(target)
+                    raise HubError(502, f"the dashboard of {target.id} is gone: {exc}", "reload to reconnect") from exc
+                raise HubError(502, f"the dashboard of {target.id} did not answer: {exc}", "it keeps running; retry") from exc
             if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
                 raise
             raise HubError(502, f"upstream connection to {target.id} dropped: {exc}", "reload to reconnect") from exc

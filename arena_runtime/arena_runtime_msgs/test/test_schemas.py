@@ -54,6 +54,7 @@ def test_episode_record_fields():
     assert EpisodeRecord.FAILED == 3
     assert EpisodeRecord.SKIPPED == 4
     assert EpisodeRecord.FATAL == 5
+    assert EpisodeRecord.NO_TASK == 6
 
 
 def test_episode_outcome_constants_match_the_run_episode_result():
@@ -65,7 +66,7 @@ def test_episode_outcome_constants_match_the_run_episode_result():
 
     record = constants(EpisodeRecord)
     assert record == constants(RunEpisode.Result)
-    assert set(record) >= {"QUEUED", "RUNNING", "SUCCESS", "FAILED", "SKIPPED", "FATAL"}
+    assert set(record) >= {"QUEUED", "RUNNING", "SUCCESS", "FAILED", "SKIPPED", "FATAL", "NO_TASK"}
     assert RunEpisode.Feedback.STARTED == EpisodeRecord.RUNNING
 
 
@@ -340,6 +341,7 @@ def test_run_episode_action_result():
     assert RunEpisode.Result.FAILED == 3
     assert RunEpisode.Result.SKIPPED == 4
     assert RunEpisode.Result.FATAL == 5
+    assert RunEpisode.Result.NO_TASK == 6
 
 
 def test_run_episode_action_feedback():

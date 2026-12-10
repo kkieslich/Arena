@@ -97,9 +97,88 @@ def test_the_episode_node_publishes_its_timeout_from_the_clock() -> None:
     node._mode_params = lambda modes: {}
     node._human_params = {}
     node._pub_state_episode = SimpleNamespace(publish=published.append)
+    node._task = None
     node._on_deadline(4, 1200.05)
     assert [(m.episode_id, m.outcome_state, m.outcome_info) for m in published] == [(4, FAILED, "timeout")]
     assert node._episodes.current.outcome_state == RUNNING  # the loop's own record is the loop's to change
-    assert scheduled and scheduled[0][1] == ("timeout",)
+    assert scheduled and scheduled[0][1] == (FAILED, "timeout")
     node._on_deadline(3, 1300.0)  # an older episode's deadline: nothing
     assert len(published) == 1
+
+
+def _budget_node(task: object):  # noqa: ANN202
+    pytest.importorskip("rclpy")
+    pytest.importorskip("arena_runtime_msgs")
+    from arena_runtime.env.episode_node import EpisodeNode
+    from arena_runtime.env.task_layer import EpisodeRecord
+
+    import arena_runtime_msgs.action
+
+    published, scheduled = [], []
+
+    class Stub(EpisodeNode):
+        event_loop = SimpleNamespace(call_soon_threadsafe=lambda f, *a: scheduled.append((f, a)))
+        conf = SimpleNamespace(Robot=SimpleNamespace(TIMEOUT=SimpleNamespace(value=60.0)))
+        sim_time = SimpleNamespace(sec=100)
+
+        def get_logger(self):  # noqa: ANN202
+            return SimpleNamespace(warning=lambda *a: None)
+
+    node = object.__new__(Stub)
+    node._task = task
+    node._episodes = SimpleNamespace(current=EpisodeRecord(episode_id=2, outcome_state=arena_runtime_msgs.action.RunEpisode.Result.RUNNING))
+    node._record_to_msg = lambda record, params: SimpleNamespace(outcome_state=record.outcome_state, outcome_info=record.outcome_info)
+    node._mode_params = lambda modes: {}
+    node._human_params = {}
+    node._pub_state_episode = SimpleNamespace(publish=published.append)
+    node._force_reset = False
+    node._abort_reason = None
+    node._reset_sim_time = 0
+    return node, published, scheduled
+
+
+class _Task:
+    def __init__(self, has_task: bool) -> None:
+        self._has_task = has_task
+
+    @property
+    async def done(self) -> bool:
+        return False
+
+    def has_robot_task(self) -> bool:
+        return self._has_task
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        (_Task(has_task=False), ("NO_TASK", "no robot task")),
+        (_Task(has_task=True), ("FAILED", "timeout")),
+        (SimpleNamespace(), ("FAILED", "timeout")),  # a task layer that does not say whether it has a robot task (casper)
+    ],
+)
+def test_a_budget_without_a_robot_task_ends_no_task_from_the_clock_and_from_the_loop(task: object, expected: tuple[str, str]) -> None:
+    """A parked robot in a crowd-only run never gets done: its budget ends the episode NO_TASK, neither success nor a
+    failed timeout. Both ends of the budget agree: the clock thread's record and the loop's own check."""
+    import arena_runtime_msgs.action
+
+    state = getattr(arena_runtime_msgs.action.RunEpisode.Result, expected[0])
+    node, published, scheduled = _budget_node(task)
+    node._on_deadline(2, 60.5)
+    assert [(m.outcome_state, m.outcome_info) for m in published] == [(state, expected[1])]
+    fn, args = scheduled[0]
+    fn(*args)
+    assert (node._abort_state, node._abort_reason, node._force_reset) == (state, expected[1], True)
+
+    node, _, _ = _budget_node(task)
+    assert asyncio.run(node._episode_done()) is True  # sim 100 s past a 60 s budget
+    assert (node._abort_state, node._abort_reason) == (state, expected[1])
+
+
+def test_other_aborts_stay_failed_after_a_no_task_budget() -> None:
+    import arena_runtime_msgs.action
+
+    node, _, _ = _budget_node(_Task(has_task=False))
+    node._end_on_budget(*node._budget_outcome())
+    node.abort_episode("robot node died")
+    assert (node._abort_state, node._abort_reason) == (arena_runtime_msgs.action.RunEpisode.Result.FAILED, "robot node died")
