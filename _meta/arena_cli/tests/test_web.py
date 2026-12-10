@@ -1,3 +1,5 @@
+import contextlib
+import http.server
 import json
 import os
 import pathlib
@@ -1308,3 +1310,164 @@ def test_hub_routes_root_rerun_grpc_web_streams_by_referer_cookie_and_prefix(
         dash_a.server_close()
         dash_b.shutdown()
         dash_b.server_close()
+
+
+def _slow_dashboard(delay_s: float) -> http.server.ThreadingHTTPServer:
+    class _SlowHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/slow"):
+                time.sleep(delay_s)
+            payload = json.dumps({"app": "arena-evaluation", "path": self.path, "runtime": False, "runs": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return srv
+
+
+def test_proxy_answers_504_on_a_slow_dashboard_and_keeps_it_connected(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(web, "PROXY_HEADER_TIMEOUT_S", 0.3)
+    dash = _slow_dashboard(1.5)
+    state = web.Hub(web.SERVE_COMMAND, None, urls=[f"slow=http://127.0.0.1:{dash.server_address[1]}"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    stopped: list[str] = []
+    original_stop = state.stop
+    monkeypatch.setattr(state, "stop", lambda target: (stopped.append(target.id), original_stop(target)))
+    try:
+        code, body = _call(f"{base}/t/slow/slow/replay")
+        assert code == 504
+        assert "keeps running" in body["hint"]
+        assert stopped == []
+        assert state.target("slow").dashboard_state() == "up"
+        code, body = _call(f"{base}/t/slow/api/identity")
+        assert code == 200 and body["path"] == "/api/identity"
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+        dash.shutdown()
+        dash.server_close()
+
+
+def test_proxy_streams_a_body_slower_than_the_header_timeout(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.server
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(web, "PROXY_HEADER_TIMEOUT_S", 0.3)
+
+    class _TrickleHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/api/identity":
+                payload = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            for part in (b"ab", b"cd", b"ef"):
+                self.wfile.write(part)
+                self.wfile.flush()
+                time.sleep(0.4)
+
+    dash = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrickleHandler)
+    threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    state = web.Hub(web.SERVE_COMMAND, None, urls=[f"tr=http://127.0.0.1:{dash.server_address[1]}"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/t/tr/api/runs/r/episodes/e/replay.rrd", timeout=10) as resp:
+            assert resp.read() == b"abcdef"
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+        dash.shutdown()
+        dash.server_close()
+
+
+def test_proxy_keeps_a_live_dashboard_that_drops_a_request_and_stops_one_that_refuses(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    dash = _slow_dashboard(0.0)
+    port = dash.server_address[1]
+    state = web.Hub(web.SERVE_COMMAND, None, urls=[f"d=http://127.0.0.1:{port}"])
+    server = web.HubServer(("127.0.0.1", 0), state)
+    state.start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert _call(f"{base}/t/d/api/identity")[0] == 200
+        dash.shutdown()
+        dash.server_close()
+        with socket.socket() as dropper:
+            dropper.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            dropper.bind(("127.0.0.1", port))
+            dropper.listen()
+
+            dropper.settimeout(0.1)
+            dropping = threading.Event()
+            dropping.set()
+
+            def drop_all() -> None:
+                while dropping.is_set():
+                    with contextlib.suppress(OSError):
+                        conn, _ = dropper.accept()
+                        conn.recv(65536)
+                        conn.close()
+
+            threading.Thread(target=drop_all, daemon=True).start()
+            code, body = _call(f"{base}/t/d/api/x")
+            assert code == 502 and "did not answer" in body["error"]
+            assert state.target("d").connected
+            dropping.clear()
+            time.sleep(0.2)
+        code, body = _call(f"{base}/t/d/api/x")
+        assert code == 502
+        assert not state.target("d").connected
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
+
+
+def test_backend_gone_tells_a_dead_or_refusing_dashboard_from_a_slow_one() -> None:
+    import subprocess as sp
+
+    alive = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    dead = sp.Popen([sys.executable, "-c", "pass"])
+    dead.wait(5)
+    try:
+        target = web.Target(container="c", name="c", kind="container", state="running", dashboard=typing.cast(typing.Any, alive))
+        assert web._backend_gone(target, ConnectionRefusedError()) is True
+        assert web._backend_gone(target, TimeoutError()) is False
+        assert web._backend_gone(target, ConnectionResetError()) is False
+        target.dashboard = typing.cast(typing.Any, dead)
+        assert web._backend_gone(target, ConnectionResetError()) is True
+        url_target = web.parse_url_spec("u=http://127.0.0.1:9")
+        assert web._backend_gone(url_target, OSError("closed before headers")) is False
+    finally:
+        alive.kill()
+        alive.wait(5)
