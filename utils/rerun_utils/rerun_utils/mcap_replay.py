@@ -9,6 +9,8 @@ import logging
 import math
 import os
 import re
+import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -19,6 +21,7 @@ from arena_people_msgs.msg import Pedestrians
 from arena_runtime_msgs.msg import AdapterDisplay, RobotDescriptor
 from arena_viz import DisplayKind, StyleSpec
 from builtin_interfaces.msg import Time
+from geometry_msgs.msg import TransformStamped
 from mcap.reader import make_reader
 from mcap.records import Channel, Schema
 from rclpy.serialization import deserialize_message
@@ -47,7 +50,7 @@ try:
 except ImportError:
     _Ros2DecoderFactory = None
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -62,7 +65,10 @@ _ROBOT_PALETTE: tuple[tuple[int, int, int], ...] = (
 _CHASSIS_SIZE = [0.50, 0.43, 0.25]
 _CHASSIS_Z = 0.125
 _TRAIL_MIN_STEP_M = 0.05
-_MAX_TRAIL_POINTS = 4000
+# A trail is logged in segments of this many points: only the open segment is re-logged as it grows, so a trail costs
+# O(points * segment) instead of O(points^2) and closed segments stay visible from their time on.
+_TRAIL_SEGMENT_POINTS = 100
+_PROGRESS_PERIOD_S = 0.25
 _SKIP_SCHEMAS = frozenset(
     {
         "sensor_msgs/msg/JointState",
@@ -125,8 +131,9 @@ def ensure_episode_rrd(
     out_path: str | os.PathLike[str] | None = None,
     force: bool = False,
     max_rate_hz: float = 20.0,
+    progress: Callable[[float], None] | None = None,
 ) -> Path:
-    """Return a valid cached or freshly built .rrd file for episode_path."""
+    """Return a valid cached or freshly built .rrd file for episode_path; `progress` gets the converted fraction of its log time."""
     mcap_path = resolve_episode_mcap(episode_path)
     stat = mcap_path.stat()
     rrd_path = Path(out_path) if out_path is not None else mcap_path.with_suffix(".rrd")
@@ -144,10 +151,11 @@ def ensure_episode_rrd(
                 return rrd_path
 
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = rrd_path.parent / f".{rrd_path.name}.{os.getpid()}.tmp.rrd"
-    tmp_meta = rrd_path.parent / f".{meta_path.name}.{os.getpid()}.tmp"
+    token = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
+    tmp_path = rrd_path.parent / f".{rrd_path.name}.{token}.tmp.rrd"
+    tmp_meta = rrd_path.parent / f".{meta_path.name}.{token}.tmp"
     try:
-        _build_rrd(mcap_path, tmp_path, rate)
+        _build_rrd(mcap_path, tmp_path, rate, progress)
         os.replace(tmp_path, rrd_path)
         tmp_meta.write_text(json.dumps(expected_meta))
         os.replace(tmp_meta, meta_path)
@@ -464,6 +472,7 @@ class _RobotVisualState:
     trail_source: str = ""
     trail_frame: str = ""
     trail_points: list[tuple[float, float, float]] = dataclasses.field(default_factory=list)
+    trail_segment: int = 0
     collision_points: list[tuple[float, float, float]] = dataclasses.field(default_factory=list)
     collision_frame: str = "map"
     had_active_collision: bool = False
@@ -483,11 +492,17 @@ class _ReplaySession:
         self.stream = stream
         self.node = node
         self.env_id = env_id
-        self.tf_mirror = TFMirror(node, stream, env_id, "", defer_roots=True)
+        self.tf_mirror = TFMirror(node, stream, env_id, "", defer_roots=True, subscribe=False)
         self.ctx = RendererCtx(env_id=env_id, node=node, stream=stream, env_namespace="")
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
         self.tf_children: set[str] = set()
+        # Dynamic tf is mirrored only for the frames something is drawn in and their ancestors; the rest (a crowd's
+        # thousands of per-agent frames) keep their latest transform here until a drawing needs them.
+        self.tf_needed: set[str] = set()
+        self.tf_parent: dict[str, str] = {}
+        self.tf_latest: dict[str, TransformStamped] = {}
+        self.series: set[str] = set()
         self.robots: dict[str, _RobotVisualState] = {}
         self.robots_with_cmd_vel: set[str] = set()
         self.has_map_grid: bool = False
@@ -512,6 +527,18 @@ class _ReplaySession:
         clean = frame_name(frame_id)
         if clean:
             self.used_frames.add(clean)
+            self.need_frame(clean)
+
+    def need_frame(self, frame: str) -> None:
+        """Mirror `frame` and its ancestors from now on, logging the transforms that arrived before they were needed."""
+        pending: list[TransformStamped] = []
+        while frame and frame not in self.tf_needed:
+            self.tf_needed.add(frame)
+            if (latest := self.tf_latest.pop(frame, None)) is not None:
+                pending.append(latest)
+            frame = self.tf_parent.get(frame, "")
+        if pending:
+            self.tf_mirror.on_tf(TFMessage(transforms=pending[::-1]))
 
     def note_msg_frame(self, msg: object) -> None:
         header = getattr(msg, "header", None)
@@ -563,39 +590,45 @@ class _ReplaySession:
         if rstate.trail_source and priority.get(source, 0) < priority.get(rstate.trail_source, 0):
             return
         clean = frame_name(frame_id) or "map"
+        trail_entity = display_path(self.env_id, rstate.descriptor, "trail")
         if rstate.trail_source != source or rstate.trail_frame != clean:
+            if rstate.trail_source:
+                self.stream.log(trail_entity, rr.Clear(recursive=True), stamp=stamp)
             rstate.trail_source = source
             rstate.trail_frame = clean
             rstate.trail_points.clear()
+            rstate.trail_segment = 0
         pt = (x, y, z + 0.03)
         if rstate.trail_points:
             lx, ly, _ = rstate.trail_points[-1]
             if math.hypot(pt[0] - lx, pt[1] - ly) < _TRAIL_MIN_STEP_M:
                 return
+        if len(rstate.trail_points) >= _TRAIL_SEGMENT_POINTS:
+            rstate.trail_points = rstate.trail_points[-1:]
+            rstate.trail_segment += 1
         rstate.trail_points.append(pt)
-        if len(rstate.trail_points) > _MAX_TRAIL_POINTS:
-            rstate.trail_points = rstate.trail_points[::2]
         if len(rstate.trail_points) < 2:
             return
         self.note_frame(clean)
         self.stream.log(
-            display_path(self.env_id, rstate.descriptor, "trail"),
+            f"{trail_entity}/{rstate.trail_segment:05d}",
             rr.LineStrips3D([rstate.trail_points], colors=[rstate.color], radii=[0.025]),
             *in_frame(clean),
             stamp=stamp,
         )
 
     def _robot_for_base_frame(self, child_frame: str) -> _RobotVisualState | None:
-        clean = frame_name(child_frame)
-        parts = clean.split("/")
-        if not parts or parts[-1] not in ("base_link", "base_footprint"):
+        """The known robot (from the fleet or its topics) whose base frame this is; tf alone never makes a robot, so a
+        crowd's per-agent `<agent>/base_link` frames stay pedestrians."""
+        parts = frame_name(child_frame).split("/")
+        if parts[-1] not in ("base_link", "base_footprint"):
             return None
-        if len(parts) == 1:
-            return self.robot(next(iter(self.robots)) if len(self.robots) == 1 else "robot")
-        rname = parts[-2]
-        if re.fullmatch(r"env_\d+", rname):
-            return self.robot("robot")
-        return self.robot(rname)
+        owner = parts[-2] if len(parts) > 1 else ""
+        if owner in self.robots:
+            return self.robots[owner]
+        if (not owner or re.fullmatch(r"env_\d+", owner)) and len(self.robots) == 1:
+            return next(iter(self.robots.values()))
+        return None
 
     def on_tf_static(self, msg: TFMessage) -> None:
         for t in msg.transforms:
@@ -608,11 +641,23 @@ class _ReplaySession:
         self.tf_mirror.on_tf_static(msg)
 
     def on_tf_dynamic(self, msg: TFMessage) -> None:
-        self.tf_mirror.on_tf(msg)
+        mirrored: list[TransformStamped] = []
         for t in msg.transforms:
             child = frame_name(t.child_frame_id)
-            if child:
-                self.tf_children.add(child)
+            if not child:
+                continue
+            self.tf_children.add(child)
+            parent = frame_name(t.header.frame_id)
+            self.tf_parent[child] = parent
+            if child in self.tf_needed:
+                self.need_frame(parent)
+                mirrored.append(t)
+            else:
+                self.tf_latest[child] = t
+        if mirrored:
+            self.tf_mirror.on_tf(TFMessage(transforms=mirrored))
+        for t in msg.transforms:
+            child = frame_name(t.child_frame_id)
             rstate = self._robot_for_base_frame(child)
             if rstate is not None:
                 self.ensure_static_chassis(rstate, child)
@@ -1100,6 +1145,7 @@ class _ReplaySession:
             rdesc = rstate.descriptor if robot_name else None
             style = StyleSpec(color=rstate.color)
             self._invoke_renderer(DisplayKind.ODOM, sub or "odom", topic, sname, style, rdesc)
+            self.series.add("speed")
             self.node.create_subscription(
                 object,
                 topic,
@@ -1144,6 +1190,7 @@ class _ReplaySession:
         if sname in ("geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped"):
             rstate = self.robot(robot_name)
             self.robots_with_cmd_vel.add(rstate.name)
+            self.series.add("speed")
             self.node.create_subscription(
                 object,
                 topic,
@@ -1154,6 +1201,7 @@ class _ReplaySession:
 
         if sname == "arena_robots_msgs/msg/Power":
             rstate = self.robot(robot_name)
+            self.series.add("power")
             self.node.create_subscription(
                 object,
                 topic,
@@ -1164,6 +1212,7 @@ class _ReplaySession:
 
         if sname == "arena_robots_msgs/msg/CollisionEvents":
             rstate = self.robot(robot_name)
+            self.series.add("collisions")
             self.node.create_subscription(object, topic, lambda msg, rs=rstate: self.on_collisions(rs, msg), 10)
             return True
 
@@ -1193,15 +1242,10 @@ class _ReplaySession:
         self.dispatched.append((kind, display_path(self.env_id, robot, name), label))
 
     def telemetry_series(self) -> list[tuple[str, str]]:
+        """The plots of the bound channels, known before any message is read so the blueprint can go first."""
         root = env_root(self.env_id)
-        out: list[tuple[str, str]] = []
-        if self.speed_series_logged:
-            out.append((f"{root}/telemetry/speed_mps", "Speed (m/s)"))
-        if self.power_series_logged:
-            out.append((f"{root}/telemetry/power_w", "Power (W)"))
-        if self.collision_series_logged:
-            out.append((f"{root}/telemetry/collisions", "Collisions"))
-        return out
+        plots = (("speed", "speed_mps", "Speed (m/s)"), ("power", "power_w", "Power (W)"), ("collisions", "collisions", "Collisions"))
+        return [(f"{root}/telemetry/{path}", name) for key, path, name in plots if key in self.series]
 
     def finalize_frames(self) -> None:
         for frame in sorted(self.used_frames):
@@ -1209,7 +1253,7 @@ class _ReplaySession:
         self.tf_mirror.flush_roots()
 
 
-def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float) -> None:
+def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float, progress: Callable[[float], None] | None = None) -> None:
     clock = _SimClock()
     node = ReplayNode(clock)
     decoders = _DecoderCache()
@@ -1220,6 +1264,7 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float) -> None:
         channels_by_id: dict[int, Channel] = dict(summary.channels) if summary is not None else {}
         schemas_by_id: dict[int, Schema] = dict(summary.schemas) if summary is not None else {}
         counts: dict[int, int] = dict(summary.statistics.channel_message_counts) if (summary is not None and summary.statistics is not None) else {}
+        t_first, t_last = (summary.statistics.message_start_time, summary.statistics.message_end_time) if (summary is not None and summary.statistics is not None) else (0, 0)
 
         env_id = _detect_env_id([ch.topic for ch in channels_by_id.values()])
         rec = rr.RecordingStream(f"arena_replay_{mcap_path.stem}", make_default=False)
@@ -1242,13 +1287,20 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float) -> None:
                         wanted_topics.add(ch.topic)
                         bound_channels.add(cid)
 
+            if wanted_topics is not None:
+                rr.send_blueprint(blueprint(session.dispatched, series=session.telemetry_series()), recording=rec)
+
             last_flush_s = -float("inf")
             if wanted_topics is not None and not wanted_topics:
                 iterator = iter(())
             else:
                 iterator = reader.iter_messages(topics=wanted_topics, log_time_order=True)
 
+            reported = time.monotonic()
             for schema, channel, message in iterator:
+                if progress is not None and t_last > t_first and time.monotonic() - reported >= _PROGRESS_PERIOD_S:
+                    reported = time.monotonic()
+                    progress(min(max((message.log_time - t_first) / (t_last - t_first), 0.0), 1.0))
                 if wanted_topics is None and channel.id not in bound_channels:
                     bound_channels.add(channel.id)
                     session.bind_channel(channel, schema, has_arena_peds=has_arena_peds)
@@ -1264,7 +1316,8 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float) -> None:
             stream.flush()
             node.fire_timers()
             session.finalize_frames()
-            rr.send_blueprint(blueprint(session.dispatched, series=session.telemetry_series()), recording=rec)
+            if wanted_topics is None:
+                rr.send_blueprint(blueprint(session.dispatched, series=session.telemetry_series()), recording=rec)
         finally:
             rec.flush()
             rec.disconnect()

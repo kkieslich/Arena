@@ -100,6 +100,7 @@ class TFMirror:
         tf_namespace: str = "",
         *,
         defer_roots: bool = False,
+        subscribe: bool = True,
         clock: Callable[[], float] = time.monotonic,
         root_settle_s: float = ROOT_SETTLE_S,
     ) -> None:
@@ -113,20 +114,17 @@ class TFMirror:
         self._memo = TransformMemo()
         self._root_since: dict[str, float] = {}
         self._tied_roots: set[str] = set()
-        self._dyn_sub = node.create_subscription(
-            TFMessage,
-            f"{tf_namespace}/tf",
-            self.on_tf,
-            rclpy.qos.QoSProfile(depth=100),
-        )
-        self._static_sub = node.create_subscription(
-            TFMessage,
-            f"{tf_namespace}/tf_static",
-            self.on_tf_static,
-            rclpy.qos.QoSProfile(
-                depth=100,
-                durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
-            ),
+        # subscribe=False: the caller feeds on_tf / on_tf_static itself (the offline replay binds the recorded tf channels).
+        self._dyn_sub = node.create_subscription(TFMessage, f"{tf_namespace}/tf", self.on_tf, rclpy.qos.QoSProfile(depth=100)) if subscribe else None
+        self._static_sub = (
+            node.create_subscription(
+                TFMessage,
+                f"{tf_namespace}/tf_static",
+                self.on_tf_static,
+                rclpy.qos.QoSProfile(depth=100, durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL),
+            )
+            if subscribe
+            else None
         )
         create_timer = getattr(node, "create_timer", None)
         if not defer_roots and callable(create_timer) and root_settle_s > 0:

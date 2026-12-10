@@ -286,7 +286,7 @@ def test_synthetic_mcap_renders_all_layers_across_sim_time(tmp_path: Path) -> No
     assert temporal_rows.get("/env_0/tf/jackal/base_link", 0) >= 8
     assert temporal_rows.get("/env_0/robots/jackal/scan", 0) >= 8
     assert temporal_rows.get("/env_0/robots/jackal/plan", 0) >= 8
-    assert temporal_rows.get("/env_0/robots/jackal/trail", 0) >= 8
+    assert temporal_rows.get("/env_0/robots/jackal/trail/00000", 0) >= 8
     assert temporal_rows.get("/env_0/pedestrians/bodies", 0) >= 8
     assert temporal_rows.get("/env_0/pedestrians/headings", 0) >= 8
     assert temporal_rows.get("/env_0/robots/jackal/goal_pose/arrow", 0) >= 1
@@ -328,7 +328,7 @@ def test_cache_hit_speed_and_invalidation_on_mtime_change(tmp_path: Path) -> Non
     rebuilt = ensure_episode_rrd(ep_dir, max_rate_hz=20.0)
     assert rebuilt == rrd_path
     assert rrd_path.stat().st_mtime_ns != first_rrd_mtime
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
 
 
 def test_cli_mcap_to_rrd_prints_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -364,3 +364,126 @@ def test_reverse_topological_tf_does_not_emit_transient_tf_roots(tmp_path: Path)
     assert "/env_0/tf/env_0/jackal/mid_mount" in all_entities
     assert "/env_0/tf_roots/env_0/jackal/chassis_link" in all_entities
     assert "/env_0/tf_roots/env_0/jackal/mid_mount" not in all_entities
+
+
+def _write_crowd_episode(ep_dir: Path, *, steps: int, step_m: float = 0.1) -> Path:
+    """A robot driving straight on /tf next to a crowd whose agents publish their own `<agent>/base_link` frames."""
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    mcap_path = ep_dir / f"{ep_dir.name}.mcap"
+    with mcap_path.open("wb") as fh:
+        writer = Writer(fh)
+        writer.start()
+        tf_sid = writer.register_schema(name="tf2_msgs/msg/TFMessage", encoding="ros2msg", data=b"")
+        tf_cid = writer.register_channel(topic="tf", message_encoding="cdr", schema_id=tf_sid)
+        fleet_sid = writer.register_schema(name="arena_runtime_msgs/msg/RobotFleet", encoding="ros2msg", data=b"")
+        fleet_cid = writer.register_channel(topic="/arena/env_0/state/robots", message_encoding="cdr", schema_id=fleet_sid)
+        fleet = RobotFleet(robots=[RobotState(descriptor=RobotDescriptor(name="jackal", model="jackal", ns="/env_0/jackal", frame="env_0/jackal", base_frame="env_0/jackal/base_link"))])
+        writer.add_message(channel_id=fleet_cid, log_time=1 * NS, publish_time=1 * NS, data=serialize_message(fleet))
+        for step in range(steps):
+            t_s = 1.0 + step * 0.1
+            transforms = [
+                _tf_stamped("map", "env_0/jackal/odom", 0.0, 0.0, 0.0, t_s),
+                _tf_stamped("env_0/jackal/odom", "env_0/jackal/base_link", step * step_m, 0.0, 0.0, t_s),
+                *(_tf_stamped("map", f"env_0/flow_{k}/base_link", k + 0.01 * step, 1.0, 0.0, t_s) for k in range(20)),
+                *(_tf_stamped("map", f"{100 + k}/base_link", float(k), 2.0 + 0.01 * step, 0.0, t_s) for k in range(20)),
+            ]
+            t_ns = int(round(t_s * NS))
+            writer.add_message(channel_id=tf_cid, log_time=t_ns, publish_time=t_ns, data=serialize_message(TFMessage(transforms=transforms)))
+        writer.finish()
+    return mcap_path
+
+
+def test_crowd_tf_frames_are_neither_robots_nor_mirrored(tmp_path: Path) -> None:
+    ep_dir = tmp_path / "episode_006"
+    _write_crowd_episode(ep_dir, steps=40)
+    entities = {chunk.entity_path for chunk in RrdReader(ensure_episode_rrd(ep_dir)).stream()}
+    robots = {path.split("/")[3] for path in entities if path.startswith("/env_0/robots/")}
+    assert robots == {"jackal"}
+    assert "/env_0/tf/env_0/jackal/base_link" in entities
+    assert "/env_0/tf/env_0/jackal/odom" in entities
+    assert not any("flow_" in path or "/tf/1" in path for path in entities)
+
+
+def test_trail_size_grows_linearly_with_its_length(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rerun_utils.mcap_replay as replay
+
+    logged: list[int] = []
+    real_strips = replay.rr.LineStrips3D
+
+    def counting_strips(strips: list[list[tuple[float, float, float]]], **kwargs: object) -> object:
+        logged.append(sum(len(strip) for strip in strips))
+        return real_strips(strips, **kwargs)
+
+    monkeypatch.setattr(replay.rr, "LineStrips3D", counting_strips)
+
+    def trail_points(steps: int) -> int:
+        logged.clear()
+        ep_dir = tmp_path / f"episode_{steps:04d}"
+        _write_crowd_episode(ep_dir, steps=steps)
+        ensure_episode_rrd(ep_dir, max_rate_hz=0.0)
+        return sum(logged)
+
+    short, long = trail_points(300), trail_points(1200)
+    # every new point re-logs only the open segment of at most 100 points: 4x the trail is ~4x the points, not 16x
+    assert 3.5 <= long / short <= 4.5
+    assert long < 1200 * 101
+
+
+def test_progress_reports_increasing_fractions_and_the_blueprint_goes_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rerun_utils.mcap_replay as replay
+
+    ep_dir = tmp_path / "episode_007"
+    _write_crowd_episode(ep_dir, steps=200)
+    order: list[str] = []
+    real_send, real_log = replay.rr.send_blueprint, replay.Stream.log
+    monkeypatch.setattr(replay.rr, "send_blueprint", lambda *a, **k: (order.append("blueprint"), real_send(*a, **k))[1])
+    monkeypatch.setattr(replay.Stream, "log", lambda self, *a, **k: (order.append("log"), real_log(self, *a, **k))[1])
+    monkeypatch.setattr(replay, "_PROGRESS_PERIOD_S", 0.0)
+    fractions: list[float] = []
+    ensure_episode_rrd(ep_dir, progress=fractions.append)
+    assert order[0] == "blueprint" and order.count("blueprint") == 1
+    assert fractions and fractions == sorted(fractions)
+    assert 0.0 <= fractions[0] and fractions[-1] <= 1.0 and fractions[-1] > 0.9
+
+
+def test_recorded_tf_is_handled_once_per_message(tmp_path: Path) -> None:
+    import rerun as rr
+
+    from rerun_utils.mcap_replay import ReplayNode, _ReplaySession, _SimClock
+    from rerun_utils.stream import Stream
+
+    clock = _SimClock()
+    node = ReplayNode(clock)
+    rec = rr.RecordingStream("test_tf_once", make_default=False)
+    session = _ReplaySession(tmp_path / "x.mcap", rec, Stream(rec, 20.0, sim_now=lambda: clock.sim_s, clock=lambda: clock.rate_s), node, 0)
+    assert not node._subs
+    from mcap.records import Channel, Schema
+
+    schema = Schema(id=1, name="tf2_msgs/msg/TFMessage", encoding="ros2msg", data=b"")
+    assert session.bind_channel(Channel(id=1, schema_id=1, topic="tf", message_encoding="cdr", metadata={}), schema, has_arena_peds=False)
+    assert session.bind_channel(Channel(id=2, schema_id=1, topic="tf_static", message_encoding="cdr", metadata={}), schema, has_arena_peds=False)
+    assert {topic: len(cbs) for topic, cbs in node._subs.items()} == {"/tf": 1, "/tf_static": 1}
+
+
+def test_concurrent_builds_do_not_share_a_temp_file(tmp_path: Path) -> None:
+    import concurrent.futures
+
+    ep_dir = tmp_path / "episode_008"
+    _write_crowd_episode(ep_dir, steps=100)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(lambda _: ensure_episode_rrd(ep_dir, force=True), range(2)))
+    assert paths[0] == paths[1] and paths[0].stat().st_size > 0
+    assert not list(ep_dir.glob(".*.tmp*"))
+
+
+def test_cli_progress_lines_precede_the_rrd_path(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    import rerun_utils.mcap_replay as replay
+
+    monkeypatch.setattr(replay, "_PROGRESS_PERIOD_S", 0.0)
+    ep_dir = tmp_path / "episode_009"
+    _write_crowd_episode(ep_dir, steps=50)
+    assert mcap_to_rrd.main([str(ep_dir), "--progress"]) == 0
+    lines = capsys.readouterr().out.split()
+    *progress, path = [line for line in " ".join(lines).replace("progress ", "progress=").split()]
+    assert path == str(ep_dir / "episode_009.rrd")
+    assert progress and all(item.startswith("progress=") for item in progress)
