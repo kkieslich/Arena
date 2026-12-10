@@ -182,6 +182,7 @@ async def _judged(pinger: typing.Any, name: str, rounds: int = 3) -> list[str | 
     results: list[str | None] = []
     for _ in range(30):  # liveness bound: 30 rounds in a row that most nodes missed
         before = pinger._tally._misses.get(name)
+        assert before is not None, f"{name} is not tracked"
         result = await _ping(pinger)
         if result is not None or pinger._tally._misses.get(name) != before:
             results.append(result)
@@ -386,6 +387,9 @@ def test_a_deactivated_lifecycle_node_is_named(rclpy_context: object, loaded: bo
 
     async def scenario(pinger: typing.Any, children: dict[str, subprocess.Popen]) -> None:
         children["planner"] = _spawn_lifecycle("planner", "activate")
+        # its get_parameters can show up first: an answer there would track it as a plain node, and once its get_state shows
+        # up it is pinged there instead and forgotten, never tracked again once it is inactive
+        await _in_graph(pinger, f"{NS}/planner/get_state")
         await _until_all_answer(pinger, 5)
         client = pinger._node.create_client_wrapper(ChangeState, f"{NS}/planner/change_state", timeout=5.0)
         request = ChangeState.Request()
