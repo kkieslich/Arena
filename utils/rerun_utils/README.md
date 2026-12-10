@@ -162,7 +162,8 @@ The renderer reads styling from `StyleSpec.from_json(d.style_json)`:
 `rerun_utils.mcap_replay.ensure_episode_rrd(episode_path, *, out_path=None, force=False, max_rate_hz=20.0)` converts a
 recorded `episode_NNN/` directory (or direct `.mcap` file) into a cached `.rrd` beside the recording without starting a
 ROS 2 node, advancing the `Stream` rate limiter on simulated episode time and writing a `.rrd.meta.json` sidecar for
-fast cache hits.
+fast cache hits. A recording holds no walls: they, and with them the 3D view's framing, come from the episode's
+`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds.
 
 ```bash
 mcap_to_rrd /path/to/episodes/episode_000

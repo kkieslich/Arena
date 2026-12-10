@@ -51,7 +51,8 @@ try:
 except ImportError:
     _Ros2DecoderFactory = None
 
-SCHEMA_VERSION = 3
+#: Part of a cached `.rrd`'s key: bump it with every change to what a conversion draws, or old conversions keep being served.
+SCHEMA_VERSION = 4
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -381,26 +382,18 @@ class _WorldLayout:
 
 
 def _load_world_layout(world_name: str, mcap_path: Path) -> _WorldLayout:
+    """The walls, doors and elevators of the episode's world, from the copy the benchmark keeps in `<run>/worlds` (a
+    suite's own worlds are installed nowhere) or else the installed one."""
     layout = _WorldLayout()
-    candidates: list[str] = []
-    if world_name:
-        candidates.append(world_name)
-        base = world_name.split("__", 1)[0]
-        if base not in candidates:
-            candidates.append(base)
-    else:
-        meta_yaml = mcap_path.with_suffix(".yaml")
-        if meta_yaml.is_file():
-            with contextlib.suppress(Exception):
-                meta = yaml.safe_load(meta_yaml.read_text()) or {}
-                map_name = str(meta.get("map") or "")
-                if map_name:
-                    candidates.append(map_name)
-                    base = map_name.split("__", 1)[0]
-                    if base not in candidates:
-                        candidates.append(base)
+    names = [world_name]
+    with contextlib.suppress(OSError, yaml.YAMLError):
+        names.append(str((yaml.safe_load(mcap_path.with_suffix(".yaml").read_text()) or {}).get("map") or ""))
+    candidates = list(dict.fromkeys(c for name in names if name for c in (name, name.split("__", 1)[0])))
 
     roots: list[Path] = []
+    episodes_dir = mcap_path.resolve().parent.parent
+    if episodes_dir.name == "episodes":
+        roots.append(episodes_dir.parent / "worlds")
     with contextlib.suppress(Exception):
         from ament_index_python.packages import get_package_share_directory
 
@@ -421,6 +414,7 @@ def _load_world_layout(world_name: str, mcap_path: Path) -> _WorldLayout:
         if world_file is not None:
             break
     if world_file is None:
+        _log.warning("%s: no world.yaml for %s, the replay has no walls and frames everything drawn", mcap_path.name, candidates or "an unnamed world")
         return layout
 
     with contextlib.suppress(Exception):
