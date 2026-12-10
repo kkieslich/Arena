@@ -27,7 +27,7 @@ async def viz_rerun_start(
     domain_id: int | None = None,
     ns: str | None = None,
 ) -> dict[str, object]:
-    """Start the Rerun web view of an env and return its viewer URL, or the live view when the env has one (started false). A port of 0 picks a free one, memory_limit is what the gRPC server buffers for viewers that connect later, max_rate_hz caps updates per topic and tf frame (0 = uncapped)."""
+    """Start the Rerun web view of an env and return its viewer URL, or the live view when the env has one (started false). A port of 0 picks a free one, memory_limit is what the gRPC server buffers for viewers that connect later, max_rate_hz caps updates per topic and tf frame (0 = uncapped). The bridge ends itself a minute after its last viewer left (or a minute after the start when none came)."""
     dom = views.resolve_domain_id(domain_id)
     local_dom = views.resolve_domain_id(None)
     if ns is not None:

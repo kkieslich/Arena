@@ -76,6 +76,31 @@ def test_an_early_offer_waits_and_only_the_newest_runs_once_its_slot_comes(tmp_p
     assert ran == ["first", "odom", "third"]
 
 
+def test_a_crowd_key_is_capped_below_the_stream_and_decodes_only_what_it_logs(tmp_path: Path) -> None:
+    clock = Clock()
+    stream = Stream(_recording(tmp_path / "crowd.rrd"), max_rate_hz=30.0, sim_now=lambda: 0.0, clock=clock)
+    logged: list[bytes] = []
+    decoded: list[bytes] = []
+    sub = stream.subscriber("peds", logged.append, max_rate_hz=10.0)
+
+    def decode(raw: bytes) -> bytes:
+        decoded.append(raw)
+        return raw
+
+    for step in range(10):
+        clock.now = step * 0.034
+        sub.offer_raw(decode, bytes([step]))
+        stream.flush()
+    assert logged == decoded == [bytes([0]), bytes([3]), bytes([6]), bytes([9])]
+
+    uncapped = Stream(_recording(tmp_path / "crowd_uncapped.rrd"), max_rate_hz=0.0, sim_now=lambda: 0.0, clock=Clock())
+    everything: list[int] = []
+    capped = uncapped.subscriber("peds", everything.append, max_rate_hz=10.0)
+    for i in range(3):
+        capped(i)
+    assert everything == [0, 1, 2]
+
+
 def test_an_uncapped_stream_runs_every_offer(tmp_path: Path) -> None:
     stream = Stream(_recording(tmp_path / "uncapped.rrd"), max_rate_hz=0.0, sim_now=lambda: 0.0, clock=Clock())
     ran: list[int] = []
@@ -185,3 +210,86 @@ def test_live_tf_mirror_settles_transient_roots_before_emitting_static_root_ties
     assert "/env_0/tf_roots/map" not in chunks
     assert "/env_0/tf_roots/env_0/jackal/mid_mount" not in chunks
     assert "/env_0/tf_roots/env_0/jackal/chassis_link" not in chunks
+
+
+def _mirror(tmp_path: Path, name: str):
+    from typing import Any, cast
+
+    from rerun_utils.renderers._registry import BridgeNode
+    from rerun_utils.tf_mirror import TFMirror
+
+    class _StubNode:
+        def create_subscription(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    path = tmp_path / f"{name}.rrd"
+    rec = _recording(path)
+    stream = Stream(rec, max_rate_hz=0.0, sim_now=lambda: 1.0)
+    mirror = TFMirror(cast("BridgeNode", cast("Any", _StubNode())), stream, env_id=0, root_settle_s=0.0)
+    return path, rec, stream, mirror
+
+
+def _tfmsg(*pairs: tuple[str, str], x: float = 0.0):
+    from geometry_msgs.msg import TransformStamped
+    from tf2_msgs.msg import TFMessage
+
+    transforms = []
+    for parent, child in pairs:
+        t = TransformStamped()
+        t.header.frame_id = parent
+        t.child_frame_id = child
+        t.transform.translation.x = x
+        t.transform.rotation.w = 1.0
+        transforms.append(t)
+    return TFMessage(transforms=transforms)
+
+
+CROWD = (("map", "env_0/flow_1/base_link"), ("map", "env_0/flow_2/base_link"), ("map", "7/base_link"))
+ROBOT = (("map", "env_0/jackal/odom"), ("env_0/jackal/odom", "env_0/jackal/base_link"))
+
+
+def test_only_the_frames_drawings_are_in_and_their_ancestors_are_mirrored(tmp_path: Path) -> None:
+    from rerun_utils.entity_paths import in_frame
+
+    path, rec, stream, mirror = _mirror(tmp_path, "demand")
+    mirror.on_tf(_tfmsg(*CROWD, *ROBOT))
+    stream.log("/odom", rr.Points3D([[0.0, 0.0, 0.0]]), *in_frame("env_0/jackal/base_link"))
+    for step in range(1, 4):
+        mirror.on_tf(_tfmsg(*CROWD, *ROBOT, x=float(step)))
+    chunks = _chunks(rec, path)
+    mirrored = {entity for entity in chunks if entity.startswith("/env_0/tf/")}
+    assert mirrored == {"/env_0/tf/env_0/jackal/odom", "/env_0/tf/env_0/jackal/base_link"}
+    assert "/env_0/tf_roots/map" in chunks
+    assert mirror.needed == {"env_0/jackal/base_link", "env_0/jackal/odom", "map"}
+
+
+def test_a_drawing_in_a_static_child_mirrors_the_dynamic_frames_above_it(tmp_path: Path) -> None:
+    from rerun_utils.entity_paths import in_frame
+
+    path, rec, stream, mirror = _mirror(tmp_path, "static_child")
+    mirror.on_tf(_tfmsg(*ROBOT))
+    stream.log("/scan", rr.Points3D([[1.0, 0.0, 0.0]]), *in_frame("env_0/jackal/laser"))
+    mirror.on_tf_static(_tfmsg(("env_0/jackal/base_link", "env_0/jackal/laser")))
+    mirror.on_tf(_tfmsg(*ROBOT, x=1.0))
+    chunks = _chunks(rec, path)
+    assert {"/env_0/tf/env_0/jackal/laser", "/env_0/tf/env_0/jackal/base_link", "/env_0/tf/env_0/jackal/odom"} <= set(chunks)
+
+
+def test_the_tf_display_mirrors_the_whole_tree(tmp_path: Path) -> None:
+    path, rec, _, mirror = _mirror(tmp_path, "all")
+    mirror.on_tf(_tfmsg(*CROWD))
+    mirror.mirror_all()
+    mirror.on_tf(_tfmsg(("map", "env_0/flow_3/base_link")))
+    chunks = _chunks(rec, path)
+    assert {f"/env_0/tf/{child}" for _, child in CROWD} | {"/env_0/tf/env_0/flow_3/base_link"} <= set(chunks)
+
+
+def test_a_crowd_adds_no_stream_entities_however_many_people_walk(tmp_path: Path) -> None:
+    from rerun_utils.entity_paths import in_frame
+
+    path, rec, stream, mirror = _mirror(tmp_path, "crowd")
+    stream.log("/peds", rr.Points3D([[0.0, 0.0, 0.0]]), *in_frame("map"))
+    for step in range(20):
+        mirror.on_tf(_tfmsg(*(("map", f"env_0/flow_{i}/base_link") for i in range(300)), x=float(step)))
+    chunks = _chunks(rec, path)
+    assert not [entity for entity in chunks if entity.startswith("/env_0/tf/")]

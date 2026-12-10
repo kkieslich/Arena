@@ -32,6 +32,9 @@ except ImportError:
 
 LOOPBACK = "127.0.0.1"
 START_TIMEOUT_S = 60.0
+#: An on-demand view ends this long after its last viewer left (or after the start when none came): the bridge's
+#: `idle_timeout_s`. Long enough to load the web viewer over a slow tunnel and to survive a reload.
+IDLE_TIMEOUT_S = 60.0
 STATE_ROOT = Path("/tmp/arena-viz")
 
 
@@ -203,7 +206,9 @@ def spawn(
     *,
     domain_id: int | None = None,
 ) -> View:
-    """Start the bridge detached on domain_id, record it, and wait until its web port accepts connections."""
+    """Start the bridge detached on domain_id, record it, and wait until its web port accepts connections.
+
+    The bridge ends itself `IDLE_TIMEOUT_S` after its last viewer left unless `extras` sets `idle_timeout_s:=`."""
     dom = resolve_domain_id(domain_id)
     existing = load(env_id, domain_id=dom)
     if existing is not None:
@@ -213,9 +218,12 @@ def spawn(
     log = log_dir() / f"rerun_view_dom_{dom}_env_{env_id}_{time.strftime("%Y%m%d-%H%M%S")}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     proc_env = {**os.environ, "ROS_DOMAIN_ID": str(dom)}
+    args = list(extras or [])
+    if not any(arg.startswith("idle_timeout_s:=") for arg in args):
+        args.append(f"idle_timeout_s:={IDLE_TIMEOUT_S}")
     with log.open("ab") as out:
         process = subprocess.Popen(
-            rerun_launch_argv(ns, web_port, grpc_port, extras),
+            rerun_launch_argv(ns, web_port, grpc_port, args),
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=out,
