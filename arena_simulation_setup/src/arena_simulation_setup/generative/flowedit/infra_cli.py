@@ -777,22 +777,32 @@ def _optimized(args: argparse.Namespace, space: _Space, stations_of: Any, groups
     found = OP.Optimizer(building).run()
     _log(f"reference: the quickest stations on the site as it is, {found.reference.seconds:.1f} s of driving per job; {found.broken} layouts refused for a rule")
     for margin, c in found.picks.items():
-        _log(f"margin {margin:g}: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h (stations alone {found.stations_only.worst[1]:.2f}, no layout under {found.bound[margin]:.2f}), {c.seconds:.1f} s per job, {len(c.relocations)} objects moved")
+        _log(f"margin {margin:g}: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h (stations alone {found.stations_only.worst[1]:.2f}, no layout under {found.bound[margin]:.2f}), {c.seconds:.1f} s per job, {len(c.relocations)} objects moved; {_changes(found, c)}")
     for count, c in found.curve.items():
-        _log(f"at most {count:3d} objects moved: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h")
+        _log(f"at most {count:3d} objects moved: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h; {_changes(found, c)}")
     _log("(the search's own score: a crowd-response step has still to judge the shortlist)")
     return found
 
 
+def _changes(found: Any, layout: Any) -> str:  # noqa: ANN401 - an optimize.Found, an optimize.Certified
+    """What a layout changes for each group, worse ones pointed out."""
+    return "change " + ", ".join(f"{g} {v:+.2f}{' (WORSE)' if v > 0.05 else ''}" for g, v in found.change(layout).items())
+
+
 def _found_record(found: Any) -> dict[str, Any]:  # noqa: ANN401 - an optimize.Found
     """What an optimization found beside its picks, as plain data."""
+
+    def record(c: Any) -> dict[str, Any]:  # noqa: ANN401 - an optimize.Certified
+        return {**c.record(), "change_s_h": found.change(c)}
+
     return {
         "reference": found.reference.record(),
         "stations_only": found.stations_only.record(),
         "bound": {str(m): round(v, 4) for m, v in found.bound.items()},
-        "curve": [{"most_moved": k, **c.record()} for k, c in found.curve.items()],
-        "front": [c.record() for c in found.front],
-        "shortlist": [c.record() for c in found.shortlist],
+        "picks": {f"{m:g}": record(c) for m, c in found.picks.items()},
+        "curve": [{"most_moved": k, **record(c)} for k, c in found.curve.items()],
+        "front": [record(c) for c in found.front],
+        "shortlist": [record(c) for c in found.shortlist],
         "refused": found.broken,
     }
 
