@@ -11,7 +11,7 @@ import math
 import os
 import re
 import shutil
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -965,16 +965,22 @@ OPERATIONS: dict[EditType, Callable[[Site, Edit], None]] = {
 
 def apply(site: Site, edit_type: EditType | str, target: str, params: Mapping[str, Any] | None = None) -> Site:
     """A new site: `site` with the edit applied and recorded, `site` itself unchanged."""
-    if edit_type not in tuple(EditType):
-        raise ValueError(f"edit type {edit_type!r} is not one of {', '.join(EditType)}")
-    edit = Edit(type=EditType(edit_type), target=target, params=dict(params or {}), parent=site.key)
+    return apply_all(site, [(edit_type, target, params or {})])
+
+
+def apply_all(site: Site, edits: Iterable[tuple[EditType | str, str, Mapping[str, Any]]]) -> Site:
+    """A new site: `site` with the edits (type, target, params) applied and recorded in order, as `apply` one by one."""
     edited = _copy(site)
-    OPERATIONS[edit.type](edited, edit)
+    for edit_type, target, params in edits:
+        if edit_type not in tuple(EditType):
+            raise ValueError(f"edit type {edit_type!r} is not one of {', '.join(EditType)}")
+        edit = Edit(type=EditType(edit_type), target=target, params=dict(params), parent=edited.key)
+        OPERATIONS[edit.type](edited, edit)
+        edited.edits.append(edit)
     edited.world.validate()
     problems = edited.graph.validate()
     if problems:
         raise ValueError("; ".join(problems))
-    edited.edits.append(edit)
     return edited
 
 

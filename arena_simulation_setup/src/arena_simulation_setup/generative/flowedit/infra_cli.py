@@ -11,6 +11,8 @@
     flowedit infra search --reach 30,40         demand at the recipient entrances (`demand.py`): the travel-optimal
                                                 layout, the pedestrian-aware pick per travel margin and the
                                                 practice-based layout per reach, as a report; writes no world or suite
+                                                (`--move all`, here and in `layouts`: a layout places every movable
+                                                object of the site too, `optimize.py`)
     flowedit infra site-walls                   the walls the site config removes (`removed_walls`, objects that are
                                                 not part of the site) out of the site's world and its layout copies,
                                                 and the walls it adds (`added_walls`, gaps the site does not have) in
@@ -188,7 +190,18 @@ class _Space:
         for level_id, level in self.site.world.levels.items():
             if level.stairs or (self.config is not None and self.config.links and len(self.site.world.levels) == 1):
                 DE.site_walks(self.site, level_id, self.config.links if self.config is not None else ())
-        self.search = SE.Search(self.site, loading=loading, pins=dict(getattr(args, "pin", None) or []), exclude=exclude, placements=placements, keep_out=IN.keep_out(self.scenario / "scenario.yaml", self.config.links if self.config is not None else ()), mix=self.mix, facts=facts, elements=elements)
+        self.search = SE.Search(
+            self.site,
+            loading=loading,
+            pins=dict(getattr(args, "pin", None) or []),
+            exclude=exclude,
+            placements=placements,
+            keep_out=IN.keep_out(self.scenario / "scenario.yaml", self.config.links if self.config is not None else ()),
+            mix=self.mix,
+            facts=facts,
+            elements=elements,
+            jobs=args.jobs if getattr(args, "move", "stations") == "all" else 1,
+        )
         # where the catalog's models came from: a study's selection places them from their assets, never from the
         # catalog's records of them alone (an offline machine)
         self.models = place.model_sources(self.site)
@@ -465,7 +478,6 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
     groups = _groups(args, space, occupancy, auto_groups)
     seeds: list[int] = args.seeds or list(IN.SELECTION_SEEDS)
     state: dict[str, Any] = {}
-    search_mode = getattr(args, "search_mode", "stations_only")
     joint_plans: dict[tuple[bool, str], Any] = {}
     plan_by_scored: dict[int, Any] = {}
 
@@ -478,33 +490,17 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         plan_by_scored.clear()
         if groups is None:
             joint: list[SE.Scored] = []
+        elif args.move == "stations":
+            joint = SE.joint_exposure(search, groups, rate_per_h=rate, top=args.top, band_m=args.band, distinct_m=args.distinct, max_travel_m=cap, speed_mps=args.speed)
         else:
-            j_scored = MV.joint_movable_search(
-                space.site,
-                groups,
-                mode=search_mode,
-                rate_per_h=rate,
-                top=args.top,
-                band_m=args.band,
-                distinct_m=args.distinct,
-                travel_slack=args.travel_slack,
-                speed_mps=args.speed,
-                max_relocations=getattr(args, "max_relocations", MV.DEFAULT_MAX_RELOCATIONS),
-                base_search=search,
-                loading=search.loading,
-                pins=search.pins,
-                exclude=space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES,
-                placements=space.config.placements if space.config is not None else None,
-                keep_out=search.keep_out,
-                mix=search.mix,
-                facts=search.facts,
-                elements=search.elements,
-            )
-            joint = [js.scored for js in j_scored]
-            for js in j_scored:
-                jkey = (bool(js.relocations), str(js.joint_id))
-                joint_plans[jkey] = js
-                plan_by_scored[id(js.scored)] = js
+            found = _optimized(args, space, _one_locker(args, rate), groups, (args.travel_slack,), args.distinct)
+            state["optimized"] = _found_record(found)
+            joint = []
+            for layout in found.shortlist[: args.top]:
+                scored = SE.Scored(layout.layout, -1, layout.metres, None, layout.navr.floor_loss_m2, layout.worst[1], layout.navr, layout.cost)
+                joint_plans[(bool(layout.relocations), layout.joint_id)] = layout.joint
+                plan_by_scored[id(scored)] = layout.joint
+                joint.append(scored)
         chosen = {robot.layout_id, *(s.layout_id for s in joint)}
         random = SE.random_valid(search, args.random, seed=args.seed, exclude=chosen, occupancy=occupancy)
         state.update(cap=cap, within=len(within))
@@ -570,14 +566,15 @@ def _cmd_layouts(args: argparse.Namespace) -> int:
         *(arm_record("random", i, s) for i, s in enumerate(random, start=1)),
     ]
     extra = {
-        "search_mode": search_mode,
+        "move": args.move,
+        **({"optimized": state["optimized"]} if "optimized" in state else {}),
         "occupancy": None if args.occupancy is None else str(args.occupancy),
         "group_occupancy": [str(p) for p in args.group_occupancy or []],
         "joint_ranking": {"score": "predicted conflict exposure, worst group (s per h per member)", "groups": sorted(groups or {}), "band_m": args.band, "rate_per_h": rate, "speed_mps": args.speed, "distinct_m": args.distinct, "top_ups_per_job": search.mix.top_ups_per_job, "top_up_leg": "one way, bay to charger"},
         "travel_prefilter": {"slack": args.travel_slack, "max_travel_m": round(state["cap"], 3), "candidates_within": state["within"], "candidates": len(search.candidates)},
         "runs": runs_records,
         "joint_top": [arm_record("joint", i, s) for i, s in enumerate(joint, start=1)],
-        **({"relocations": {arm_id: [rel.record() for rel in jplan.relocations] for (has_relocs, arm_id), jplan in joint_plans.items() if has_relocs and jplan.relocations}} if search_mode in ("sequential", "joint") else {}),
+        **({"relocations": {arm_id: [rel.record() for rel in jplan.relocations] for (has_relocs, arm_id), jplan in joint_plans.items() if has_relocs and jplan.relocations}} if args.move == "all" else {}),
     }
     kept = {"guideline": (guide, {k: v for k, v in record(guide).items() if k != "role"} | {"role": "guideline"})} if guide is not None else None
     return _write_layout_suite(args, space, IN.LAYOUT_SUITE, runs, seeds, rate, header, extra, kept, joint_plans=joint_plans, plan_by_scored=plan_by_scored)
@@ -636,6 +633,7 @@ def _costs(args: argparse.Namespace, space: Any, groups: dict[str, SE.Occupancy]
 def _cmd_search(args: argparse.Namespace) -> int:
     from . import demand as DE
     from . import movable as MV
+    from .stations import NEAR_M, EntranceLockers
 
     if args.out is not None and args.out.exists() and not args.force:
         raise ValueError(f"{args.out} exists: pick another name, or pass --force")
@@ -659,26 +657,39 @@ def _cmd_search(args: argparse.Namespace) -> int:
     _log(f"search space: {json.dumps(found.counts())}")
     costs, ranking = _costs(args, found, groups)
     step_free = args.rank == "step-free"
-    search_mode = getattr(args, "search_mode", "stations_only")
-    max_relocations = getattr(args, "max_relocations", MV.DEFAULT_MAX_RELOCATIONS)
-    _log(f"pedestrian-aware ranking ({search_mode}): {ranking}")
-    found_final, reaches_out, joint_meta = MV.joint_entrance_search(
-        search,
-        entrances,
-        costs=costs,
-        reaches=args.reach,
-        margins=args.margins,
-        demand=demand,
-        groups=groups,
-        links=space.config.links,
-        bands=(args.band,),
-        speed_mps=args.speed,
-        walk_speeds=walk_speeds,
-        step_free=step_free,
-        mode=search_mode,
-        max_relocations=max_relocations,
-        exclude_zones=space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES,
-    )
+    _log(f"pedestrian-aware ranking (moving {args.move}): {ranking}")
+    if args.move == "all" and args.rank == "walk":
+        raise ValueError("--move all weighs seconds lost per hour: --rank step-free, pooled or exposure")
+
+    def optimized(reach: float, step_free: bool) -> dict[str, Any]:
+        """The best layouts at `reach` of the stations and every movable object; with `step_free` those that serve every
+        entrance step-free, where there are any."""
+
+        def stations(sp: SE.Search, crowd: Mapping[str, SE.Occupancy], screened: bool) -> EntranceLockers:
+            bands = tuple(dict.fromkeys((args.band, NEAR_M)))
+            return EntranceLockers(DE.EntranceSearch(sp, entrances, links=space.config.links if space.config is not None else (), reach_max_m=reach, demand=demand, groups=crowd, bands=bands, speed_mps=args.speed, walk_speeds=walk_speeds, screen=screened, screen_pairs=screened), reach, costs[0], step_free=step_free)
+
+        try:
+            result = _optimized(args, space, stations, groups, tuple(args.margins), SE.DISTINCT_M)
+        except ValueError as e:
+            if not step_free:
+                raise
+            _log(f"reach {reach:g} m, step-free: {e}; searching all layouts")
+            return optimized(reach, False)
+        layouts = [{"role": "travel_optimal", **result.reference.record()}, *({"role": "pedestrian_aware", "margin": m, "max_drive_s": round(m * result.reference.seconds, 3), **c.record()} for m, c in result.picks.items())]
+        return {"layouts": layouts, "optimized": _found_record(result)}
+
+    reaches_out: list[dict[str, Any]] = []
+    for reach in args.reach:
+        entry: dict[str, Any] = {"reach_m": reach}
+        reaches_out.append(entry)
+        try:
+            cover = found.cover(reach)
+            entry.update(optimized(reach, step_free) if args.move == "all" else {"layouts": _entrance_layouts(found, reach, costs, args.margins, step_free)})
+        except ValueError as e:
+            entry.update(valid=False, reason=str(e))
+            continue
+        entry.update(valid=True, lockers=cover.count, locker_spots=len(cover.lockers), partitions=[[[entrances[e].name for e in group] for group in parts] for parts in cover.partitions])
     report: dict[str, Any] = {
         "site": space.site.key,
         "site_config": space.config.record(),
@@ -691,12 +702,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
         "locker_rules": [str(rule) for rule in search.elements[SE.SEARCHED[2]].rules],
         "rank": args.rank,
         "ranking": ranking,
-        "search_mode": joint_meta["search_mode"],
-        "shoreline_before_s_h": joint_meta["shoreline_before_s_h"],
+        "move": args.move,
         "margins": list(args.margins),
         "band_m": args.band,
         "group_occupancy": [str(p) for p in args.group_occupancy or []],
-        "search": found_final.counts(),
+        "search": found.counts(),
         "reaches": reaches_out,
     }
     for entry in reaches_out:
@@ -722,6 +732,69 @@ def _cmd_search(args: argparse.Namespace) -> int:
         print(f"wrote {args.out}")
     _log("(a search report: no world or suite written)")
     return 0
+
+
+def _entrance_layouts(space: Any, reach: float, costs: Sequence[Any], margins: Sequence[float], step_free: bool) -> list[dict[str, Any]]:  # noqa: ANN401 - a demand.EntranceSearch
+    """The layouts of `space`'s stations at `reach`, as records: the travel-optimal one, the pedestrian-aware pick per
+    margin and the practice-based one. ValueError when there is no layout at all."""
+    from . import demand as DE
+
+    best = DE.travel_optimal(space, reach)
+    out = [{"role": "travel_optimal", **space.record(best, costs[0])}]
+    for margin in margins:
+        cap = margin * best.travel_m
+        row: dict[str, Any] = {"role": "pedestrian_aware", "margin": margin, "max_travel_m": round(cap, 3)}
+        try:
+            out.append({**row, **space.record(DE.pedestrian_aware(space, reach, costs, cap, start=[best], step_free=step_free), costs[0])})
+        except ValueError as e:
+            out.append({**row, "pick": None, "reason": str(e)})
+    try:
+        out.append({"role": "practice_based", **space.record(DE.practice_based(space, reach), costs[0])})
+    except ValueError as e:
+        out.append({"role": "practice_based", "pick": None, "reason": str(e)})
+    return out
+
+
+def _one_locker(args: argparse.Namespace, rate: float) -> Any:  # noqa: ANN401 - an optimize.StationsOf
+    """How `flowedit infra layouts` scores its stations, for the optimizer."""
+    from .stations import OneLocker
+
+    return lambda sp, crowd, screened: OneLocker(sp, crowd, rate_per_h=rate, band_m=args.band, speed_mps=args.speed)
+
+
+def _optimized(args: argparse.Namespace, space: _Space, stations_of: Any, groups: dict[str, SE.Occupancy], margins: tuple[float, ...], distinct_m: float) -> Any:  # noqa: ANN401 - an optimize.StationsOf, an optimize.Found
+    """The site's layouts of the stations and every movable object (`optimize`)."""
+    import yaml
+
+    from . import optimize as OP
+
+    settings = OP.Settings(margins=margins, restarts=args.restarts, steps=args.steps, seed=args.seed, stops_per_h=args.stops_per_h, distinct_m=distinct_m, jobs=args.jobs)
+    scenario = yaml.safe_load((space.scenario / "scenario.yaml").read_text()) or {}
+    config = space.config
+    site: dict[str, Any] = {} if config is None else {"links": config.links, "exclude": config.exclude, "fixed": config.fixed_objects, "together": config.object_groups}
+    building = OP.Building(space.search, stations_of, groups, scenario=scenario, settings=settings, **site)
+    _log(f"moving {len(building.objects)} objects ({sum(len(p) for p in building.poses)} poses) and the stations ({json.dumps({name: len(pool) for name, pool in building.stations.pools.items()})} spots)")
+    found = OP.Optimizer(building).run()
+    _log(f"reference: the quickest stations on the site as it is, {found.reference.seconds:.1f} s of driving per job; {found.broken} layouts refused for a rule")
+    for margin, c in found.picks.items():
+        _log(f"margin {margin:g}: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h (stations alone {found.stations_only.worst[1]:.2f}, no layout under {found.bound[margin]:.2f}), {c.seconds:.1f} s per job, {len(c.relocations)} objects moved")
+    for count, c in found.curve.items():
+        _log(f"at most {count:3d} objects moved: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h")
+    _log("(the search's own score: a crowd-response step has still to judge the shortlist)")
+    return found
+
+
+def _found_record(found: Any) -> dict[str, Any]:  # noqa: ANN401 - an optimize.Found
+    """What an optimization found beside its picks, as plain data."""
+    return {
+        "reference": found.reference.record(),
+        "stations_only": found.stations_only.record(),
+        "bound": {str(m): round(v, 4) for m, v in found.bound.items()},
+        "curve": [{"most_moved": k, **c.record()} for k, c in found.curve.items()],
+        "front": [c.record() for c in found.front],
+        "shortlist": [c.record() for c in found.shortlist],
+        "refused": found.broken,
+    }
 
 
 def _cmd_crowd(args: argparse.Namespace) -> int:
@@ -1296,6 +1369,19 @@ def _cmd_site_walls(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_moves(q: argparse.ArgumentParser) -> None:
+    """The options of a search that may move objects (`optimize.Settings`)."""
+    from .optimize import Settings
+
+    default = Settings()
+    q.add_argument("--move", choices=("stations", "all"), default="stations", help="what a layout places: the stations on the site as it is (default), or the stations and every movable object of the site, each anywhere in its room its requirements allow (generative/flowedit/optimize.py)")
+    q.add_argument("--steps", type=int, default=default.steps, help=f"with --move all: the steps of each run of the search (default {default.steps})")
+    q.add_argument("--restarts", type=int, default=default.restarts, help=f"with --move all: the runs of the search per travel margin (default {default.restarts})")
+    q.add_argument("--jobs", type=int, default=default.jobs, help=f"with --move all: the processes it takes (default {default.jobs}, every core); the layouts are the same whatever their number")
+    q.add_argument("--stops-per-h", type=float, default=default.stops_per_h, help=f"with --move all: the stops an hour a walker makes at the site's fountains, counters and seats, which weigh the detour to them (default {default.stops_per_h:g}; no source fixes it)")
+    q.add_argument("--seed", type=int, default=default.seed, help=f"seed of the search and of the random draw (default {default.seed})")
+
+
 def add_parser(verbs: Any) -> None:  # noqa: ANN401
     """The `infra` verb and its subcommands."""
     p = verbs.add_parser("infra", help="INFRA Stage 1 suites: the site as is, the premise check, the selection and the evaluation", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1354,9 +1440,7 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     q.add_argument("--top", type=int, default=SE.JOINT_TOP, help=f"joint layouts that run in full (default {SE.JOINT_TOP})")
     q.add_argument("--random", type=int, default=SE.RANDOM_LAYOUTS, help=f"random valid layouts (default {SE.RANDOM_LAYOUTS})")
     q.add_argument("--travel-slack", type=float, default=SE.TRAVEL_SLACK, help=f"the travel pre-filter: robot travel per job at most this times the robot-only pick's (default {SE.TRAVEL_SLACK:g})")
-    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="layout search mode: stations_only (default), sequential, or joint (jointly optimize robot stations and movable-object relocations)")
-    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated per layout when --search-mode sequential or joint is active (default 3)")
-    q.add_argument("--seed", type=int, default=0, help="seed of the random draw (default 0)")
+    _add_moves(q)
     q.set_defaults(fn=_cmd_layouts)
     from . import demand as DE
 
@@ -1398,8 +1482,7 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     )
     q.add_argument("--delay-per-element", type=_pairs, default=None, help="seconds of delay per second within --band of a standing robot per walker group (default --delay-per-exposure's)")
     q.add_argument("--walk-speed", type=_pairs, default=None, help=f"walking speed per walker group, m/s (default {','.join(f'{g}={v:g}' for g, v in DE.WALK_SPEED_MPS.items())})")
-    q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="multi-locker search mode: stations_only (default), sequential, or joint (jointly optimize multi-locker stations and movable-object relocations)")
-    q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated when --search-mode sequential or joint is active (default 3)")
+    _add_moves(q)
     q.add_argument("--out", type=Path, default=None, help="the report file (JSON); an existing file is kept unless --force")
     q.add_argument("--force", action="store_true", help="replace an existing report file")
     q.set_defaults(fn=_cmd_search)
