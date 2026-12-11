@@ -1,0 +1,33 @@
+# INFRA site config of office_1_infra: office_1 with the way behind its reception desk opened (a post and a chair closed it). It has one exterior door, so walkers go between that door and its rooms: the places they
+# work, meet, drink, eat and wash at are the crowd's ends. Nobody has measured an office's trips here: the shares of the
+# inflow and the places are assumptions. No outlets are known, so no rule asks for a cable.
+site: office_1_infra
+scenario: office_trips
+# no station or furniture move in the toilets and the two private offices
+exclude: [wc_*, executive_office_*]
+entrances:
+  - {name: main_entrance, type: building, polygon: [[28.5, -2.4], [33.0, -2.4], [33.0, -1.4], [28.5, -1.4]], recipients: true}
+  - {name: desks_sw, type: work, polygon: [[19.3, 16.2], [20.8, 16.2], [20.8, 17.7], [19.3, 17.7]], recipients: true}
+  - {name: desks_nw, type: work, polygon: [[19.3, 21.2], [20.8, 21.2], [20.8, 22.7], [19.3, 22.7]], recipients: true}
+  - {name: desks_s, type: work, polygon: [[28.3, 16.2], [29.8, 16.2], [29.8, 17.7], [28.3, 17.7]], recipients: true}
+  - {name: desks_n, type: work, polygon: [[28.3, 21.2], [29.8, 21.2], [29.8, 22.7], [28.3, 22.7]], recipients: true}
+  - {name: desks_se, type: work, polygon: [[43.6, 16.2], [45.1, 16.2], [45.1, 17.7], [43.6, 17.7]], recipients: true}
+  - {name: desks_ne, type: work, polygon: [[43.6, 21.2], [45.1, 21.2], [45.1, 22.7], [43.6, 22.7]], recipients: true}
+  - {name: executive_1, type: work, polygon: [[42.6, 7.8], [44.1, 7.8], [44.1, 9.3], [42.6, 9.3]]}
+  - {name: executive_2, type: work, polygon: [[52.6, 7.8], [54.1, 7.8], [54.1, 9.3], [52.6, 9.3]]}
+  - {name: reception_desk, type: work, polygon: [[33.2, 2.6], [34.6, 2.6], [34.6, 4.2], [33.2, 4.2]]}
+  - {name: storage, type: work, polygon: [[13.0, 16.5], [14.5, 16.5], [14.5, 18.0], [13.0, 18.0]]}
+  - {name: meeting_room_1, type: meeting, polygon: [[15.6, 4.0], [17.1, 4.0], [17.1, 5.5], [15.6, 5.5]]}
+  - {name: meeting_room_big, type: meeting, polygon: [[7.4, 16.5], [8.9, 16.5], [8.9, 18.0], [7.4, 18.0]]}
+  - {name: cafeteria_tables, type: amenity, polygon: [[5.2, 4.8], [6.7, 4.8], [6.7, 6.3], [5.2, 6.3]]}
+  - {name: cafeteria_drinks, type: amenity, polygon: [[9.7, 7.5], [11.4, 7.5], [11.4, 8.8], [9.7, 8.8]]}
+  - {name: office_drinks, type: amenity, polygon: [[45.8, 22.7], [47.3, 22.7], [47.3, 24.2], [45.8, 24.2]]}
+  - {name: toilet_1, type: amenity, polygon: [[53.2, 18.2], [54.7, 18.2], [54.7, 19.7], [53.2, 19.7]]}
+  - {name: toilet_2, type: amenity, polygon: [[17.6, 0.9], [19.9, 0.9], [19.9, 1.8], [17.6, 1.8]]}
+courier_access: [31.5, 13.34]
+crowd_side: right
+flow_split:
+  - {types: [building], share: 0.10}
+  - {types: [work], share: 0.50}
+  - {types: [meeting], share: 0.15}
+  - {types: [amenity], share: 0.25}

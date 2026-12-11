@@ -97,8 +97,8 @@ OUTLET_CABLE_M = 10.0
 COURIER_ACCESS_M = 0.5
 #: Tactile paving guide strips stay clear by at least this margin from every permanent footprint and occupied dock/slot (§3, ISO 21542 / BCA 2019) [m]
 TACTILE_MARGIN_M = 0.6
-#: The kinds of entrance a site names (`Entrance.type`)
-ENTRANCE_TYPES = ("mrt", "building", "shop", "escalator", "stairs", "lift", "other")
+#: The kinds of entrance a site names (`Entrance.type`): ways in, and the places of a building its own people walk between
+ENTRANCE_TYPES = ("mrt", "building", "shop", "escalator", "stairs", "lift", "work", "meeting", "amenity", "other")
 
 
 class Verdict(enum.StrEnum):
