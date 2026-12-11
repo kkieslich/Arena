@@ -234,6 +234,10 @@ jobs:
           python -m pytest _meta/arena_cli/tests
       - name: check the types
         if: always() && steps.build.outcome == 'success'
+        env:
+          # near node's default heap (4 GB) basedpyright drops what it has inferred, at a point that varies, and the
+          # errors it finds vary with it
+          NODE_OPTIONS: --max-old-space-size=8192
         run: |
           source install/setup.bash
           uv pip install --python /opt/venv/bin/python3 "basedpyright==$(grep -oP 'basedpyright==\K[0-9.]+' .pre-commit-config.yaml)"
