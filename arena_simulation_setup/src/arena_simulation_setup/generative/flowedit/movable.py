@@ -1163,8 +1163,9 @@ class RelocationPlace:
 
 def needs_wall(obj: ClassifiedObject) -> bool:
     """Whether `obj` may only stand against a wall: what is used from its front alone, its back to a wall (fountains,
-    counters, gathering areas), and what has a power cable, which must not lie across the floor."""
-    return obj.demand_class in _WALL_BACKED_DEMAND_CLASSES or obj.powered
+    counters, gathering areas), and a machine with a power cable, which must not lie across the floor (a desk's screens
+    are fed at the desk)."""
+    return obj.demand_class in _WALL_BACKED_DEMAND_CLASSES or (obj.powered and not furnishing.is_table(obj))
 
 
 def relocation_places(obj: ClassifiedObject, env: _MovableLevelEnv, *, step_m: float = place.STEP_M, max_relocation_m: float | None = None, include_pockets: bool = True) -> list[RelocationPlace]:

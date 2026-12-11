@@ -152,7 +152,7 @@ def test_a_workplace_keeps_its_movement_area(office: Site, units: dict[str, MV.C
 def _kept(office: Site, unit: MV.ClassifiedObject, spots: list[MV.MovableCandidateSpot]) -> bool:
     """Whether the `spots` without a blocked front (some are) are those that leave the unit's users their floor."""
     room = office.world.levels["0"].zones[0].shape().buffer(0.01)
-    others = shapely.union_all([c.footprint for c in MV.classify_site(office) if c.footprint is not None and c.z_rel < 0.25 and c.name not in (unit.name, *unit.rigid_children) and c.support_parent != unit.name])
+    others = shapely.union_all([(c.single or c).footprint for c in MV.classify_site(office) if c.footprint is not None and c.z_rel < 0.25 and c.name not in (unit.name, *unit.rigid_children) and c.support_parent != unit.name])
     floors = [place._placed(unit.use_local, s.x, s.y, s.yaw) for s in spots if "front_obstructed" not in s.problems]
     return bool(floors) and all(room.covers(f) and f.intersection(others).area < 0.01 for f in floors)
 

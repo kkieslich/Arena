@@ -99,6 +99,8 @@ COURIER_ACCESS_M = 0.5
 TACTILE_MARGIN_M = 0.6
 #: The kinds of entrance a site names (`Entrance.type`): ways in, and the places of a building its own people walk between
 ENTRANCE_TYPES = ("mrt", "building", "shop", "escalator", "stairs", "lift", "work", "meeting", "amenity", "other")
+#: The kinds that are such places, no ways in
+PLACE_TYPES = ("work", "meeting", "amenity")
 
 
 class Verdict(enum.StrEnum):
@@ -835,7 +837,7 @@ def circulation_routes(site: Site, level_id: str, facts: SiteFacts | None = None
 
     from . import circulation
 
-    entrances = tuple(e.anchor for e in facts.entrances if e.level in (None, level_id)) if facts is not None else ()
+    entrances = tuple(e.anchor for e in facts.entrances if e.level in (None, level_id) and e.type not in PLACE_TYPES) if facts is not None else ()
     key = (*_wall_key(site, level_id), entrances)
     if key not in _CIRCULATION:
         floor = circulation.routes(site.world.levels[level_id], entrances)
