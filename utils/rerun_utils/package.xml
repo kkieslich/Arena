@@ -13,6 +13,7 @@
   <depend>arena_rclpy_mixins</depend>
   <depend>arena_viz</depend>
   <exec_depend>arena_mcp</exec_depend>
+  <exec_depend>arena_simulation_setup</exec_depend>
   <depend>arena_bringup</depend>
   <depend>arena_humansim_msgs</depend>
   <depend>arena_people_msgs</depend>

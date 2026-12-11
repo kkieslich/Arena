@@ -308,16 +308,21 @@ def test_the_world_the_run_archived_gives_the_replay_its_walls_and_framing(tmp_p
     # a suite's own world: only in <run>/worlds, not installed
     world_dir = tmp_path / "run" / "worlds" / "synthetic_world"
     world_dir.mkdir(parents=True)
-    walls = [{"path": [[0.0, -5.0], [100.0, -5.0]]}, {"path": [[0.0, 5.0], [100.0, 5.0]]}]
-    (world_dir / "world.yaml").write_text(yaml.safe_dump({"levels": [{"id": "0", "walls": walls}]}))
+    outline = {"path": [[0.0, -5.0], [100.0, -5.0], [100.0, 5.0], [0.0, 5.0]], "closed": True}
+    (world_dir / "world.yaml").write_text(yaml.safe_dump({"format": "arena-world/2", "levels": [{"id": "0", "walls": [outline]}]}))
     ep_dir = tmp_path / "run" / "episodes" / "episode_000"
     _write_synthetic_episode(ep_dir, with_map=False)
 
     framed: list[Bounds | None] = []
     real_blueprint = replay.blueprint
     monkeypatch.setattr(replay, "blueprint", lambda *a, **k: (framed.append(k.get("world")), real_blueprint(*a, **k))[1])
+    drawn: list[list[list[float]]] = []
+    real_lines = replay.world_lines
+    monkeypatch.setattr(replay, "world_lines", lambda strips, colors: (drawn.extend(strips), real_lines(strips, colors))[1])
     static_rows, _ = _read_entity_summary(ensure_episode_rrd(ep_dir))
     assert "/env_0/world_walls" in static_rows
+    # all four sides, the one that closes the outline too
+    assert len(drawn) == 4 and [0.0, 5.0, 0.0] in [p for strip in drawn for p in strip] and any({tuple(a), tuple(b)} == {(0.0, 5.0, 0.0), (0.0, -5.0, 0.0)} for a, b in drawn)
     assert framed[-1] is not None
     lo, hi = framed[-1]
     assert list(lo) == [0.0, -5.0, 0.0] and list(hi) == [100.0, 5.0, 0.0]

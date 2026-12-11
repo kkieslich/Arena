@@ -8,6 +8,7 @@ renderers log, resolves it into the recording root through the mirrored tf, and 
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Iterable
 
@@ -20,8 +21,10 @@ from rerun_utils.entity_paths import frame_name
 
 #: Component fields that hold 3D positions in the archetypes world geometry is logged with.
 POSITION_FIELDS = ("positions", "strips", "centers", "translations", "vertex_positions", "origins")
-#: The eye sits this far from the world's center, in units of the world's widest horizontal side, above and south of it.
-EYE_OFFSET = np.array([0.0, -0.6, 0.8])
+#: The eye looks at the world's center from this direction (a unit vector): above and south of it.
+EYE_DIRECTION = np.array([0.0, -0.6, 0.8])
+#: The world fits the view within this angle either side of its middle; rerun's eye sees 27.5 degrees up and down.
+EYE_FIT = math.radians(25.0)
 MIN_SPAN_M = 1.0
 
 type Bounds = tuple[np.ndarray, np.ndarray]
@@ -97,7 +100,12 @@ def eye(bounds: Bounds) -> rrb.EyeControls3D:
     """An orbit eye on the world's center, looking down at it from the south, far enough to see all of it."""
     lo, hi = bounds
     center = (lo + hi) / 2.0
-    return rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=center + EYE_OFFSET * span(bounds), look_target=center, eye_up=[0.0, 0.0, 1.0])
+    corners = _corners(lo, hi) - center
+    up = np.cross([1.0, 0.0, 0.0], -EYE_DIRECTION)
+    # a corner is in view when its offset across the view is within EYE_FIT's share of its distance along it
+    across = np.maximum(np.abs(corners[:, 0]), np.abs(corners @ up))
+    distance = max(float((across / math.tan(EYE_FIT) + corners @ EYE_DIRECTION).max()), MIN_SPAN_M)
+    return rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=center + EYE_DIRECTION * distance, look_target=center, eye_up=[0.0, 0.0, 1.0])
 
 
 def moved(old: Bounds | None, new: Bounds, tolerance: float = 0.05) -> bool:
