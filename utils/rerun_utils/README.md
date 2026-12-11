@@ -163,7 +163,9 @@ The renderer reads styling from `StyleSpec.from_json(d.style_json)`:
 recorded `episode_NNN/` directory (or direct `.mcap` file) into a cached `.rrd` beside the recording without starting a
 ROS 2 node, advancing the `Stream` rate limiter on simulated episode time and writing a `.rrd.meta.json` sidecar for
 fast cache hits. A recording holds no walls: they, and with them the 3D view's framing, come from the episode's
-`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds.
+`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds. The crowd is drawn from
+`agent_states` and `agent_meta`, from `arena_peds` only when they were not recorded: those decode ~100 times slower. It
+then stands on the ground on stairs too, and where the engine has it, not on its seat.
 
 ```bash
 mcap_to_rrd /path/to/episodes/episode_000

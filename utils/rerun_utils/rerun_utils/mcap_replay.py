@@ -53,7 +53,7 @@ except ImportError:
     _Ros2DecoderFactory = None
 
 #: Part of a cached `.rrd`'s key: bump it with every change to what a conversion draws, or old conversions keep being served.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")
@@ -72,6 +72,9 @@ _TRAIL_MIN_STEP_M = 0.05
 # O(points * segment) instead of O(points^2) and closed segments stay visible from their time on.
 _TRAIL_SEGMENT_POINTS = 100
 _PROGRESS_PERIOD_S = 0.25
+# A tf message this long is a crowd's, hundreds of frames that nothing is drawn in: one a period is decoded, to know them.
+_CROWD_TF_BYTES = 2048
+_CROWD_TF_PERIOD_NS = 1_000_000_000
 _SKIP_SCHEMAS = frozenset(
     {
         "sensor_msgs/msg/JointState",
@@ -86,6 +89,7 @@ _SKIP_SCHEMAS = frozenset(
         "std_msgs/msg/String",
     }
 )
+_AGENT_STATES_SCHEMAS = frozenset({"arena_humansim_msgs/msg/AgentFrame", "arena_humansim_msgs/msg/AgentStates"})
 _ENV_LEVEL_NAMES = frozenset(
     {
         "tf",
@@ -250,6 +254,28 @@ class ReplayNode:
                 msg = lazy_decode(raw)
                 if msg is not None:
                     cb(msg)
+
+
+class _TFSubscriber(RawSubscriber[TFMessage]):
+    """Decodes of a crowd's tf messages only those that move a frame something is drawn in, and one a period."""
+
+    def __init__(self, session: _ReplaySession) -> None:
+        super().__init__(session.stream, "tf", session.on_tf_dynamic)
+        self._session = session
+        self._due_ns = 0
+
+    def __call__(self, msg: TFMessage) -> None:
+        self._cb(msg)
+
+    def offer_raw(self, decode: Callable[[bytes], TFMessage | None], raw: bytes) -> None:
+        if len(raw) >= _CROWD_TF_BYTES:
+            now = self._session.node.sim_time.to_nanoseconds()
+            drawn = self._session.tf_moving & self._session.tf_mirror.needed
+            if now < self._due_ns and not any(frame.encode() in raw for frame in drawn):
+                return
+            self._due_ns = now + _CROWD_TF_PERIOD_NS
+        if (msg := decode(raw)) is not None:
+            self._cb(msg)
 
 
 def _rosbags_decoder(schema: Schema) -> Callable[[bytes], object] | None:
@@ -470,6 +496,7 @@ class _ReplaySession:
         self.dispatched: list[tuple[DisplayKind, str, str]] = []
         self.used_frames: set[str] = set()
         self.tf_children: set[str] = set()
+        self.tf_moving: set[str] = set()
         self.series: set[str] = set()
         self.robots: dict[str, _RobotVisualState] = {}
         self.robots_with_cmd_vel: set[str] = set()
@@ -602,6 +629,7 @@ class _ReplaySession:
         for t in msg.transforms:
             if child := frame_name(t.child_frame_id):
                 self.tf_children.add(child)
+                self.tf_moving.add(child)
         self.tf_mirror.on_tf(msg)
         for t in msg.transforms:
             child = frame_name(t.child_frame_id)
@@ -809,8 +837,10 @@ class _ReplaySession:
         ids = list(getattr(msg, "agent_id", ()))
         names = list(getattr(msg, "name", ()))
         types = list(getattr(msg, "agent_type", ()))
+        sources = list(getattr(msg, "source_name", ()))
         for idx, aid in enumerate(ids):
-            name = str(names[idx]) if idx < len(names) else ""
+            # the engine leaves a walker of a flow unnamed, the env names it by its id
+            name = (str(names[idx]) if idx < len(names) else "") or (f"flow_{aid}" if idx < len(sources) and sources[idx] else "")
             atype = str(types[idx]) if idx < len(types) else ""
             self.agent_meta[int(aid)] = (name, atype)
 
@@ -993,7 +1023,7 @@ class _ReplaySession:
                 stamp=stamp,
             )
 
-    def bind_channel(self, channel: Channel, schema: Schema | None, *, has_arena_peds: bool) -> bool:
+    def bind_channel(self, channel: Channel, schema: Schema | None, *, has_agent_states: bool) -> bool:
         """Subscribe handlers on `self.node` for `channel`; return whether messages on `channel` should be read."""
         if schema is None or schema.name in _SKIP_SCHEMAS:
             return False
@@ -1007,7 +1037,7 @@ class _ReplaySession:
             if sub.endswith("tf_static") or topic.endswith("/tf_static"):
                 self.node.create_subscription(TFMessage, topic, self.on_tf_static, 100)
             else:
-                self.node.create_subscription(TFMessage, topic, self.on_tf_dynamic, 100)
+                self.node.create_subscription(TFMessage, topic, _TFSubscriber(self), 100)
             return True
 
         if sname in ("arena_runtime_msgs/msg/RobotFleet", "task_generator_msgs/msg/RobotFleet"):
@@ -1018,7 +1048,10 @@ class _ReplaySession:
             self.node.create_subscription(object, topic, self.stream.subscriber(topic, self.on_semantics), 1)
             return True
 
+        # the crowd is recorded twice, agent_states being flat arrays that decode ~100 times as fast as arena_peds
         if sname == "arena_people_msgs/msg/Pedestrians":
+            if has_agent_states:
+                return False
             entity = display_path(self.env_id, None, "pedestrians")
 
             def _on_peds(msg: Pedestrians, ent: str = entity) -> None:
@@ -1029,14 +1062,10 @@ class _ReplaySession:
             return True
 
         if sname == "arena_humansim_msgs/msg/AgentMeta":
-            if has_arena_peds:
-                return False
             self.node.create_subscription(object, topic, self.stream.subscriber(topic, self.on_agent_meta), 1)
             return True
 
-        if sname in ("arena_humansim_msgs/msg/AgentFrame", "arena_humansim_msgs/msg/AgentStates"):
-            if has_arena_peds:
-                return False
+        if sname in _AGENT_STATES_SCHEMAS:
             entity = display_path(self.env_id, None, "pedestrians")
             self.node.create_subscription(
                 object,
@@ -1218,7 +1247,7 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float, progress
             stream = Stream(rec, max_rate_hz, sim_now=lambda: clock.sim_s, clock=lambda: clock.rate_s)
             session = _ReplaySession(mcap_path, rec, stream, node, env_id)
 
-            has_arena_peds = any(schemas_by_id.get(ch.schema_id) is not None and cast(Schema, schemas_by_id[ch.schema_id]).name == "arena_people_msgs/msg/Pedestrians" and counts.get(cid, 1) > 0 for cid, ch in channels_by_id.items())
+            has_agent_states = any(schemas_by_id.get(ch.schema_id) is not None and cast(Schema, schemas_by_id[ch.schema_id]).name in _AGENT_STATES_SCHEMAS and counts.get(cid, 1) > 0 for cid, ch in channels_by_id.items())
 
             wanted_topics: set[str] | None = None
             bound_channels: set[int] = set()
@@ -1228,7 +1257,7 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float, progress
                     if counts and counts.get(cid, 0) == 0:
                         continue
                     sc = schemas_by_id.get(ch.schema_id)
-                    if session.bind_channel(ch, sc, has_arena_peds=has_arena_peds):
+                    if session.bind_channel(ch, sc, has_agent_states=has_agent_states):
                         wanted_topics.add(ch.topic)
                         bound_channels.add(cid)
 
@@ -1248,7 +1277,7 @@ def _build_rrd(mcap_path: Path, out_rrd_path: Path, max_rate_hz: float, progress
                     progress(min(max((message.log_time - t_first) / (t_last - t_first), 0.0), 1.0))
                 if wanted_topics is None and channel.id not in bound_channels:
                     bound_channels.add(channel.id)
-                    session.bind_channel(channel, schema, has_arena_peds=has_arena_peds)
+                    session.bind_channel(channel, schema, has_agent_states=has_agent_states)
                 clock.advance(message.log_time)
                 if stream.period > 0.0 and clock.rate_s - last_flush_s >= stream.period:
                     stream.flush()
