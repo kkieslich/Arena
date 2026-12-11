@@ -41,6 +41,7 @@ and near pairs of spots that fail it on their own are left out beforehand (`Entr
 
 from __future__ import annotations
 
+import copy
 import heapq
 import itertools
 import math
@@ -939,6 +940,16 @@ class EntranceSearch:
             "walk_neighbourhood": self.walk_neighbourhood,
             "reach_max_m": self.reach_max_m,
         }
+
+    def only(self, chargers: np.ndarray, bays: np.ndarray, lockers: np.ndarray) -> EntranceSearch:
+        """This search space with the flagged spots of each element alone; it shares everything else."""
+        out = copy.copy(self)
+        self.locker_pairs  # noqa: B018 - both spaces keep the pairs, once worked out
+        out._kk = self._kk
+        out._cb = self._cb & chargers[:, None] & bays[None, :]
+        out._ck = self._ck & lockers[None, :]
+        out._bk = self._bk & lockers[None, :]
+        return out
 
     # --- the exact search --------------------------------------------------------------------------------------------
 

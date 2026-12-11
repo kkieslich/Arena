@@ -93,8 +93,6 @@ LOAD_S, UNLOAD_S = 15.0, 10.0
 #: The joint top 10 are distinct layouts: one enters only if, against every better-ranked layout, at least one of its
 #: elements sits at least this far from that element's spot there [m]
 DISTINCT_M = 5.0
-#: Supported INFRA layout search modes (`stations_only` default, `sequential` two-stage, `joint` station + movable-object relocation)
-SEARCH_MODES = ("stations_only", "sequential", "joint")
 #: Candidates the exposure ranking checks at most before it gives up filling its top (each takes the full check)
 MAX_RANKED_CHECKS = 50_000
 
@@ -285,23 +283,6 @@ class RobotPaths:
             self._dist_cache.move_to_end(idx)
             out.append(self._dist_cache[idx])
         return out
-
-    def distances_from(self, sources: Sequence[Point], chunk: int = 16, *, max_snap_m: float = PATH_SNAP_M) -> np.ndarray:
-        """The path length from each of `sources` to every cell of `centres`, (len(sources), cells), inf beyond `max_snap_m`."""
-        import numpy as np
-
-        pts = np.asarray(sources, dtype=float).reshape(-1, 2)
-        if not len(pts):
-            return np.empty((0, self.cells), dtype=float)
-        src_d, src_i = self.tree.query(pts)
-        src_d, src_i = np.atleast_1d(src_d), np.atleast_1d(src_i)
-        rows = np.full((len(src_i), self.cells), np.inf, dtype=float)
-        valid_pos = np.flatnonzero(src_d <= max_snap_m).tolist()
-        if valid_pos:
-            vecs = self._cell_distances([int(src_i[p]) for p in valid_pos], chunk=chunk)
-            for p, vec in zip(valid_pos, vecs, strict=True):
-                rows[p] = vec + float(src_d[p])
-        return rows
 
     def lengths(self, sources: Sequence[Point], targets: Sequence[Point], chunk: int = 16) -> np.ndarray:
         """The path length from each of `sources` to each of `targets`, (len(sources), len(targets)), inf where none."""
@@ -1303,7 +1284,6 @@ __all__ = [
     "NEIGHBOURHOODS",
     "PATH_RESOLUTION_M",
     "RANDOM_LAYOUTS",
-    "SEARCH_MODES",
     "SEARCHED",
     "TRAVEL_SLACK",
     "TWIN_LOADING_XY",
