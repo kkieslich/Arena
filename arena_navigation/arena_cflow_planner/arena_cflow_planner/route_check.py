@@ -17,13 +17,14 @@ import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 if TYPE_CHECKING:
     from nav_msgs.msg import OccupancyGrid
     from rclpy.node import Node
+    from rclpy.task import Future
 
 NO_FLOW = "no_flow"
 NAMESPACE = "/cflow_route_check"
@@ -49,7 +50,7 @@ def clearance(route: np.ndarray, occupied: np.ndarray, resolution: float, origin
     the points. `occupied` has row 0 at the map's lower edge."""
     from scipy import ndimage
 
-    dist = ndimage.distance_transform_edt(~occupied) * resolution
+    dist = np.asarray(ndimage.distance_transform_edt(~occupied), dtype=float) * resolution
     along = np.r_[0.0, np.cumsum(np.hypot(*np.diff(route, axis=0).T))]
     inner = route[(along >= ends) & (along <= along[-1] - ends)]
     if not len(inner):
@@ -85,8 +86,11 @@ def _planner(robot_name: str, log: Path) -> Iterator[float]:
 
     bringup = DrlBringup(RobotIdentifier(robot_name).resolve_sync(), NAMESPACE)
     planner_args = bringup.planner_launch_arguments()
-    footprint = bringup.caps.mobile.footprint
-    radius = max(float(np.hypot(x, y)) for x, y in footprint) if isinstance(footprint, Sequence) and not isinstance(footprint, str) else float(bringup.caps.mobile.radius)
+    footprint, radius = bringup.caps.mobile.footprint, bringup.caps.mobile.radius
+    if isinstance(footprint, Sequence) and not isinstance(footprint, str):
+        radius = max(float(np.hypot(x, y)) for x, y in footprint)
+    if radius is None:
+        raise ValueError(f"{robot_name} has neither a footprint nor a radius")
     args = {
         "robot": robot_name,
         "namespace": NAMESPACE,
@@ -100,7 +104,7 @@ def _planner(robot_name: str, log: Path) -> Iterator[float]:
     with log.open("w", encoding="utf-8") as out:
         proc = subprocess.Popen(["ros2", "launch", "arena_cflow_planner", "cflow_route_check.launch.py", *(f"{k}:={v}" for k, v in args.items())], stdout=out, stderr=out, start_new_session=True)
         try:
-            yield radius
+            yield float(radius)
         finally:
             for sig, wait in ((signal.SIGINT, 8.0), (signal.SIGKILL, 5.0)):
                 with contextlib.suppress(ProcessLookupError):
@@ -144,7 +148,7 @@ class _Client:
         self._sub = node.create_subscription(OccupancyGrid, f"{NAMESPACE}/global_costmap/costmap", self._on_costmap, latched)
         self._params = node.create_client(SetParameters, f"{NAMESPACE}/planner_server/set_parameters")
 
-    def _wait(self, future: object, what: str) -> object:
+    def _wait(self, future: Future, what: str) -> Any:  # noqa: ANN401 - the answer of whichever service was asked
         import rclpy
 
         rclpy.spin_until_future_complete(self._node, future, timeout_sec=self._timeout)
@@ -228,7 +232,7 @@ def check(map_yaml: Path, flow_map: Path, keys: Sequence[str], start: tuple[floa
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="cflow_route_check", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog="cflow_route_check", description="Which route a robot's own planner takes between two points for each map of a flow file, without a simulation.")
     ap.add_argument("world", type=Path, help="world directory (its map/<level>.yaml is the robot's map)")
     ap.add_argument("--level", default="0", help="level whose map is used (default 0)")
     ap.add_argument("--flow-map", type=Path, default=None, help="flow map file (default <world>/flow_bundle.npz)")
