@@ -566,6 +566,16 @@ flowedit infra evaluation --report report.json --layouts travel_optimal=<id>,pra
 - **Output**: the pick per margin, the Pareto front between the worst-off group's cost and the drive time, the best layout per number of moved objects (`curve`) and a shortlist. `layouts` saves the shortlist's first as world copies with every moved object in their scenarios and costmaps; `search` writes them to its report, and `flowedit infra evaluation --report` saves the copies by their `joint_id`.
 - The shortlist is for a crowd simulation or a flow predictor to judge: `Optimizer.run(step_b)` hands it the candidates (`LayoutCandidate`) and scores them anew with the crowd's response (`CrowdResponse`).
 
+### Crowd response of a layout (Step B)
+
+How a crowd walks in a layout is simulated without an episode: the layout's crowd alone, in one process per run, through the loaders an episode uses (`task_generator.crowd_run`, see [task_generator](../../../../../task_generator/README.md#a-crowd-alone)). The engine's inputs are an episode's to the bit, so the run is an episode's crowd.
+
+- **A run** ([`crowd_runs.py`](crowd_runs.py), `CrowdRun`): the flow map of each walker group (adult, wheelchair, long cane), every walker's trip, the walkers that got stuck. Runs of two layouts at one seed have the same walkers, so `delay` compares trips walker by walker.
+- **Step B** ([`crowd_step_b.py`](crowd_step_b.py)): `Simulated` answers a layout search's shortlist with each group's density map and delay; `Forecast` answers it with the density maps the flow forecaster makes of the simulated site as is.
+- **Crowds that pass through** ([`forecast/streams.py`](forecast/streams.py)): the flow forecaster on a crowd between entrances: one forecast per walker group, wheelchair users on step-free floor.
+- **Corpus** ([`crowd_corpus.py`](crowd_corpus.py)): random furnished concourses and existing buildings, and random valid rearrangements of everything that moves in them.
+- **Which forecast to trust** ([`forecast/ranking.py`](forecast/ranking.py), [`forecast/layout_cv.py`](forecast/layout_cv.py)): whether it orders a building's layouts as the simulation does, each building held out in turn, beside the baselines it must beat.
+
 ## Map baselines
 
 `flowedit forecast baseline` builds the forecaster's map baselines on a split's recorded runs. Each one predicts the post-edit map on the base world's flow grid and is scored by the same pooled JSD, beside a floor. Stale and transplanted are in `forecast score`; room-purpose crowds are runs of their own.
@@ -671,6 +681,7 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `demand.py` | INFRA layout searches for demand at the recipient entrances: several lockers by reach, walk to the locker, travel-optimal, pedestrian-aware and practice-based picks |
 | `infra.py`, `infra_cli.py` | the INFRA Stage 1 suites (site as is, premise check, selection, evaluation), the site config, locker visitors |
 | `infra_sites/` | INFRA site configs: a site's facts (entrances, courier access point, outlets) and its crowd |
+| `crowd_runs.py`, `crowd_step_b.py`, `crowd_corpus.py` | a layout's crowd alone, as the layout search's Step B and as the forecaster's corpus |
 | `run.py` | one edit, settings and seed to a recorded run and its tracks |
 | `split.py` | split files and the sweep over them |
 | `suite.py` | a split as a seed-paired benchmark suite |

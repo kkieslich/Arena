@@ -102,7 +102,7 @@ class LayoutCandidate:
 
     site: Site
     layout: Layout
-    relocations: tuple[MV.ObjectRelocation, ...]
+    relocations: tuple[MV.ObjectRelocation, ...] = ()
 
 
 @attrs.frozen(eq=False)
