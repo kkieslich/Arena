@@ -455,9 +455,10 @@ rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParamete
         res.reason = "Failed to load flow_map_path: " + err;
         return res;
       }
-      flow_map_path_ = std::move(next_path);
-      flow_key_ = std::move(next_key);
     }
+    // kept without a reload too: a key set before its file must be the one the file loads with
+    flow_map_path_ = std::move(next_path);
+    flow_key_ = std::move(next_key);
   }
 
   if (resubscribe_topic) {
