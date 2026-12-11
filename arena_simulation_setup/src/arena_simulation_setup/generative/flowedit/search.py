@@ -37,6 +37,7 @@ import attrs
 
 from . import place
 from .place import EXCLUDED_ZONES, Layout, Spot
+from .processes import spread
 
 if TYPE_CHECKING:
     import numpy as np
@@ -613,7 +614,8 @@ class Search:
     (`Placement`); `zones` is the default for the others. `loading` and `pins` take precedence over the placements' pins.
     `facts` are the site's (`place.SiteFacts`): the catalog's rules that read them filter every element's spots, so the
     robot-only, joint and random picks draw from the same rule-valid spots. `elements` replaces catalog elements by name
-    (an element with other rules, e.g. `demand.locker_element`); the others are the catalog's."""
+    (an element with other rules, e.g. `demand.locker_element`); the others are the catalog's. `jobs` processes check
+    the spots and their pairs."""
 
     def __init__(
         self,
@@ -632,12 +634,14 @@ class Search:
         elements: Mapping[str, place.Element] | None = None,
         precomputed_spots: Mapping[str, Sequence[Spot]] | None = None,
         reuse_pairs_from: tuple[Search, BaseGeometry] | None = None,
+        jobs: int = 1,
     ) -> None:
         import shapely
 
         self.site = site
         self.mix = TaskMix() if mix is None else mix
         self.path_resolution = path_resolution
+        self.jobs = jobs
         from .links import link_keep_out, world_links
 
         # the world's own stairs and escalators with the aprons at their mouths, on every level, besides `keep_out`
@@ -652,7 +656,7 @@ class Search:
         unknown = sorted(set(self.elements) - {*SEARCHED, LOADING})
         if unknown:
             raise ValueError(f"elements name {unknown}, not elements of a layout ({', '.join((*SEARCHED, LOADING))})")
-        found = {name: list(precomputed_spots[name]) if (precomputed_spots is not None and name in precomputed_spots) else place.candidate_spots(site, self.elements.get(name, name), zones=self._zones(name, zones), exclude=exclude, facts=facts) for name in (*SEARCHED, LOADING)}
+        found = {name: list(precomputed_spots[name]) if (precomputed_spots is not None and name in precomputed_spots) else place.candidate_spots(site, self.elements.get(name, name), zones=self._zones(name, zones), exclude=exclude, facts=facts, jobs=jobs) for name in (*SEARCHED, LOADING)}
         self._raw_spots: dict[str, tuple[Spot, ...]] = {name: tuple(pool) for name, pool in found.items()}
         if loading is None:
             loading = self.placements.get(LOADING, Placement()).pin
@@ -780,6 +784,7 @@ class Search:
                         if sb.id in untouched_ids:
                             prev_lookup[(sa.id, sb.id)] = bool(pmat[pi, int(pj)])
         tree = shapely.STRtree([_reach(s) for s in b])
+        near: list[tuple[int, int]] = []
         for i, s in enumerate(a):
             s_untouched = bool(untouched_ids and s.id in untouched_ids)
             for j in tree.query(_reach(s)):
@@ -787,8 +792,13 @@ class Search:
                 if s_untouched and untouched_ids and sb.id in untouched_ids and (s.id, sb.id) in prev_lookup:
                     out[i, int(j)] = prev_lookup[(s.id, sb.id)]
                 else:
-                    self.pair_checks += 1
-                    out[i, int(j)] = not place.check_layout(self.site, Layout.of([s, sb]))
+                    near.append((i, int(j)))
+        self.pair_checks += len(near)
+        # in runs of pairs, so a process keeps what it works out of a place
+        runs = [near[k : k + 16] for k in range(0, len(near), 16)]
+        for run, passed in zip(runs, spread(lambda run: [not place.check_layout(self.site, Layout.of([a[i], b[j]])) for i, j in run], runs, self.jobs), strict=True):
+            for (i, j), ok in zip(run, passed, strict=True):
+                out[i, j] = ok
         return out
 
     def compatible(self, first: str, second: str) -> np.ndarray:

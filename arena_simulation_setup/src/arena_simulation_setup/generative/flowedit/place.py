@@ -1288,6 +1288,7 @@ def candidate_spots(
     peds_zones: Sequence[str] | None = None,
     step_m: float = STEP_M,
     facts: SiteFacts | None = None,
+    jobs: int = 1,
 ) -> tuple[Spot, ...]:
     """Every candidate spot of `element` on `site`, the same ones for the same site and arguments (and cached): on each
     level, in each zone of `candidate_zones(zones, exclude)` by name, less the zones NAV@r cuts off at the wheelchair
@@ -1297,8 +1298,9 @@ def candidate_spots(
     is unknown. `facts` are the site's (`SiteFacts`); the rules that read them are unknown without, the walkway rule
     among them (its crowd, `SiteFacts.walkers`); the clearance rule takes every gap as two-way without a base flow
     (`SiteFacts.base_flow`). The element's own objects, if the site has them, are no obstacles to it
-    (a move)."""
+    (a move). Worked out over `jobs` processes."""
     from . import generate as gen
+    from .processes import spread
 
     element = element_named(element)
     tactile_sig = tuple((lid, tuple((tp.name, round(tp.width, 4), len(tp.path), round(tp.path[0].x, 3), round(tp.path[-1].y, 3)) for tp in lv.tactile_paths)) for lid, lv in sorted(site.world.levels.items()) if lv.tactile_paths)
@@ -1333,19 +1335,35 @@ def candidate_spots(
                 zx0, zy0, zx1, zy1 = shapely.union_all(zone_geoms).bounds
                 spot_ctx = ctx.with_cropped_grid((zx0 - pad, zy0 - pad, zx1 + pad, zy1 + pad))
         peds = None if peds_zones is None else [ctx.shapes[name] for name in peds_zones if name in ctx.shapes]
-        here: list[Spot] = []
-        for zone in names:
-            for index, piece in enumerate(ctx.wall_pieces_for(zone)):
-                length = piece.line.length
-                if length + 1e-9 < span:
-                    continue
-                count = math.floor((length - span) / step_m + 1e-9) + 1
-                first = span / 2.0 + (length - span - (count - 1) * step_m) / 2.0
-                here += [_spot(spot_ctx, element, local, front, zone, index, piece, k, first + k * step_m, peds) for k in range(count)]
-        out += _with_walkway(site, _with_clearance(site, _with_facts(site, level_id, element, here, facts), facts), facts)
+
+        def along(item: tuple[str, int], level_id: str = level_id, ctx: _Context = ctx, spot_ctx: _Context = spot_ctx, peds: Sequence[shapely.Polygon] | None = peds) -> list[Spot]:
+            zone, index = item
+            piece = ctx.wall_pieces_for(zone)[index]
+            length = piece.line.length
+            if length + 1e-9 < span:
+                return []
+            count = math.floor((length - span) / step_m + 1e-9) + 1
+            first = span / 2.0 + (length - span - (count - 1) * step_m) / 2.0
+            here = [_spot(spot_ctx, element, local, front, zone, index, piece, k, first + k * step_m, peds) for k in range(count)]
+            return _with_walkway(site, _with_clearance(site, _with_facts(site, level_id, element, here, facts), facts), facts)
+
+        pieces = [(zone, index) for zone in names for index in range(len(ctx.wall_pieces_for(zone)))]
+        if jobs > 1:
+            _warm(site, level_id, facts)
+        out += [spot for spots in spread(along, pieces, jobs) for spot in spots]
     spots = tuple(out)
     _SPOTS[key] = spots
     return spots
+
+
+def _warm(site: Site, level_id: str, facts: SiteFacts | None) -> None:
+    """Work out what every spot's rules read of a level, for the processes that check the spots."""
+    clearance_obstacles(site, level_id)
+    if facts is not None and facts.outlets:
+        walk = walking_paths(site, level_id)
+        walk.lengths(list(facts.outlets), [tuple(walk.centres[0])])
+    if facts is not None and facts.walkers is not None:
+        crowd_routes(site, level_id, facts.walkers)
 
 
 def recompute_spots_in_region(
