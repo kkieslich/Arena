@@ -72,7 +72,7 @@ def test_the_reference_suite_runs_the_site_without_robots_at_each_seed() -> None
     import re
 
     dropped = [re.compile(pattern) for pattern, ms in doc["record"]["tf_frames"] if ms < 0]
-    for frame in ("body_env_0_agent_2", "l_p_collar_env_0_agent_2", "root_x_env_0_agent_6", "env_0/flow_1", "env_0/south_adult#12", "10", "107"):
+    for frame in ("body_env_0_agent_2", "l_p_collar_env_0_agent_2", "root_x_env_0_agent_6", "env_0/flow_1", "env_0/south_adult#12", "10", "107", "107/base_link", "env_0/flow_107/base_link"):
         assert any(p.search(frame) for p in dropped), frame
     for frame in ("env_0/jackal_0/base_link", "env_0/jackal_0/odom", "env_0/jackal/front_left_wheel_link", "map", "odom"):
         assert not any(p.search(frame) for p in dropped), frame

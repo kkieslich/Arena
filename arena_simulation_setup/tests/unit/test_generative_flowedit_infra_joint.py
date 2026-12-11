@@ -669,6 +669,30 @@ def test_load_occupancy_auto_and_joint_entrance_search(local_root: Path) -> None
     assert pa_sq["value"] >= pa_jt["value"] - 1e-6
     assert pa_jt["relocations"]
 
+    # the record with moved furniture is a layout of its own, not its stations' one, and is written with the furniture moved
+    from arena_simulation_setup.generative.flowedit import recipients as RC
+
+    records = RC.layout_records([r_st, r_jt])
+    assert pa_jt["layout_id"] != pa_jt["stations_id"] and "stations_id" not in pa_st and {pa_st["layout_id"], pa_jt["layout_id"]} <= set(records)
+    moves = MV.relocations_of(site, pa_jt)
+    assert [r.record() for r in moves] == pa_jt["relocations"] or {r.name for r in moves} == {r["name"] for r in pa_jt["relocations"]}
+    assert MV.relocations_of(site, pa_st) == () and MV.relocated_search(base_sp, ()) is base_sp
+    moved_sp = MV.relocated_search(base_sp, moves)
+    layout = RC.layout_of(moved_sp, pa_jt)
+    path = RC.save_layout(site, layout, wdir / "scenarios" / "study", {}, relocations=moves)
+    assert path == RC.copy_path(site, layout, moves) and path.name == f"{site.key}__layout_{pa_jt['layout_id']}"
+    poses = {o.name: (o.pose.position.x, o.pose.position.y) for lv in open_site(path).world.levels.values() for o in lv.objects}
+    for rel in moves:
+        assert poses[rel.name] == pytest.approx((rel.to_x, rel.to_y), abs=1e-3)
+    assert RC.save_layout(site, layout, wdir / "scenarios" / "study", {}, relocations=moves) == path  # kept when it is the same copy
+    stale = {**pa_jt, "relocations": [{**pa_jt["relocations"][0], "from_pose": [0.0, 0.0, 0.0]}]}
+    with pytest.raises(ValueError, match="comes from another world"):
+        MV.relocations_of(site, stale)
+    with pytest.raises(ValueError, match="has no object"):
+        MV.relocations_of(site, {**stale, "relocations": [{**stale["relocations"][0], "name": "nothing"}]})
+    with pytest.raises(ValueError, match="reported twice"):
+        RC.layout_records([pa_jt, {**pa_jt, "relocations": []}])
+
 
 def test_tactile_path_world_schema_round_trip_and_rule_tactile_path(local_root: Path) -> None:
     from arena_simulation_setup.tree.World import FORMAT, TactilePath, parse_world, write_world
@@ -849,6 +873,11 @@ def test_movable_tactile_clearance_and_demand_aware_relocation(local_root: Path)
         assert sp.y >= 2.2
         assert sp.cable_run_m is not None and sp.cable_run_m <= place.OUTLET_CABLE_M + 1e-6
         assert sp.service_zone is not None and float(tactile_geom.distance(sp.service_zone)) >= place.TACTILE_MARGIN_M - 1e-6
+    # the cooler runs where it stands today: its present place has power, also where the site lists no outlet near it
+    unlisted = place.SiteFacts(entrances=facts.entrances, courier_access=facts.courier_access, outlets=((23.0, 5.9),))
+    near = MV.candidate_relocations(site, cooler_c, facts=unlisted, step_m=1.0, max_relocation_m=20.0)
+    assert any(sp.valid for sp in near) and all(math.hypot(sp.x - 3.5, sp.y - 0.35) <= place.OUTLET_CABLE_M + 1.0 for sp in near if sp.valid and sp.x < 12.0)
+    assert any("outlet_cable" in sp.problems for sp in near if 14.5 < sp.x < 17.0)
 
     nx, ny = 50, 14
     cane_grid = np.zeros((ny, nx), dtype=float)

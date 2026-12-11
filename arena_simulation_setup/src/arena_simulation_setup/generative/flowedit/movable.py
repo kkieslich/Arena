@@ -20,7 +20,7 @@ import attrs
 from . import clearance, place, walkway
 from . import generate as gen
 from . import infra as IN
-from .edit import EditType, Site, apply, save, world_object, write_costmap
+from .edit import EditType, Site, apply, world_object, write_costmap
 from .search import (
     CONFLICT_BAND_M,
     DISTINCT_M,
@@ -413,13 +413,7 @@ class JointScored:
 
     @property
     def joint_id(self) -> str:
-        if not self.relocations:
-            return self.scored.layout_id
-        payload = {
-            "layout_id": self.scored.layout_id,
-            "relocations": [[r.name, round(r.to_x, 3), round(r.to_y, 3), round(r.to_yaw, 4)] for r in sorted(self.relocations, key=lambda r: r.name)],
-        }
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:8]
+        return joint_id(self.scored.layout_id, self.relocations)
 
     @property
     def delta_shoreline_s_h(self) -> float:
@@ -436,6 +430,18 @@ class JointScored:
         if self.step_b_score is not None:
             rec["step_b_score"] = round(self.step_b_score, 4)
         return rec
+
+
+def joint_id(layout_id: str, relocations: Sequence[ObjectRelocation]) -> str:
+    """The id of the station layout `layout_id` together with `relocations`: `layout_id` itself without any."""
+    if not relocations:
+        return layout_id
+    payload = {
+        "layout_id": layout_id,
+        # the poses as a record holds them (4 places), so a record read back has the id it was written with
+        "relocations": [[r.name, round(round(r.to_x, 4), 3), round(round(r.to_y, 4), 3), round(r.to_yaw, 4)] for r in sorted(relocations, key=lambda r: r.name)],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:8]
 
 
 SurrogateFn = Callable[[Site, "Layout", tuple[ObjectRelocation, ...]], Any]
@@ -1403,7 +1409,8 @@ def candidate_relocations(
         cable_runs: list[float | None] = [None] * len(candidates)
         if need_cable and facts is not None:
             centres = [(float(sp.footprint.centroid.x), float(sp.footprint.centroid.y)) for sp in candidates]
-            runs = np.asarray(walk.lengths(list(facts.outlets), centres).min(axis=0), dtype=float).tolist()
+            # it runs where it stands today, so there is power there, listed or not
+            runs = np.asarray(walk.lengths([*facts.outlets, (obj.x, obj.y)], centres).min(axis=0), dtype=float).tolist()
             cable_runs = [float(d) for d in runs]
 
         access_walks: list[float] = [0.0] * len(candidates)
@@ -1703,6 +1710,66 @@ def _build_incremental_search(base_search: Search, site_r: Site, rel_plan: tuple
     }
     nb = _incremental_navr_base(base_search.base, site_r, lvl)
     return Search(site_r, precomputed_spots=precomputed, base=nb, reuse_pairs_from=(base_search, region), **kw)
+
+
+def relocated_search(base_search: Search, relocations: Sequence[ObjectRelocation], exclude_zones: Sequence[str] = place.EXCLUDED_ZONES) -> Search:
+    """`base_search` on its site with `relocations` applied: the spots, pairs and floor the moves change are worked out again. `base_search` itself without any."""
+    plan = tuple(relocations)
+    if not plan:
+        return base_search
+    kw: dict[str, Any] = {
+        "loading": base_search.loading,
+        "pins": dict(base_search.pins),
+        "exclude": exclude_zones,
+        "placements": base_search.placements,
+        "keep_out": base_search.keep_out,
+        "mix": base_search.mix,
+        "path_resolution": base_search.path_resolution,
+        "facts": base_search.facts,
+        "elements": base_search.elements,
+    }
+    return _build_incremental_search(base_search, apply_relocations(base_search.site, plan), plan, kw)
+
+
+def relocations_of(site: Site, record: Mapping[str, Any]) -> tuple[ObjectRelocation, ...]:
+    """The furniture moves of a layout record (its `relocations`, as `ObjectRelocation.record` writes them) on `site`,
+    the site the record's search ran on. ValueError for an object the site does not have or that stands elsewhere there."""
+    rows = record.get("relocations") or ()
+    if not rows:
+        return ()
+    known = {c.name: c for c in classify_site(site)}
+    out: list[ObjectRelocation] = []
+    for row in rows:
+        c = known.get(str(row["name"]))
+        if c is None or c.footprint is None or c.local_footprint is None:
+            raise ValueError(f"layout {record.get('layout_id')}: {site.key} has no object {row['name']!r} with a footprint to move")
+        from_x, from_y, _ = (float(v) for v in row["from_pose"])
+        if math.hypot(c.x - from_x, c.y - from_y) > 2e-3:
+            raise ValueError(f"layout {record.get('layout_id')}: {c.name} stands at ({c.x:.3f}, {c.y:.3f}) in {site.key}, not at ({from_x:.3f}, {from_y:.3f}): the record comes from another world")
+        x, y, yaw = (float(v) for v in row["to_pose"])
+        out.append(
+            ObjectRelocation(
+                name=c.name,
+                model=c.model,
+                category=c.category,
+                level=c.level,
+                zone=str(row["zone"]),
+                from_x=c.x,
+                from_y=c.y,
+                from_yaw=c.yaw,
+                to_x=x,
+                to_y=y,
+                to_yaw=yaw,
+                z=float(row["z"]),
+                old_footprint=c.footprint,
+                new_footprint=place._placed(c.local_footprint, x, y, yaw),
+                shoreline_before_s_h=float(row["shoreline_before_s_h"]),
+                shoreline_after_s_h=float(row["shoreline_after_s_h"]),
+                child_relocations=_build_child_relocations(site, c, x, y, yaw),
+                demand_class=c.demand_class,
+            )
+        )
+    return tuple(out)
 
 
 def _propose_relocation_plans(
@@ -2131,6 +2198,10 @@ def _augment_entrance_record(
     shoreline_after: float,
 ) -> dict[str, Any]:
     out = copy.deepcopy(record)
+    if relocations:
+        # the same stations with and without moved furniture are two layouts
+        out["stations_id"] = out["layout_id"]
+        out["layout_id"] = joint_id(out["stations_id"], relocations)
     out["search_mode"] = mode.value
     out["shoreline_before_s_h"] = round(shoreline_before, 4)
     out["shoreline_after_s_h"] = round(shoreline_after, 4)
@@ -2211,23 +2282,11 @@ def joint_entrance_search(
         local_footprints=None,
     )
 
-    search_kw: dict[str, Any] = {
-        "loading": base_search.loading,
-        "pins": dict(base_search.pins),
-        "exclude": exclude_zones,
-        "placements": base_search.placements,
-        "keep_out": base_search.keep_out,
-        "mix": base_search.mix,
-        "path_resolution": base_search.path_resolution,
-        "facts": base_search.facts,
-        "elements": base_search.elements,
-    }
     reach_max = max(reaches)
     plan_entrances: list[tuple[tuple[ObjectRelocation, ...], DE.EntranceSearch, float]] = []
     for rel_plan in plans:
-        site_r = apply_relocations(site, rel_plan) if rel_plan else site
         try:
-            sp_r = base_search if not rel_plan else _build_incremental_search(base_search, site_r, rel_plan, search_kw)
+            sp_r = relocated_search(base_search, rel_plan, exclude_zones)
             es_r = DE_mod.EntranceSearch(
                 sp_r,
                 entrances,
@@ -2584,8 +2643,7 @@ def save_joint_layout(
     IN._check_links(site, target_name)
     relocated_site = apply_relocations(site, plan.relocations) if plan.relocations else site
     edited = place.apply_layout(relocated_site, plan.scored.layout, check=check)
-    fields = {f.name: getattr(edited, f.name) for f in attrs.fields(Site)}
-    saved_path = save(place._NamedSite(**fields, world_name=target_name))
+    saved_path = place.save_as(edited, target_name)
 
     has_source_map = (site.root / "map").is_dir()
     if has_source_map:
@@ -2654,10 +2712,13 @@ __all__ = [
     "classify_site",
     "inject_relocations_into_scenario",
     "joint_entrance_search",
+    "joint_id",
     "joint_layout_name",
     "joint_movable_search",
     "load_occupancy_auto",
+    "relocated_search",
     "relocation_takeover_objects",
+    "relocations_of",
     "resolve_demand_class",
     "save_joint_layout",
     "shoreline_band",
