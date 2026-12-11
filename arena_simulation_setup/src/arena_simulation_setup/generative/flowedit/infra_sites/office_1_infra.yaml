@@ -1,7 +1,7 @@
-# INFRA site config of office_1. It has one exterior door, so walkers go between that door and its rooms: the places they
+# INFRA site config of office_1_infra: office_1 with the way behind its reception desk opened (a post and a chair closed it). It has one exterior door, so walkers go between that door and its rooms: the places they
 # work, meet, drink, eat and wash at are the crowd's ends. Nobody has measured an office's trips here: the shares of the
 # inflow, the places and the outlets (where powered furniture stands today) are assumptions.
-site: office_1
+site: office_1_infra
 scenario: office_trips
 # no station or furniture move in the toilets and the two private offices
 exclude: [wc_*, executive_office_*]
