@@ -285,18 +285,20 @@ def test_arrow_shaft_width_follows_the_scale_rviz_reads_for_its_form() -> None:
     assert geometry.arrows.vectors[1] == pytest.approx([2.0, 0.0, 0.0])
 
 
-def test_world_lines_are_screen_wide_opaque_and_light_enough_to_read_on_the_dark_background() -> None:
-    from rerun_utils.marker_geometry import WORLD_MIN_LUMINANCE, legible, world_lines
+def test_world_lines_are_screen_wide_opaque_and_read_on_both_viewer_themes() -> None:
+    from rerun_utils.marker_geometry import legible, luminance, world_lines
 
-    def luminance(c: tuple[int, ...]) -> float:
-        return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0
+    def contrast(a: float, b: float) -> float:
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 
-    wall_red = legible((153, 0, 0, 153))
-    assert wall_red[3] == 255 and wall_red[0] > wall_red[1] == wall_red[2]
-    assert luminance(wall_red) == pytest.approx(WORLD_MIN_LUMINANCE, abs=0.01)
-    assert legible((240, 240, 240, 10)) == (240, 240, 240, 255)
-    lines = world_lines([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], [(75, 80, 90)])
-    radii = lines.radii.as_arrow_array().to_pylist()
+    dark, pale = luminance((13, 16, 17)), luminance((205, 225, 195))
+    for color in ((153, 0, 0, 153), (75, 80, 90), (240, 240, 240, 10), (0, 0, 0), (255, 255, 0)):
+        seen = legible(color)
+        assert seen[3] == 255
+        assert contrast(luminance(seen), dark) >= 3.0 and contrast(luminance(seen), pale) >= 2.0
+    red = legible((153, 0, 0, 153))
+    assert red[0] > red[1] == red[2]
+    radii = world_lines([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], [(75, 80, 90)]).radii.as_arrow_array().to_pylist()
     assert radii and all(r < 0 for r in radii)
 
 

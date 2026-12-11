@@ -32,7 +32,7 @@ from rerun_utils.params import GRPC_PORT, IDLE_TIMEOUT_S, MAX_RATE_HZ, MEMORY_LI
 from rerun_utils.renderers import REGISTRY, RendererCtx
 from rerun_utils.scene import Bounds, SceneBounds, moved
 from rerun_utils.stream import RawSubscriber, Stream, recording
-from rerun_utils.tf_mirror import TFMirror
+from rerun_utils.tf_mirror import REFRESH_S, TFMirror
 
 
 class RerunBridge(ArenaMixinNode):
@@ -144,7 +144,7 @@ class RerunBridge(ArenaMixinNode):
         stream = Stream(rec, self._max_rate_hz.value, lambda: self.sim_time.to_nanoseconds() * 1e-9)
         if stream.period > 0:
             self.create_timer(stream.period, stream.flush, clock=steady)
-        self._tf_mirror = TFMirror(self, stream, self._env_id, self._tf_namespace)
+        self._tf_mirror = TFMirror(self, stream, self._env_id, self._tf_namespace, refresh_s=REFRESH_S)
         self._world = SceneBounds()
         self._ctx = RendererCtx(env_id=self._env_id, node=self, stream=stream, env_namespace=env_namespace(self._TASKGEN_NODE), tf=self._tf_mirror, world=self._world)
         self._dispatch_manifest()

@@ -122,6 +122,17 @@ def _frame(encoding: str, pixel: tuple[int, ...]) -> Image:
     return Image(height=2, width=2, encoding=encoding, data=bytes(pixel * 4))
 
 
+def test_an_unmoved_transform_is_resent_once_it_is_due() -> None:
+    clock = Clock()
+    memo = TransformMemo(refresh_s=2.0, clock=clock)
+    pose = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    sent = []
+    for now in (0.0, 1.0, 2.0, 3.0, 4.0):
+        clock.now = now
+        sent.append(memo.changed("base", "odom", pose))
+    assert sent == [True, False, True, False, True]
+
+
 def test_color_frames_become_jpeg_in_rgb_order() -> None:
     for encoding, pixel in (("rgb8", (255, 0, 0)), ("bgr8", (0, 0, 255)), ("bgra8", (0, 0, 255, 255)), ("rgba8", (255, 0, 0, 255))):
         archetype = image_archetype(_frame(encoding, pixel))

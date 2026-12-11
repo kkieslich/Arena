@@ -22,7 +22,7 @@ async def viz_rerun_start(
     env_id: int | None = None,
     web_port: int = 0,
     grpc_port: int = 0,
-    memory_limit: str = "128MiB",
+    memory_limit: str = "32MiB",
     max_rate_hz: float = 30.0,
     domain_id: int | None = None,
     ns: str | None = None,
