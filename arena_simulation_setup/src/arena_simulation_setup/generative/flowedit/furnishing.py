@@ -64,7 +64,8 @@ SEAT_DEPTH_M, DESK_WIDTH_M, SEAT_WIDTH_M = 1.0, 1.5, 0.6
 STORE_DEPTH_M = 1.0
 #: Widths of the way to a seat, on foot and in a wheelchair, and the circle a wheelchair turns in beside it [m]
 ROUTE_M, WHEELCHAIR_M, TURN_M = 0.6, 0.9, 1.5
-#: A seat is reached where its user's floor ends within this of the way; the turning circle's middle lies within this [m]
+#: A seat is reached where a body on the way comes this close to where its user's floor ends (a chair pushed back stands
+#: there); the turning circle's middle lies within this [m]
 REACH_M, TURN_REACH_M = 0.5, 1.5
 
 SEAT_KINDS = frozenset({"chair", "stool", "sofa", "bench"})
@@ -335,7 +336,7 @@ def usable_seats(site: Site, level_id: str, seats: Sequence[SeatPlace]) -> dict[
             continue
         pose = found[0].objects[found[1]].pose
         end = placed_point((seat.x, seat.y), pose.position.x, pose.position.y, pose.orientation.to_yaw())
-        out[seat.name] = Seat(seat.name, seat.room, floor.near(walk, end, REACH_M), floor.near(wheel, end, REACH_M) and floor.near(turn, end, TURN_REACH_M))
+        out[seat.name] = Seat(seat.name, seat.room, floor.near(walk, end, ROUTE_M / 2.0 + REACH_M), floor.near(wheel, end, WHEELCHAIR_M / 2.0 + REACH_M) and floor.near(turn, end, TURN_REACH_M))
     return out
 
 
