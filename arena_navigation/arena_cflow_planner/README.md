@@ -40,3 +40,12 @@ ros2 launch arena_bringup arena_runtime.launch.py \
   robot.mobile.planner:=crowdnav \
   robot.mobile.global_planner:=nav2/cflow
 ```
+
+## Do two flow maps give different routes?
+
+`cflow_route_check` asks the robot's own planner stack (footprint, inflation, flow weights), without a simulation, in a few
+seconds per world. It fails an edit whose maps give the same route, or that sends the robot through a gap it does not fit:
+
+```bash
+ros2 run arena_cflow_planner cflow_route_check <world dir> --start 10.2 3.25 --goal 31.4 18.1 --keys p_old p_hat
+```

@@ -61,6 +61,7 @@ ament_python_install_package(${PROJECT_NAME})
 
 install(PROGRAMS
   scripts/cflow_grid_publisher
+  scripts/cflow_route_check
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -94,6 +95,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_cflow_parity_and_nav2 test/test_cflow_parity_and_nav2.py
     TIMEOUT 120
   )
+  ament_add_pytest_test(test_route_check test/test_route_check.py)
 endif()
 
 ament_export_include_directories(include)
