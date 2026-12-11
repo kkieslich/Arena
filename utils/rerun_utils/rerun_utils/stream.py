@@ -10,12 +10,16 @@ import rerun as rr
 from builtin_interfaces.msg import Time
 
 TIMELINE = "sim_time"
-UNCAPPED_FLUSH_TICK_S = 1 / 30
+#: The recording sends its batches at most this often. Each flush makes one message per entity that logged, and Rerun's
+#: viewer takes messages in for at most 10 ms per drawn frame: a browser drawing 3 frames a second froze within two
+#: minutes of a crowd twin at the rate cap, and stayed usable at 4 flushes a second.
+MIN_FLUSH_TICK_S = 0.25
 
 
 def recording(application_id: str, max_rate_hz: float) -> rr.RecordingStream:
-    """The bridge's recording, made the global one, its batches flushed once per rate-cap period."""
-    flush_tick = 1.0 / max_rate_hz if max_rate_hz > 0 else UNCAPPED_FLUSH_TICK_S
+    """The bridge's recording, made the global one, its batches flushed once per rate-cap period but at most 4 times a
+    second (`MIN_FLUSH_TICK_S`)."""
+    flush_tick = max(1.0 / max_rate_hz if max_rate_hz > 0 else 0.0, MIN_FLUSH_TICK_S)
     stream = rr.RecordingStream(application_id, make_default=True, batcher_config=rr.ChunkBatcherConfig(flush_tick=flush_tick))
     rr.set_global_data_recording(stream)
     return stream
