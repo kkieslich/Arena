@@ -6,7 +6,7 @@ the walking crowd needs (`clearance`, `walkway`).
 - a seat and the table it stands at: the nearest table within `SEAT_M`;
 - tables pushed together into one top: they overlap, or touch along a whole long side (a meeting table's modules, two
   desks back to back, not the desks of a row end to end);
-- an object standing mostly inside another's floor (a box under a shelf);
+- an object standing mostly inside another's floor (a box under a shelf) or on another (a stack of boxes);
 - the posts of a queue line that touch.
 
 Such a group takes its members' convex hull and goes where its largest member goes. Where one of it cannot move (a
@@ -23,7 +23,7 @@ may take, whatever pose the object gets:
 **Usable seats** (`usable_seats`, `lost_seats`). A layout takes no workplace and no meeting seat away. Every seat of a
 table that someone reaches from an exit today they still reach: past gaps of `ROUTE_M` (ASR A2.3:2022 Table 1 row 8, the
 way to a personal workplace), and a wheelchair user past gaps of `WHEELCHAIR_M` with a circle of `TURN_M` to turn in
-beside the seat (ISO 21542 and DIN 18040-1 ask 0.90 m and 1.50 m). What the site as it is does not give, a layout need
+beside the seat, the loose seats there pushed aside (ISO 21542 and DIN 18040-1 ask 0.90 m and 1.50 m). What the site as it is does not give, a layout need
 not give.
 """
 
@@ -56,6 +56,8 @@ SEAT_M = 0.6
 TOP_SHARE = 0.75
 #: An object is part of another that holds at least this share of its floor
 INSIDE_SHARE = 0.5
+#: ... and stands on one that stands this much lower [m]
+STACK_M = 0.05
 #: The floor a seat's user needs, from the table's edge on, and its width at a desk and at any other table [m]
 SEAT_DEPTH_M, DESK_WIDTH_M, SEAT_WIDTH_M = 1.0, 1.5, 0.6
 #: The floor before a cabinet: a drawer's pull and a person [m]
@@ -162,7 +164,8 @@ def groups(objects: Sequence[ClassifiedObject]) -> list[list[str]]:
                 continue
             holds = is_table(b) or is_seat(b) or is_store(b) or "shelf" in _kinds(b)
             inside = holds and a.footprint.area < b.footprint.area and a.footprint.intersection(b.footprint).area >= INSIDE_SHARE * a.footprint.area
-            if inside or (i < j and ((is_table(a) and is_table(b) and _one_top(a.footprint, b.footprint)) or (_kinds(a) & _kinds(b) & QUEUE_KINDS))):
+            on = a.z_rel > b.z_rel + STACK_M and a.footprint.intersection(b.footprint).area >= INSIDE_SHARE * a.footprint.area
+            if inside or on or (i < j and ((is_table(a) and is_table(b) and _one_top(a.footprint, b.footprint)) or (_kinds(a) & _kinds(b) & QUEUE_KINDS))):
                 root[find(a.name)] = find(b.name)
     found: dict[str, list[str]] = {}
     for name in root:
@@ -316,9 +319,9 @@ def usable_seats(site: Site, level_id: str, seats: Sequence[SeatPlace]) -> dict[
     outside = set(read_graph(site.graph).exterior_doors())
     doors = [d for d in level.doors if d.name in outside] or level.doors
     exits = [((d.start.x + d.end.x) / 2.0, (d.start.y + d.end.y) / 2.0) for d in doors]
-    floor = _Floor(site, level_id)
+    floor, bare = _Floor(site, level_id), _Floor(site, level_id, without=frozenset(s.name for s in seats))
     walk, wheel = floor.reached(exits, ROUTE_M / 2.0), floor.reached(exits, WHEELCHAIR_M / 2.0)
-    turn = wheel & (floor.clear >= TURN_M / 2.0)
+    turn = bare.clear >= TURN_M / 2.0
     out = {}
     for seat in seats:
         found = world_object(site.world, seat.name)
@@ -341,12 +344,13 @@ def lost_seats(before: Mapping[str, Seat], after: Mapping[str, Seat]) -> list[st
 class _Floor:
     """A level's floor with everything on it, as NAV@r reads it: how far each cell is from what stands there."""
 
-    def __init__(self, site: Site, level_id: str) -> None:
+    def __init__(self, site: Site, level_id: str, without: frozenset[str] = frozenset()) -> None:
         from arena_simulation_setup.metrics.nav_at_r import RESOLUTION, clearance_of, occupancy
         from arena_simulation_setup.tree.World import WorldView, world_assets
 
+        level = site.world.levels[level_id]
         with world_assets(WorldView(site.root), site.world):
-            found = occupancy(site.world.levels[level_id])
+            found = occupancy(attrs.evolve(level, objects=[o for o in level.objects if o.name not in without]))
         self.cell, self.origin, self.rows = RESOLUTION, found.origin, found.grid.shape[0]
         self.clear: np.ndarray = clearance_of(found.grid, RESOLUTION)
 

@@ -59,6 +59,8 @@ SHORELINE_BUFFER_M = 0.35
 MAX_FLOOR_Z_M = 0.25
 MIN_FLOOR_Z_M = -0.15
 MAX_SUPPORT_Z_M = 2.10
+#: An object above the floor whose origin, its back, is this close to a wall hangs on it [m]
+MAX_WALL_MOUNT_M = 0.10
 MAX_MOVABLE_SPAN_M = 4.5
 MAX_MOVABLE_AREA_M2 = 6.0
 MAX_MOVABLE_HEIGHT_M = 2.8
@@ -817,6 +819,7 @@ def classify_site(
                 )
             )
 
+        walls = shapely.MultiLineString([[(w.start.x, w.start.y), (w.end.x, w.end.y)] for w in lv.all_walls])
         floor_parents = [c for c in level_items if MIN_FLOOR_Z_M <= c.z_rel <= MAX_FLOOR_Z_M and c.footprint is not None]
         children_by_parent: dict[str, list[str]] = {}
         parent_of_child: dict[str, str] = {}
@@ -824,6 +827,8 @@ def classify_site(
             if not (MAX_FLOOR_Z_M < item.z_rel <= MAX_SUPPORT_Z_M):
                 continue
             pt = shapely.Point(item.x, item.y)
+            if walls.distance(pt) < MAX_WALL_MOUNT_M:
+                continue  # it hangs on the wall, whatever stands below
             best_parent: ClassifiedObject | None = None
             best_dist = math.inf
             for p in floor_parents:
