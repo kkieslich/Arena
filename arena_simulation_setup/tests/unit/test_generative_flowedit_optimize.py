@@ -14,9 +14,10 @@ from arena_simulation_setup.generative.flowedit import infra as IN
 from arena_simulation_setup.generative.flowedit import movable as MV
 from arena_simulation_setup.generative.flowedit import optimize as OP
 from arena_simulation_setup.generative.flowedit import recipients as RC
+from arena_simulation_setup.generative.flowedit import rows as RO
 from arena_simulation_setup.generative.flowedit import stations as ST
 from arena_simulation_setup.generative.flowedit import trips as TR
-from arena_simulation_setup.generative.flowedit.edit import open_site
+from arena_simulation_setup.generative.flowedit.edit import Site, open_site
 from arena_simulation_setup.generative.flowedit.walkway import WalkerDemand
 from flowedit_corridor import build_corridor_world, group_occupancies, write_test_assets
 
@@ -31,8 +32,8 @@ ENTRANCES = (
 )
 
 
-def _search(wdir: Path, **more: Any) -> search.Search:
-    site = open_site(wdir)
+def _search(wdir: Path, site: Site | None = None, **more: Any) -> search.Search:
+    site = site or open_site(wdir)
     keep_out = IN.keep_out(wdir / "scenarios" / "study" / "scenario.yaml")
     loading = next(s for s in place.candidate_spots(site, "loading_point") if s.valid and s.zone == "concourse" and not any(s.keep_clear.intersects(k) for k in keep_out))
     facts = place.SiteFacts(entrances=ENTRANCES, courier_access=loading.objects[0].goto)
@@ -186,6 +187,23 @@ def test_a_layout_that_takes_a_seat_away_is_refused(corridor: Path, monkeypatch:
     assert isinstance(broken, OP.Broken)
     assert "chair" in broken.problems[0]
     assert ("obj", 0, moved.at[0]) in broken.why[0]
+
+
+def test_the_others_make_way_for_an_object_that_stays_where_it_was_put(corridor: Path) -> None:
+    site = open_site(corridor)
+    known = {c.name: c for c in MV.classify_site(site)}
+    bench, at = known["south_bench"], (known["south_bin"].x, 0.36, 1.5708)
+    move = MV.ObjectRelocation(bench.name, bench.model, bench.category, "0", "concourse", bench.x, bench.y, bench.yaw, *at, bench.z, bench.footprint, place._placed(bench.local_footprint, *at), 0.0, 0.0)
+    relaid = RO.Relaid(site, MV.apply_relocations(site, [move]), (move,), {})
+    reference = OP.Optimizer(_building(corridor))._stations(math.inf, quickest=True)
+    settings = OP.Settings(jobs=1, restarts=2, steps=60, margins=(1.5,), curve=(0,), shortlist=2, rounds=1)
+    building = OP.Building(_search(corridor, relaid.site), _one_locker, group_occupancies(), scenario=_scenario(corridor), settings=settings, relaid=relaid)
+    assert {building.objects[o].name for o in building.displaced} == {"south_bin"}
+    found = OP.Optimizer(building, reference).run()
+    assert found.reference is reference
+    moved = {r.name for r in found.picks[1.5].relocations}
+    assert "south_bin" in moved and "south_bench" not in moved
+    assert set(found.change(found.picks[1.5])) == set(reference.cost)
 
 
 def test_the_crowd_response_step_judges_the_shortlist(corridor: Path) -> None:
