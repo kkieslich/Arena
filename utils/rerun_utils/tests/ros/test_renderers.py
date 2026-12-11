@@ -309,3 +309,13 @@ def test_only_world_marker_lines_take_the_world_line_style() -> None:
         (entry,) = MarkerLog("env_0/Static_Walls", world=world).entries({("walls", "map"): [wall]})
         radii = entry.archetype.radii.as_arrow_array().to_pylist()
         assert (radii[0] < 0) is ui_points
+
+
+def test_world_names_are_dots_that_hide_their_name_until_hovered() -> None:
+    text = _at(_marker(Marker.TEXT_VIEW_FACING), "map")
+    text.text = "gym_long_cane"
+    for world in (False, True):
+        (dot,) = [convert([text]).archetypes(world=world)["text"]]
+        assert dot.labels.as_arrow_array().to_pylist() == ["gym_long_cane"]
+        assert dot.show_labels.as_arrow_array().to_pylist() == [not world]
+        assert (dot.radii.as_arrow_array().to_pylist()[0] < 0) is world

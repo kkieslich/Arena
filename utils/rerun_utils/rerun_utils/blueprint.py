@@ -39,5 +39,7 @@ def blueprint(
     scene = rrb.Spatial3DView(origin="/", name="scene", eye_controls=eye(world) if world is not None else None)
     side: list[rrb.View] = [side_view(kind, entity, name) for kind, entity, name in displays if kind in SIDE_KINDS]
     side.extend(time_series_view(entity, name) for entity, name in series)
-    root = rrb.Horizontal(scene, rrb.Vertical(*side), column_shares=[3, 2]) if side else scene
+    # A camera image needs room, a plot reads in a narrow column.
+    cameras = any(kind == DisplayKind.IMAGE for kind, _, _ in displays)
+    root = rrb.Horizontal(scene, rrb.Vertical(*side), column_shares=[3, 2] if cameras else [4, 1]) if side else scene
     return rrb.Blueprint(root, collapse_panels=True)

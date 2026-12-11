@@ -15,6 +15,7 @@ MIN_RADIUS = 0.005
 #: middle luminance: metric widths (a 5 cm wall line) and translucent dark colours vanish once the whole site is in view,
 #: and the viewer follows the system theme, so the colour must read on a near-black and on a pale background alike.
 WORLD_LINE_RADIUS = rr.Radius.ui_points(1.5)
+WORLD_NAME_RADIUS = rr.Radius.ui_points(4.0)
 WORLD_LUMINANCE = (0.16, 0.26)
 
 
@@ -51,6 +52,12 @@ def world_lines(strips: list, colors: list[tuple[int, ...]]) -> rr.LineStrips3D:
     """World geometry as line strips: `WORLD_LINE_RADIUS` wide on screen in `legible` colours (the live markers and the
     replay's own wall layer)."""
     return rr.LineStrips3D(strips, colors=[legible(c) for c in colors], radii=WORLD_LINE_RADIUS)
+
+
+def world_names(positions: list, colors: list[tuple[int, ...]], names: list[str]) -> rr.Points3D:
+    """World names as dots of a fixed width on screen that show their name on hover: a site's dozens of names, all shown
+    at once, cover its walls."""
+    return rr.Points3D(positions, radii=WORLD_NAME_RADIUS, colors=[legible(c) for c in colors], labels=names, show_labels=False)
 
 
 def _rotation(m: Marker) -> np.ndarray:
@@ -218,7 +225,7 @@ class MarkerGeometry:
 
     def archetypes(self, world: bool = False) -> dict[str, rr.AsComponents]:
         """One archetype per non-empty kind, keyed by the entity part it is logged under; `world` geometry draws its
-        lines with `world_lines`."""
+        lines with `world_lines` and its text with `world_names`."""
         out: dict[str, rr.AsComponents] = {}
         if self.boxes.centers:
             b = self.boxes
@@ -240,7 +247,8 @@ class MarkerGeometry:
             n = len(self.triangles.vertex_positions)
             out["triangles"] = rr.Mesh3D(vertex_positions=self.triangles.vertex_positions, vertex_colors=self.triangles.vertex_colors, triangle_indices=np.arange(n).reshape(-1, 3))
         if self.texts.positions:
-            out["text"] = rr.Points3D(self.texts.positions, radii=0.01, colors=self.texts.colors, labels=self.texts.labels, show_labels=True)
+            t = self.texts
+            out["text"] = world_names(t.positions, t.colors, t.labels) if world else rr.Points3D(t.positions, radii=0.01, colors=t.colors, labels=t.labels, show_labels=True)
         return out
 
 
