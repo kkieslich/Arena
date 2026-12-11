@@ -620,12 +620,12 @@ def _costs(args: argparse.Namespace, space: Any, groups: dict[str, SE.Occupancy]
     given = args.delay_per_exposure or {}
     missing = [g for g in scored if g not in given]
     per = {**(DE.delay_per_exposure(args.band) if missing else {}), **given}
-    element = {**DE.DELAY_PER_ELEMENT, **(args.delay_per_element or {})}
+    element = {**per, **(args.delay_per_element or {})}
     present = sum(groups[g].present for g in scored)
     cost = DE.Cost.pooled({g: per[g] for g in scored}, space.demand.deliveries_per_h, present, speeds, args.band, {g: element[g] for g in scored})
     words = (
         f"the worst-off group's time lost per hour on the site (s per h per member): its time within {args.band:g} m of a driving robot times "
-        f"{', '.join(f'{g} {per[g]:g}' for g in scored)}, its time on an element's floor times {', '.join(f'{g} {element[g]:g}' for g in scored)}, "
+        f"{', '.join(f'{g} {per[g]:g}' for g in scored)}, its time within {args.band:g} m of a standing one times {', '.join(f'{g} {element[g]:g}' for g in scored)}, "
         f"plus its recipients' walk to the locker and back ({space.demand.deliveries_per_h:g} recipients per hour among {present:.0f} walkers present)"
     )
     if args.rank == "step-free":
@@ -1316,7 +1316,7 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     searched.add_argument("--loading", type=_point, default=None, help="x,y of the loading point, snapped to the nearest valid spot (default the site config's pin)")
     searched.add_argument("--pin", type=_pin, action="append", default=None, help="pin a searched element, e.g. locker=150.1,160.2 (over the site config); repeatable")
     searched.add_argument("--rate", type=float, default=None, help="jobs per hour in every layout (the premise check's measured rate, 75 %% of the fleet's capacity in the wide premise layout; default: the same share of that layout's capacity estimated at --speed without charging or crowd, an upper bound)")
-    searched.add_argument("--speed", type=float, default=IN.SPEED_MPS, help=f"robot speed for the rate estimate, m/s (default {IN.SPEED_MPS:g}, the jackal's measured mean speed on open floor)")
+    searched.add_argument("--speed", type=float, default=SE.ROBOT_SPEED_MPS, help=f"robot speed on its routes and for the rate estimate, m/s (default {SE.ROBOT_SPEED_MPS:g}, the jackal's measured mean while driving)")
     searched.add_argument("--pickup-share", type=float, default=IN.PICKUP_SHARE, help=f"share of pickups (default {IN.PICKUP_SHARE:g})")
     searched.add_argument("--charge-below", type=float, default=IN.CHARGE_BELOW, help=f"battery percent that sends a free robot to charge (default {IN.CHARGE_BELOW:g})")
     searched.add_argument("--charge-until", type=float, default=IN.CHARGE_UNTIL, help=f"battery percent that frees a charging robot (default {IN.CHARGE_UNTIL:g})")
@@ -1377,9 +1377,9 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
     q.add_argument("--margins", type=_floats, default=list(DE.MARGINS), help=f"the travel margins of the pedestrian-aware search (default {','.join(f'{m:g}' for m in DE.MARGINS)})")
     q.add_argument("--rate", type=float, default=None, help=f"jobs per hour in all, the same share to every recipient entrance (default {SE.TaskMix().rate_per_h:g})")
     q.add_argument("--pickup-share", type=float, default=IN.PICKUP_SHARE, help=f"share of pickups (default {IN.PICKUP_SHARE:g})")
-    q.add_argument("--bay-share", type=float, default=DE.BAY_SHARE, help=f"share of the robots that wait at a bay slot, the others at a charger (default {DE.BAY_SHARE:g})")
+    q.add_argument("--bay-share", type=float, default=SE.BAY_SHARE, help=f"share of the jobs that start and end at a bay slot, the others at a charger (default {SE.BAY_SHARE:g})")
     q.add_argument("--charging-trips", type=float, default=0.0, help="charging trips per job in the robot travel model, one drive between a bay slot and a charger each (the fleet-only run's rate; default 0)")
-    q.add_argument("--speed", type=float, default=IN.SPEED_MPS, help=f"robot speed on its routes, m/s (default {IN.SPEED_MPS:g})")
+    q.add_argument("--speed", type=float, default=SE.ROBOT_SPEED_MPS, help=f"robot speed on its routes, m/s (default {SE.ROBOT_SPEED_MPS:g})")
     q.add_argument("--outlet-rule", action="store_true", help="apply the catalog's outlet cable rule to the lockers too (default: not applied to lockers; chargers keep it)")
     q.add_argument("--occupancy", type=Path, default=None, help="the reference runs' flow cells (all walkers): reported as group `all`, not ranked")
     q.add_argument("--group-occupancy", type=Path, action="append", default=None, help="the reference runs' walker-group cells (`evaluation infra occupancy`); repeatable, read as one. Without them no exposure is predicted and only --rank walk ranks")
@@ -1388,12 +1388,12 @@ def add_parser(verbs: Any) -> None:  # noqa: ANN401
         "--rank",
         choices=("step-free", "pooled", "exposure", "walk"),
         default="step-free",
-        help="the pedestrian-aware ranking, by the worst-off group: step-free (rule S: the layouts that serve every recipient entrance from within the reach step-free first, where the travel cap holds one, then pooled; default), pooled (time lost per hour on the site: time near robots times --delay-per-exposure, time on element floor times --delay-per-element, plus the recipients' walk), exposure (the first study's term alone), walk (the walk to the locker, ties by exposure)",
+        help="the pedestrian-aware ranking, by the worst-off group: step-free (rule S: the layouts that serve every recipient entrance from within the reach step-free first, where the travel cap holds one, then pooled; default), pooled (time lost per hour on the site: time near driving robots times --delay-per-exposure, near standing ones times --delay-per-element, plus the recipients' walk), exposure (the first study's term alone), walk (the walk to the locker, ties by exposure)",
     )
     q.add_argument(
         "--delay-per-exposure", type=_pairs, default=None, help=f"seconds of delay per second within --band of a driving robot per walker group, e.g. adult=0.3,wheelchair=0.5 (default at 2 m {','.join(f'{g}={v:g}' for g, v in DE.DELAY_PER_EXPOSURE.items())}, at 1 m the calibration; another band needs them given)"
     )
-    q.add_argument("--delay-per-element", type=_pairs, default=None, help=f"seconds of delay per second on an element's floor per walker group (default {','.join(f'{g}={v:g}' for g, v in DE.DELAY_PER_ELEMENT.items())}, the calibration, the same in every band)")
+    q.add_argument("--delay-per-element", type=_pairs, default=None, help="seconds of delay per second within --band of a standing robot per walker group (default --delay-per-exposure's)")
     q.add_argument("--walk-speed", type=_pairs, default=None, help=f"walking speed per walker group, m/s (default {','.join(f'{g}={v:g}' for g, v in DE.WALK_SPEED_MPS.items())})")
     q.add_argument("--search-mode", choices=SE.SEARCH_MODES, default="stations_only", help="multi-locker search mode: stations_only (default), sequential, or joint (jointly optimize multi-locker stations and movable-object relocations)")
     q.add_argument("--max-relocations", type=int, default=3, help="maximum movable objects relocated when --search-mode sequential or joint is active (default 3)")

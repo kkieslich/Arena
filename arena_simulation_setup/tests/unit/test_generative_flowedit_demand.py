@@ -333,9 +333,10 @@ def test_travel_with_one_locker_is_the_first_studys_job_cycle_without_charges_at
     order, serves = space.served(lockers)
     m, d = space.legs, space.demand
     c, b = len(inner.spots[CHARGERS]) - 1, len(inner.spots[BAYS]) - 1
-    expected = 0.5 * m["m_L_bay"][b] + 0.5 * m["m_L_charger"][c] + d.charging_trips_per_job * m["m_BC"][c, b]
+    bays = d.bay_share
+    expected = bays * m["m_L_bay"][b] + (1 - bays) * m["m_L_charger"][c] + d.charging_trips_per_job * m["m_BC"][c, b]
     for k, group in zip(order, serves, strict=True):
-        expected += len(group) / len(space.entrances) * (m["m_LK"][k] + 0.5 * m["m_K_bay"][k, b] + 0.5 * m["m_K_charger"][k, c])
+        expected += len(group) / len(space.entrances) * (m["m_LK"][k] + bays * m["m_K_bay"][k, b] + (1 - bays) * m["m_K_charger"][k, c])
     assert space.travel(c, b, lockers) == pytest.approx(expected)
     # a third of the robots waiting at the bays: each leg to a waiting spot takes its own share
     third = EntranceSearch(inner, space.entrances, reach_max_m=1000.0, demand=Demand(rate_per_h=6.0, bay_share=0.3, charging_trips_per_job=0.2), legs={k: v[:0] if k.startswith("x_") else v for k, v in space.legs.items()})
@@ -358,8 +359,11 @@ def test_exposure_on_a_uniform_crowd_follows_robot_travel(inner: Search, entranc
         total, traffic = space.exposure(c, b, lockers, band)
         per_metre = 0.1 * math.pi * band**2
         assert traffic["adult"] == pytest.approx(6.0 * per_metre * space.travel(c, b, lockers) / search.ROBOT_SPEED_MPS / occ.present, rel=1e-6)
-        floor = sum(occ.people(search.approach_area(s)) for s in (inner.loading, inner.spots[CHARGERS][c], inner.spots[BAYS][b], *(space.lockers[k] for k in lockers)))
-        assert total["adult"] - traffic["adult"] == pytest.approx(3600.0 * floor / occ.present, rel=1e-6)
+        parked = 0.1 * search.home_floor([inner.spots[CHARGERS][c], inner.spots[BAYS][b]], band).area
+        at_loading, at_locker = search.stop_seconds(space.demand.pickup_share)
+        order, serves = space.served(lockers)
+        stops = at_loading * search.home_floor([inner.loading], band).area + sum(at_locker * len(g) / len(entrances) * search.home_floor([space.lockers[k]], band).area for k, g in zip(order, serves, strict=True))
+        assert total["adult"] - traffic["adult"] == pytest.approx((3600.0 * parked + 6.0 * 0.1 * stops) / occ.present, rel=1e-6)
     with pytest.raises(ValueError, match="no occupancy of group"):
         space.exposure_channel("adult", 3.0)
     # one entrance and one locker: the first study's conflict exposure without charges at a job's end
@@ -641,7 +645,7 @@ def test_a_links_seconds_are_humansims_traverse_from_the_site_configs_fields(tmp
     assert got["tj_stairs_south_top"] == pytest.approx(16.05, abs=0.01) and abs(got["tj_stairs_south_top"] - 15.9) < 0.25
 
 
-def test_time_on_element_floor_has_its_own_weight(space: EntranceSearch) -> None:
+def test_time_near_a_standing_robot_has_its_own_weight(space: EntranceSearch) -> None:
     reach = _reach(space, 2)
     pick = demand.travel_optimal(space, reach)
     total, traffic = space.exposure(*pick.key)
@@ -652,14 +656,14 @@ def test_time_on_element_floor_has_its_own_weight(space: EntranceSearch) -> None
         assert space.value(space.element_channel(g), *pick.key) == pytest.approx(total[g] - traffic[g])
     walk = {g: v["mean_m"] for g, v in space.walk(pick.lockers).items()}
     assert cost.of(total, walk, traffic) == pytest.approx(values)
-    with pytest.raises(ValueError, match="time near robots alone"):
+    with pytest.raises(ValueError, match="time near driving robots alone"):
         cost.of(total, walk)
     # without element weights the exposure weights cover both, as before
     same = Cost(exposure={"adult": 0.4})
     assert space.value(space.cost_channels(same)["adult"], *pick.key) == pytest.approx(0.4 * total["adult"]) and same.element_weight("adult") == 0.4
     pooled = Cost.pooled({"adult": 0.47}, 4.0, 200.0, delay_per_element={"adult": 1.22})
     assert pooled.exposure == {"adult": 0.47} and pooled.element == {"adult": 1.22} and pooled.walk["adult"] == pytest.approx(4.0 * 2.0 / (200.0 * 1.1))
-    assert demand.delay_per_exposure(1.0) == demand.DELAY_PER_ELEMENT and demand.delay_per_exposure(2.0) == demand.DELAY_PER_EXPOSURE
+    assert demand.delay_per_exposure(1.0) == demand.DELAY_PER_EXPOSURE_1M and demand.delay_per_exposure(2.0) == demand.DELAY_PER_EXPOSURE
     with pytest.raises(ValueError, match="no default delay per exposure at a 1.5 m band"):
         demand.delay_per_exposure(1.5)
 
@@ -884,6 +888,6 @@ def test_cli_search_ranks_by_each_rule(hospital_copy: Path, tmp_path: Path, monk
             assert pick["value"] == pytest.approx(max(pick["cost"].values()), abs=1e-3)
         assert ("step_free_set" in pick) == (rank == "step-free")
         if rank in ("step-free", "pooled"):
-            assert "element's floor times adult 1.22, wheelchair 2.19, long_cane 1.29" in report["ranking"]
+            assert "within 2 m of a standing one times adult 0.47, wheelchair 0.68, long_cane 0.55" in report["ranking"]
     assert cli.main([*common, "--band", "1.5", "--rank", "pooled", "--out", str(tmp_path / "band.json")]) == 1  # no default weights at 1.5 m
     assert not (tmp_path / "band.json").exists()

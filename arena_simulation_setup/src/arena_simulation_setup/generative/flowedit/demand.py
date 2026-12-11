@@ -19,7 +19,7 @@ occupancy terms) and scores a layout by
   from and back to the robot's waiting spot (a bay slot or a charger), and charging trips between a bay slot and a
   charger at a rate given as an input;
 - predicted exposure per walker group, the first study's term (`search.Search.conflict_parts`): the time a member
-  spends within the conflict band of a driving robot, over the same legs, plus the time on an element's floor;
+  spends within the conflict band of a driving robot, over the same legs, or of a standing one;
 - the walk to the locker per walker group: over the recipient entrances, the mean and the longest path to the locker
   that serves the entrance, as the group walks.
 
@@ -52,7 +52,7 @@ import attrs
 from . import place
 from .links import MOUTH_SNAP_M, floor_links, site_links
 from .place import Entrance, Layout, Spot
-from .search import CONFLICT_BAND_M, GROUPS, PATH_SNAP_M, ROBOT_SPEED_MPS, SEARCHED, Checked, Occupancy, RobotPaths, Search, _num, _reach
+from .search import BAY_SHARE, CONFLICT_BAND_M, GROUPS, PATH_SNAP_M, ROBOT_SPEED_MPS, SEARCHED, Checked, Occupancy, RobotPaths, Search, _num, _reach, stop_seconds
 
 if TYPE_CHECKING:
     import numpy as np
@@ -89,14 +89,10 @@ WALK_SPEED_MPS = {"adult": 1.1, "wheelchair": 0.9, "long_cane": 0.75}
 #: wheelchair 2.19, long cane 1.29) times the 1 m exposure over the 2 m exposure of the twin's travel-optimal layout at
 #: a reach of 40 m (0.38, 0.31, 0.42). A weak calibration and a default only: an input, not a constant of the method
 DELAY_PER_EXPOSURE = {"adult": 0.47, "wheelchair": 0.68, "long_cane": 0.55}
-#: Seconds of delay per second on an element's floor, per walker group: the calibration unconverted, since the time on
-#: an element's floor is the same in every band (an element in a walking line delays about as robot traffic does in
-#: the first study's runs, two layouts with wide intervals; a default only)
-DELAY_PER_ELEMENT = {"adult": 1.22, "wheelchair": 2.19, "long_cane": 1.29}
+#: The calibration itself, on its own 1 m band
+DELAY_PER_EXPOSURE_1M = {"adult": 1.22, "wheelchair": 2.19, "long_cane": 1.29}
 #: The walker groups that take step-free floor only
 STEP_FREE = ("wheelchair",)
-#: The share of the robots whose waiting spot is a bay slot, the others wait at a charger (`search.HOMES`: 2 and 2)
-BAY_SHARE = 0.5
 #: Locker spot combinations one exact solve looks at in one array at most
 MAX_PRODUCT = 2_000_000
 #: Locker sets the practice-based placement tries per bay spot before it moves to the next bay spot
@@ -134,8 +130,8 @@ def numbered(spot: Spot, number: int) -> Spot:
 class Demand:
     """The job stream robot travel and exposure are weighed with (A3, A5): `rate_per_h` jobs per hour in all, the same
     share addressed to every recipient entrance, a share `pickup_share` of them pickups (locker to loading point, the
-    same legs as a delivery the other way). A free robot waits at its waiting spot, a bay slot for a share `bay_share`
-    of the robots and a charger for the others, so a job drives from the waiting spot to the first end, between the
+    same legs as a delivery the other way). A job starts and ends at a robot's waiting spot, a bay slot for a share
+    `bay_share` of the jobs and a charger for the others, so it drives from the waiting spot to the first end, between the
     ends and back from the second end. `charging_trips_per_job` drives between a bay slot and a charger are added per
     job, one way each (the rate of the fleet-only run: charging trips dispatched per completed job)."""
 
@@ -372,8 +368,8 @@ def _as_dict(weights: Mapping[str, float]) -> dict[str, float]:
 @attrs.frozen
 class Cost:
     """The predicted pedestrian cost a layout is ranked by (A5, A6), per walker group: `exposure[g]` times the group's
-    predicted time near a driving robot (seconds per hour per member, at `band_m`), `element[g]` times its time on an
-    element's floor (the same unit, the same in every band; None: the `exposure` weights) and `walk[g]` times its mean
+    predicted time near a driving robot (seconds per hour per member, at `band_m`), `element[g]` times its time near a
+    standing one (the same unit and band; None: the `exposure` weights) and `walk[g]` times its mean
     walk to the locker (m, as the group walks). The ranking value is the largest group's cost: the worst-off group. A
     group named nowhere is not scored."""
 
@@ -393,14 +389,14 @@ class Cost:
         return tuple(dict.fromkeys([*self.exposure, *(self.element or {}), *self.walk]))
 
     def element_weight(self, group: str) -> float:
-        """The weight of `group`'s time on an element's floor."""
+        """The weight of `group`'s time near a standing robot."""
         return self.exposure.get(group, 0.0) if self.element is None else self.element.get(group, 0.0)
 
     @classmethod
     def pooled(cls, delay_per_exposure: Mapping[str, float], recipients_per_h: float, present: float, speeds: Mapping[str, float] | None = None, band_m: float = CONFLICT_BAND_M, delay_per_element: Mapping[str, float] | None = None) -> Cost:
         """All parts as time a group loses per hour its members spend on the site, in seconds per hour per member: the
         time near a driving robot times `delay_per_exposure[g]` (seconds of delay per second of exposure at `band_m`,
-        a calibration), the time on an element's floor times `delay_per_element[g]` (None: `delay_per_exposure`), and
+        a calibration), the time near a standing robot times `delay_per_element[g]` (None: `delay_per_exposure`), and
         the recipients' walk to the locker and back, 2 W / speed, times the recipients per hour per walker on the site,
         `recipients_per_h / present` (recipients come in the crowd's mix, so the share is the same in every group)."""
         if present <= 0 or recipients_per_h < 0:
@@ -410,8 +406,8 @@ class Cost:
         return cls(dict(delay_per_exposure), {g: recipients_per_h * 2.0 / (present * speeds[g]) for g in delay_per_exposure}, band_m, element)
 
     def of(self, exposure: Mapping[str, float], walk_m: Mapping[str, float], exposure_traffic: Mapping[str, float] | None = None) -> dict[str, float]:
-        """The cost per group from a layout's exposure (time near robots and on element floor together), its mean walk
-        per group and, where the element weights differ from the exposure weights, the time near robots alone."""
+        """The cost per group from a layout's exposure (time near driving and standing robots together), its mean
+        walk per group and, where the element weights differ from the exposure weights, the time near driving robots alone."""
         out = {}
         for g in self.groups:
             w_t, w_e = self.exposure.get(g, 0.0), self.element_weight(g)
@@ -419,7 +415,7 @@ class Cost:
                 part = w_t * exposure[g] if w_t else 0.0
             else:
                 if exposure_traffic is None:
-                    raise ValueError("the element weights differ from the exposure weights: give the time near robots alone")
+                    raise ValueError("the element weights differ from the exposure weights: give the time near driving robots alone")
                 part = (w_t * exposure_traffic[g] if w_t else 0.0) + (w_e * (exposure[g] - exposure_traffic[g]) if w_e else 0.0)
             out[g] = part + (self.walk[g] * walk_m[g] if self.walk.get(g) else 0.0)
         return out
@@ -427,10 +423,10 @@ class Cost:
 
 def delay_per_exposure(band_m: float) -> dict[str, float]:
     """The default `Cost.pooled` weights of the time near a driving robot at `band_m`: the calibration itself on its own
-    1 m band (`DELAY_PER_ELEMENT`), `DELAY_PER_EXPOSURE` on the 2 m band. ValueError for another band: its conversion
+    1 m band (`DELAY_PER_EXPOSURE_1M`), `DELAY_PER_EXPOSURE` on the 2 m band. ValueError for another band: its conversion
     is not known."""
     if math.isclose(band_m, 1.0):
-        return dict(DELAY_PER_ELEMENT)
+        return dict(DELAY_PER_EXPOSURE_1M)
     if math.isclose(band_m, CONFLICT_BAND_M):
         return dict(DELAY_PER_EXPOSURE)
     raise ValueError(f"no default delay per exposure at a {band_m:g} m band (the calibration is on 1 m, converted to 2 m): give the weights")
@@ -621,7 +617,7 @@ class EntranceSearch:
             raise ValueError(f"the leg integrals hold {self.legs['m_LK'].shape[0]} locker spots and {self.legs['x_LK'].shape[0]} rows, the search {len(self.lockers)} and {len(self.rows)}")
         self._covers: dict[float, Cover] = {}
         self._checked: dict[tuple[int, int, tuple[int, ...]], Checked] = {}
-        self._element: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._element: dict[tuple[str, float], tuple[np.ndarray, np.ndarray]] = {}
         self.solves = 0
         self.screen_pairs = bool(screen_pairs)
         #: Per pair of elements, the near pairs the screen checked and those it left out (`screen_pairs`)
@@ -789,22 +785,22 @@ class EntranceSearch:
         pair = wb * m["m_L_bay"][None, :] + wc * m["m_L_charger"][:, None] + d.charging_trips_per_job * m["m_BC"]
         return _Channel(pair, zeros[1], m["m_LK"], wb * m["m_K_bay"].T, wc * m["m_K_charger"].T, zeros[5])
 
-    def _elements(self, group: str) -> tuple[np.ndarray, np.ndarray]:
-        """The element term of `group` [s per h per member]: per charger and bay spot (with the loading point's) and
-        per locker spot, the time on the footprint, dock and approach zone."""
-        if group not in self._element:
-            import numpy as np
-
-            occ = self.groups[group]
-            per, loading = self.search._spot_people(occ)
-            scale = 3600.0 / occ.present
-            pair = scale * (loading + np.asarray(per[CHARGERS], dtype=float)[:, None] + np.asarray(per[BAYS], dtype=float)[None, :])
-            self._element[group] = (pair, scale * np.asarray(per[LOCKER], dtype=float)[self.kept])
-        return self._element[group]
+    def _elements(self, group: str, band_m: float) -> tuple[np.ndarray, np.ndarray]:
+        """The standing term of `group` [s per h per member], the time within `band_m` of a standing robot: per charger
+        and bay spot, of the robots parked there and the one at the loading point; per locker spot, of the one at the
+        locker while every job goes there."""
+        key = (group, float(band_m))
+        if key not in self._element:
+            occ, d = self.groups[group], self.demand
+            loading, lockers = self.search.stop_people(occ, band_m)
+            at_loading, at_locker = stop_seconds(d.pickup_share)
+            pair = (3600.0 * self.search.home_people(occ, band_m) + d.rate_per_h * at_loading * loading) / occ.present
+            self._element[key] = (pair, d.rate_per_h * at_locker * lockers[self.kept] / occ.present)
+        return self._element[key]
 
     def exposure_channel(self, group: str, band_m: float = CONFLICT_BAND_M, *, element: bool = True) -> _Channel:
         """The predicted exposure of `group` [s per h per member]: the time within `band_m` of a driving robot over the
-        legs robot travel counts (the traffic term), plus the time on an element's floor with `element`."""
+        legs robot travel counts (the traffic term), plus the time within it of a standing robot with `element`."""
         if (group, float(band_m)) not in self.rows:
             raise ValueError(f"no occupancy of group {group!r} at the {band_m:g} m band (groups {sorted(self.groups)}, bands {list(self.bands)})")
         occ = self.groups[group]
@@ -816,22 +812,21 @@ class EntranceSearch:
         scale = d.rate_per_h / (self.speed_mps * occ.present)
         zeros = self._zeros()
         pair = scale * (wb * x["x_L_bay"][row][None, :] + wc * x["x_L_charger"][row][:, None] + d.charging_trips_per_job * x["x_BC"][row])
-        unit = zeros[1]
+        leg = scale * x["x_LK"][row]
         if element:
-            floor, unit = self._elements(group)
-            pair = pair + floor
-        return _Channel(pair, unit, scale * x["x_LK"][row], scale * wb * x["x_K_bay"][row].T, scale * wc * x["x_K_charger"][row].T, zeros[5])
+            homes, stops = self._elements(group, band_m)
+            pair, leg = pair + homes, leg + stops
+        return _Channel(pair, zeros[1], leg, scale * wb * x["x_K_bay"][row].T, scale * wc * x["x_K_charger"][row].T, zeros[5])
 
-    def element_channel(self, group: str) -> _Channel:
-        """The time a member of `group` spends on an element's floor (footprint, dock, approach zone) [s per h per
-        member], the same in every band."""
+    def element_channel(self, group: str, band_m: float = CONFLICT_BAND_M) -> _Channel:
+        """The time a member of `group` spends within `band_m` of a standing robot [s per h per member]."""
         if group not in self.groups:
             raise ValueError(f"no occupancy of group {group!r} (groups {sorted(self.groups)})")
         if self.groups[group].present <= 0:
             raise ValueError(f"group {group!r} has no walker time in its occupancy")
         zeros = self._zeros()
-        floor, unit = self._elements(group)
-        return _Channel(floor, unit, *zeros[2:])
+        homes, stops = self._elements(group, band_m)
+        return _Channel(homes, zeros[1], stops, *zeros[3:])
 
     def walk_channel(self, group: str) -> _Channel:
         """The mean walk to the locker of `group` over the recipient entrances [m]."""
@@ -855,7 +850,7 @@ class EntranceSearch:
                 if w_t:
                     parts.append(self.exposure_channel(group, cost.band_m, element=False).times(w_t))
                 if w_e:
-                    parts.append(self.element_channel(group).times(w_e))
+                    parts.append(self.element_channel(group, cost.band_m).times(w_e))
             if cost.walk.get(group):
                 parts.append(self.walk_channel(group).times(cost.walk[group]))
             if not parts:
@@ -1221,8 +1216,8 @@ def practice_based(space: EntranceSearch, reach_m: float = REACH_M) -> Placed:
 __all__ = [
     "site_walks",
     "BAY_SHARE",
-    "DELAY_PER_ELEMENT",
     "DELAY_PER_EXPOSURE",
+    "DELAY_PER_EXPOSURE_1M",
     "LINK_SPEED_MPS",
     "MARGINS",
     "REACHES_M",
