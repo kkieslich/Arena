@@ -650,6 +650,7 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `generate.py` | sampling edits from a seed, geometry-only controls, the manifest |
 | `place.py` | INFRA elements, their candidate spots and §3 verdicts, layouts |
 | `movable.py` | semantic and open-vocabulary movable-object classifier, white-cane wall-shoreline clearance, and joint station + movable-object search |
+| `furnishing.py` | furniture that moves as one (a desk and its chairs, a meeting table), the floor its users need, and the seats a layout may not take away |
 | `search.py` | INFRA layout searches: robot-only (with top-up trips), joint (predicted conflict exposure; the older occupancy fallback), guideline, random valid |
 | `demand.py` | INFRA layout searches for demand at the recipient entrances: several lockers by reach, walk to the locker, travel-optimal, pedestrian-aware and practice-based picks |
 | `infra.py`, `infra_cli.py` | the INFRA Stage 1 suites (site as is, premise check, selection, evaluation), the site config, locker visitors |
