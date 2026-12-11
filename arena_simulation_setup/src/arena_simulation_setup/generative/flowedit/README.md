@@ -674,6 +674,7 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `movable.py` | which objects of a site move, where each may stand, how far it stands in a long-cane user's way, saving a layout that moves them |
 | `circulation.py` | the circulation routes of a building, from its rooms, walls and doors |
 | `optimize.py` | the layout search over every movable object and the stations (`flowedit infra layouts`, `search` with `--move all`) |
+| `rows.py` | a room's desks laid out again in rows, for that search |
 | `stations.py` | the stations' side of that search, over `search.py` and `demand.py` |
 | `trips.py`, `route_kernels.py` | what a layout costs a walker group on its own trips; its compiled shortest walks |
 | `processes.py` | work spread over forked processes |

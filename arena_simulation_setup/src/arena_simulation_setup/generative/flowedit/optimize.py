@@ -38,6 +38,7 @@ from . import clearance, furnishing, place
 from . import demand as DE
 from . import generate as gen
 from . import movable as MV
+from . import rows as RO
 from . import trips as TR
 from . import walkway as WK
 from .edit import EditType, Site, apply_all
@@ -147,7 +148,8 @@ class Building:
     station spots and the group's trips on the empty floor. `stations_of` scores its station layouts for the walkers
     `groups`; `scenario` is the crowd's, for its trips (without sources they run between the site's entrances), `links`
     the site's stairs and escalators, `exclude` the zones it leaves alone. The objects of a name or pattern in `fixed`
-    stay, and those of each of `together` move as one."""
+    stay, and those of each of `together` move as one. With `relaid`, the site is that one's: its desks stay in their
+    new rows, what stood there makes way, and nobody loses a seat they reach on the site as it was."""
 
     def __init__(
         self,
@@ -162,6 +164,7 @@ class Building:
         settings: Settings | None = None,
         fixed: Sequence[str] = (),
         together: Sequence[Sequence[str]] = (),
+        relaid: RO.Relaid | None = None,
     ) -> None:
 
         self.settings = Settings() if settings is None else settings
@@ -170,9 +173,13 @@ class Building:
         self.stations_of = stations_of
         self.exclude = tuple(exclude)
         self._links = tuple(links)
-        known = MV.classify_site(self.site, level_id=self.level, exclude_zones=self.exclude)
+        before = self.site if relaid is None else relaid.before
+        known = MV.classify_site(before, level_id=self.level, exclude_zones=self.exclude)
+        as_was, moves = known, {m.name: m for m in relaid.moves} if relaid is not None else {}
+        known = [c if (m := moves.get(c.name)) is None else attrs.evolve(c, x=m.to_x, y=m.to_y, yaw=m.to_yaw, z=m.z, footprint=m.new_footprint) for c in known]
         #: The objects the optimizer moves, and the ones that stay but walkers stop at
         self.objects = MV.as_groups([c for c in known if c.is_movable and not any(fnmatch.fnmatchcase(c.name, pattern) for pattern in fixed)], together)
+        self._locked = frozenset(o for o, c in enumerate(self.objects) if c.name in moves)
         gone = {name for c in self.objects for name in (c.name, *c.rigid_children)}
         self.fixed_stops = [c for c in known if c.name not in gone and c.has_demand and c.footprint is not None]
         self.empty = apply_all(self.site, [(EditType.REMOVE, f"obj:{name}", {}) for name in sorted(gone)]) if gone else self.site
@@ -187,10 +194,12 @@ class Building:
         self._price_stops()
         self._loading_failed = set(self._spot_on(self.site, LOADING, search.loading).failed)
         #: The seats at the tables, and who reaches them on the site as it is
-        self._seats = furnishing.seat_places(known)
-        self._home_seats = furnishing.usable_seats(self.site, self.level, self._seats) if self._seats else {}
+        self._seats = furnishing.seat_places(as_was)
+        self._home_seats = furnishing.usable_seats(before, self.level, self._seats) if self._seats else {}
         self._home_cut_off = [t.cut_off(w) for t, w in zip(self.trips, self._home, strict=True)]
         self._clash: dict[tuple[int, int, int, int], bool] = {}
+        #: The objects that cannot stay where they are
+        self.displaced = frozenset(o for o in range(len(self.objects)) if o not in self._locked and any(self._near(self.poses[o][0], self.objects[o].name, self.poses[x][0], self.objects[x].name) for x in self._locked))
         # the spots the objects take as they stand, once for every process
         self._spot_clash: dict[tuple[int, int], dict[str, np.ndarray]] = {}
         every = range(len(self.objects))
@@ -270,7 +279,7 @@ class Building:
 
     def _poses(self, step_m: float) -> list[list[Pose]]:
         """Every object's poses: the one it has, then those its requirements allow in the empty building."""
-        tried = [[(q.x, q.y, q.yaw) for q in MV.relocation_places(c, self.env, step_m=step_m)] for c in self.objects]
+        tried = [[(q.x, q.y, q.yaw) for q in MV.relocation_places(c, self.env, step_m=step_m)] if o not in self._locked else [] for o, c in enumerate(self.objects)]
         homes = [self._stands(c) for c in self.objects]
         if self.search.facts is not None and self.objects:
             # the outlets' distances over the floor, once for every process
@@ -839,6 +848,8 @@ class Walk:
             if not full and len(tries) > 1 and self.rng.random() < 0.5:
                 # half the time some poses sit out, so the same object need not land on the same pose
                 tries = np.concatenate([tries[:1], tries[1:][self.rng.random(len(tries) - 1) < 0.5]])
+            if o in b.displaced:
+                tries = tries[tries > 0]
             cost = rest[None, :] + b._cost[o][tries]
             cost = cost + (b.stops_by_pose(at, o)[tries] if b.objects[o].has_demand else b.stops_s_h(at)[None, :])
             worst = -np.sort(-cost, axis=1)
@@ -905,7 +916,7 @@ class Walk:
             key = b.stations.best(free, b.placed_s_h(at), run.cap_s)
         if key is None:
             return None
-        out = [o for o in range(self.n) if not self.fits(at, key, o)]
+        out = [o for o in range(self.n) if not self.fits(at, key, o) or (o in b.displaced and not at[o])]
         placed = self.put_back(at, key, out)
         if placed is None or (run.most is not None and sum(p != 0 for p in placed) > run.most) or b.broken(placed, key):
             return None
@@ -921,6 +932,8 @@ class Walk:
             for p in np.argsort(away, kind="stable").tolist():
                 if away[p] >= away[state.at[o]]:
                     break
+                if p == 0 and o in b.displaced:
+                    continue
                 at = [*state.at[:o], p, *state.at[o + 1 :]]
                 nearer = self.state(at, state.key)
                 if nearer.rank < state.rank and self.fits(at, state.key, o) and not b.blocked(at, o) and not b.broken(at, state.key):
@@ -1085,14 +1098,16 @@ class Optimizer:
 
     def run(self, step_b: StepB | None = None) -> Found:
         s, b = self.s, self.b
-        self.reference = self._stations(math.inf, quickest=True)
+        self.reference = self.against or self._stations(math.inf, quickest=True)
         caps = {m: m * self.reference.state.seconds for m in s.margins}
         primary = sorted(s.margins)[len(s.margins) // 2]
-        try:
-            stations_only = self._stations(caps[primary], quickest=False)
-        except ValueError:
-            stations_only = self.reference
-        start = [x.state for x in (self.reference, stations_only) if b.stations.wanted(x.state.key)]
+        stations_only = self.reference
+        if self.against is None:
+            try:
+                stations_only = self._stations(caps[primary], quickest=False)
+            except ValueError:
+                pass
+        start = [x.state for x in (self.reference, stations_only) if self.against is None and b.stations.wanted(x.state.key)]
         states = {(x.at, x.key): x for x in start}
         traces: dict[float, list[list[tuple[int, float]]]] = {m: [] for m in s.margins}
         picks: dict[float, Certified] = {}
@@ -1113,7 +1128,8 @@ class Optimizer:
         missing = [m for m in s.margins if m not in picks]
         if missing:
             raise ValueError(f"no valid layout within the drive margins {missing}")
-        self._few_moves(picks[primary], stations_only, primary)
+        if self.against is None:
+            self._few_moves(picks[primary], stations_only, primary)
         widest = max(s.margins)
         self._certify(self._distinct([x for x in states.values() if self.within(x, widest)], 2 * s.shortlist))
         # on the site a layout may turn out better than one the search ranks before it: the best of all that were checked
@@ -1168,7 +1184,7 @@ class Optimizer:
         walk = Walk(self.b, Run(state.at, state.key, math.inf, 0, (self.s.seed,)))
         while state.moved > k:
             backs = []
-            for o in (o for o, p in enumerate(state.at) if p):
+            for o in (o for o, p in enumerate(state.at) if p and o not in self.b.displaced):
                 at = list(state.at)
                 at[o] = 0
                 if walk.fits(at, state.key, o) and not self.b.blocked(at, o) and not self.b.broken(at, state.key):
