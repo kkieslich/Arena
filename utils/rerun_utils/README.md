@@ -29,6 +29,7 @@ ros2 launch rerun_utils rerun_bridge.launch.py ns:=/env_0 \
 | `grpc_port` | `9876` | Port of the rerun gRPC server. |
 | `memory_limit` | `32MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it. |
 | `max_rate_hz` | `30.0` | Most updates a second logged per topic and per tf frame, `0` = uncapped. |
+| `flush_rate_hz` | `4.0` | How often the picture updates, at most. Higher is smoother on a fast browser, a slow one falls behind. |
 | `idle_timeout_s` | `0.0` | Exit after this many seconds without a viewer on the gRPC port (counted from the start too), `0` = run until stopped. On-demand views (`viz_rerun_start`, the cockpit's Watch Live) pass `60`. |
 
 Then open `http://localhost:9090/` in any browser. No X server, no desktop
@@ -64,7 +65,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 `rerun_utils/stream.py` decides how everything reaches the viewer:
 
-- The recording flushes its batches once per `max_rate_hz` period, but at most 4 times a second (`MIN_FLUSH_TICK_S`): every flush makes one message per entity that logged, and the web viewer takes messages in for only 10 ms per drawn frame, so a slow browser falls behind on their number.
+- The recording flushes its batches `flush_rate_hz` times a second, or `max_rate_hz` if that is lower: every flush makes one message per entity that logged, and the web viewer takes messages in for only 10 ms per drawn frame, so a slow browser falls behind on their number.
 - Streams are logged on the `sim_time` timeline from their header stamps (the node's sim clock for unstamped ones).
 - One-time data is logged static: `tf_static`, the ties of tf roots, the map (costmaps stay temporal), latched marker
   arrays and the IMU series names. When the buffer is full the server drops the oldest temporal data first, so a
