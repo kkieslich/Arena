@@ -64,13 +64,14 @@ def stage(world: str, seed: int, scenario: str, duration: float, robot: str = RO
     return {"name": stage_name(world, seed), "map": world, "robot": robot, "modes": modes, "episodes": 1, "seed": int(seed), "timeout": float(duration), "config": config}
 
 
-def suite_doc(stages: Sequence[Mapping[str, Any]], launch: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """The suite of `stages` without the runner's reference steps; ValueError for a stage listed twice or an edit stage without its base stage."""
+def suite_doc(stages: Sequence[Mapping[str, Any]], launch: Mapping[str, str] | None = None, *, paired: bool = True) -> dict[str, Any]:
+    """The suite of `stages` without the runner's reference steps; ValueError for a stage listed twice or, when `paired`, an edit stage without its base stage."""
     names = [s["name"] for s in stages]
     if dup := sorted({n for n in names if names.count(n) > 1}):
         raise ValueError(f"stages {dup} appear twice")
     doc = {"references": False, "launch": dict(LAUNCH if launch is None else launch), "record": {k: list(v) for k, v in RECORD.items()}, "stages": [dict(s) for s in stages]}
-    pairs(doc)
+    if paired:
+        pairs(doc)
     return doc
 
 
@@ -83,12 +84,16 @@ def build(
     robot: str = ROBOT,
     crowd_name: str = BASE_CROWD,
     regenerate: bool = True,
+    references: bool = True,
     dry_run: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """The suite of crowd `crowd_name` of split `doc`, `crowd` its settings: the edited worlds made again, the crowd read
     into every job's world (none written on a dry run), one stage per job of that crowd. With the split's robot task the
     robot drives it in every stage and the people see it.
+
+    Without `references` the edits' base worlds get no reference stage, for suites that compare contestants on the edited
+    world itself.
 
     Every scenario written is checked as the runtime checks it at episode start (`check_stage`); ValueError naming every
     stage that fails, so a suite is never written with a stage whose episode would fail or whose crowd waits at a point
@@ -107,6 +112,8 @@ def build(
     stages = []
     refused = []
     for job in jobs(doc, partitions, crowd_name):
+        if job.reference and not references:
+            continue
         root = world_root(worlds, job.world)
         notes: list[str] = []
         site = open_site(root, doc["sources"][job.world].get("scenario") if is_base(job.world) else None, None, notes)
@@ -126,7 +133,7 @@ def build(
         stages.append(stage(job.world, job.seed, prepared.scenario, duration, robot, task=task is not None))
     if refused:
         raise ValueError(f"{len(refused)} of {len(stages)} stages fail the use-point check the runtime runs at episode start (human.check), no suite written: " + "; ".join(refused[:5]) + ("; ..." if len(refused) > 5 else ""))
-    return suite_doc(stages, LAUNCH_TASK if task is not None else None)
+    return suite_doc(stages, LAUNCH_TASK if task is not None else None, paired=references)
 
 
 def check_stage(root: Path, scenario: str, seed: int) -> list[Any]:
