@@ -53,7 +53,7 @@ except ImportError:
     _Ros2DecoderFactory = None
 
 #: Part of a cached `.rrd`'s key: bump it with every change to what a conversion draws, or old conversions keep being served.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _log = logging.getLogger(__name__)
 _ENV_RE = re.compile(r"(?:^|/)env_(\d+)(?:/|$)")

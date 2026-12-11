@@ -8,8 +8,8 @@ WEB_PORT = Param[int]('web_port', 9090, 'Port of the rerun web viewer.', constra
 GRPC_PORT = Param[int]('grpc_port', 9876, 'Port of the rerun gRPC server.', constraint=Range(lo=1, hi=65535))
 MEMORY_LIMIT = Param[str](
     'memory_limit',
-    '128MiB',
-    'Most memory the gRPC server buffers for viewers that connect later, in rerun size syntax (128MiB, 2GB, 25%). The bridge grows by this much while the buffer fills, and a (re)connecting viewer downloads all of it: about two minutes of a crowd run.',
+    '32MiB',
+    'Most memory the gRPC server buffers for viewers that connect later, in rerun size syntax (32MiB, 2GB, 25%). The bridge grows by this much while the buffer fills, and a (re)connecting viewer downloads all of it: about ten seconds of a crowd run. A long history froze joining browsers; keep it well above the static data (walls, map images), which Rerun drops too once that alone exceeds the limit.',
 )
 MAX_RATE_HZ = Param[float]('max_rate_hz', 30.0, 'Most updates a second logged per topic and tf frame (0 = uncapped).', constraint=Range(lo=0.0))
 IDLE_TIMEOUT_S = Param[float](
