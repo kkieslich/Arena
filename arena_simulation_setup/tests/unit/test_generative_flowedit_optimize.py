@@ -5,13 +5,14 @@ import math
 from pathlib import Path
 from typing import Any
 
+import attrs
 import pytest
 import yaml
 from arena_simulation_setup.generative.flowedit import demand as DE
+from arena_simulation_setup.generative.flowedit import furnishing, place, search
 from arena_simulation_setup.generative.flowedit import infra as IN
 from arena_simulation_setup.generative.flowedit import movable as MV
 from arena_simulation_setup.generative.flowedit import optimize as OP
-from arena_simulation_setup.generative.flowedit import place, search
 from arena_simulation_setup.generative.flowedit import recipients as RC
 from arena_simulation_setup.generative.flowedit import stations as ST
 from arena_simulation_setup.generative.flowedit import trips as TR
@@ -172,6 +173,19 @@ def test_a_combination_that_breaks_a_rule_on_the_site_is_not_offered_again(corri
     o = next(o for o, p in enumerate(first.at) if p)
     building.forbid(OP.Broken(first, ("refused",), (frozenset({("obj", o, first.at[o])}),)))
     assert all(s.at[o] != first.at[o] for s in OP.Walk(building, run).go())
+
+
+def test_a_layout_that_takes_a_seat_away_is_refused(corridor: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    building = _building(corridor)
+    state = OP.Optimizer(building)._stations(math.inf, quickest=True).state
+    moved = next(s for p in range(1, len(building.poses[0])) if isinstance(building.certify(s := attrs.evolve(state, at=(p, 0, 0))), OP.Certified))
+    building._seats = [furnishing.SeatPlace("chair", "concourse", 0.0, 0.0)]
+    building._home_seats = {"chair": furnishing.Seat("chair", "concourse", walker=True, wheelchair=False)}
+    monkeypatch.setattr(furnishing, "usable_seats", lambda site, level, seats: {})
+    broken = building.certify(moved)
+    assert isinstance(broken, OP.Broken)
+    assert "chair" in broken.problems[0]
+    assert ("obj", 0, moved.at[0]) in broken.why[0]
 
 
 def test_the_crowd_response_step_judges_the_shortlist(corridor: Path) -> None:

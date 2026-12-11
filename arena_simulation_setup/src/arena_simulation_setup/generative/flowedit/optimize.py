@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 import attrs
 
-from . import clearance, place
+from . import clearance, furnishing, place
 from . import demand as DE
 from . import generate as gen
 from . import movable as MV
@@ -186,6 +186,9 @@ class Building:
         self._price_poses(step_m)
         self._price_stops()
         self._loading_failed = set(self._spot_on(self.site, LOADING, search.loading).failed)
+        #: The seats at the tables, and who reaches them on the site as it is
+        self._seats = furnishing.seat_places(known)
+        self._home_seats = furnishing.usable_seats(self.site, self.level, self._seats) if self._seats else {}
         self._home_cut_off = [t.cut_off(w) for t, w in zip(self.trips, self._home, strict=True)]
         self._clash: dict[tuple[int, int, int, int], bool] = {}
         # the spots the objects take as they stand, once for every process
@@ -267,32 +270,38 @@ class Building:
 
     def _poses(self, step_m: float) -> list[list[Pose]]:
         """Every object's poses: the one it has, then those its requirements allow in the empty building."""
-        items: list[tuple[int, list[tuple[float, float, float]]]] = []
+        tried = [[(q.x, q.y, q.yaw) for q in MV.relocation_places(c, self.env, step_m=step_m)] for c in self.objects]
         homes = [self._stands(c) for c in self.objects]
-        for o, c in enumerate(self.objects):
-            tried = [(q.x, q.y, q.yaw) for q in MV.relocation_places(c, self.env, step_m=step_m)]
-            items += [(o, tried[k : k + 8]) for k in range(0, len(tried), 8)]
         if self.search.facts is not None and self.objects:
             # the outlets' distances over the floor, once for every process
             self.env.walk.lengths(list(self.search.facts.outlets), [homes[0].footprint.centroid.coords[0]])
+        # two objects alike (a room's cabinets) may stand in the same places: each place is looked at once
+        alike = [_kind_of(c) for c in self.objects]
+        places: dict[tuple[Any, ...], dict[tuple[float, float, float], None]] = {}
+        for kind, poses in zip(alike, tried, strict=True):
+            places.setdefault(kind, {}).update(dict.fromkeys(poses))
+        looks = [(alike.index(kind), list(chunk)) for kind, poses in places.items() for chunk in itertools.batched(poses, 8)]
+        found = {(alike[o], (p.x, p.y, p.yaw)): p for (o, _), free in zip(looks, spread(lambda look: self.allowed(*look), looks, self.settings.jobs), strict=True) for p in free}
+        free = [[found[kind, pose] for pose in poses if (kind, pose) in found] for kind, poses in zip(alike, tried, strict=True)]
+        items = [(o, chunk) for o, poses in enumerate(free) for chunk in itertools.batched(poses, 8)]
         out = [self._with_trips(o, [home]) for o, home in enumerate(homes)]
-        for (o, _), found in zip(items, spread(lambda item: self.allowed(*item), items, self.settings.jobs), strict=True):
-            out[o] += found
+        for (o, _), priced in zip(items, spread(lambda item: self._with_trips(*item), items, self.settings.jobs), strict=True):
+            out[o] += priced
         return out
 
     def _stands(self, c: MV.ClassifiedObject) -> Pose:
         assert c.footprint is not None
         use, service = None, None
-        if c.has_demand:
+        if c.needs_floor:
             use, _, service, _, _ = MV._demand_service_geometry(c, c.footprint, c.x, c.y, c.yaw)
-        return Pose(c.x, c.y, c.z, c.yaw, c.footprint, service, use, self._guidance(c.footprint))
+        return Pose(c.x, c.y, c.z, c.yaw, c.footprint, service, use if c.has_demand else None, self._guidance(c.footprint))
 
     def allowed(self, o: int, poses: Sequence[tuple[float, float, float]]) -> list[Pose]:
         """Those of `poses` object `o` may take in the empty building, leaving the loading point free."""
         c = self.objects[o]
         found = MV.candidate_relocations(self.empty, c, facts=self.search.facts, keep_out=self.search.keep_out, poses=poses, level_env=self.env)
         free = [Pose(sp.x, sp.y, sp.z, sp.yaw, sp.footprint, sp.body_zone, sp.use_point, self._guidance(sp.footprint)) for sp in found if sp.valid]
-        return self._with_trips(o, [p for p in free if not self._spot_near(p, c.name, self.search.loading)])
+        return [p for p in free if not self._spot_near(p, c.name, self.search.loading)]
 
     def _guidance(self, floor: BaseGeometry) -> float:
         """The seconds per hour a long-cane user walks where `floor` stands in the way along a wall or tactile path."""
@@ -504,7 +513,7 @@ class Building:
             layout = place.Layout.of([loading, charger, bay, *(DE.numbered(s, i + 1) for i, s in enumerate(lockers))])
             base = MV._incremental_navr_base(self.space.base, site, self.level)
             verdict = navr_check(base, place.placed_elements(layout))
-            wrong = self._wrong_together(state, [*place.check_layout(site, layout), *(verdict.reasons if not verdict.ok else ())], spots)
+            wrong = self._wrong_together(state, [*place.check_layout(site, layout), *(verdict.reasons if not verdict.ok else ())], spots) or self._wrong_seats(state, place.apply_layout(site, layout, check=False), spots)
             if not wrong:
                 return self._scored(state, relocations, layout, verdict, self._search_at(site, layout, base), self.groups, None)
         return Broken(state, tuple(what for what, _ in wrong), tuple(why for _, why in wrong))
@@ -564,6 +573,28 @@ class Building:
             out.append((f"the moved objects strand {loss:.2f} m2 of floor", frozenset().union(*moved.values())))
         return out
 
+    def _wrong_seats(self, state: State, site: Site, spots: Sequence[Spot]) -> list[Wrong]:
+        """The seats at tables someone reached on the site as it is and no longer does, room by room: by the moved
+        objects of the room that take one away by themselves, else by everything placed in it, or anywhere."""
+        if not self._seats:
+            return []
+        moved = [o for o, p in enumerate(state.at) if p]
+        placed = [(("obj", o, state.at[o]), self.objects[o].home_zone) for o in moved]
+        placed += [(("spot_" + n, k, 0), s.zone) for (n, k), s in zip(self.stations.members(state.key), spots[1:], strict=True)]
+        out = []
+        for room, lost in self._lost_seats(site).items():
+            alone = [o for o in moved if self.objects[o].home_zone == room and room in self._lost_seats(MV.apply_relocations(self.site, self.relocations([p if x == o else 0 for x, p in enumerate(state.at)])))]
+            why = [frozenset({("obj", o, state.at[o])}) for o in alone] or [frozenset(x for x, zone in placed if zone == room) or frozenset(x for x, _ in placed)]
+            out += [("; ".join(lost), things) for things in why]
+        return out
+
+    def _lost_seats(self, site: Site) -> dict[str, list[str]]:
+        """Per room that has some, the seats a layout takes from the people who reach them on the site as it is."""
+        now = furnishing.usable_seats(site, self.level, self._seats)
+        rooms = sorted({s.room for s in self._home_seats.values()})
+        lost = {room: furnishing.lost_seats(*({name: s for name, s in seats.items() if s.room == room} for seats in (self._home_seats, now))) for room in rooms}
+        return {room: problems for room, problems in lost.items() if problems}
+
     def _search_at(self, site: Site, layout: Layout, base: NavrBase) -> Search:
         """The search space of `layout`'s stations alone on `site`, on the paths of the search the optimizer was given."""
         names = (LOADING, *SEARCHED)
@@ -618,6 +649,19 @@ class Building:
             return False
         spots = {("spot_" + n, k, 0) for n, k in self.stations.members(key)} | {("spot_" + LOADING, -1, 0)}
         return any(all(v in spots if v[0] != "obj" else at[v[1]] == v[2] for v in why) for why in self.forbidden)
+
+
+def _kind_of(c: MV.ClassifiedObject) -> tuple[Any, ...]:
+    """What the places an object may take depend on: equal for two objects that may take the same ones."""
+    import shapely
+
+    def shape(g: BaseGeometry | None) -> bytes | None:
+        return None if g is None else shapely.to_wkb(shapely.normalize(shapely.set_precision(g, 1e-3)))
+
+    use = None if c.use_at is None else (round(c.use_at[0], 3), round(c.use_at[1], 3))
+    # a cable may come from where the object stands today
+    cable = (c.x, c.y) if c.powered else None
+    return (shape(c.local_footprint), round(c.front_angle, 3), c.home_zone, round(c.z_rel, 3), c.demand_class, repr(c.humansim_block), shape(c.use_local), use, cable)
 
 
 def _reach_of(pose: Pose) -> float:
@@ -1057,7 +1101,7 @@ class Optimizer:
                 traces[m].append(trace)
                 states.update({(x.at, x.key): x for x in found})
             every = list(states.values())
-            picks = {m: best for m in s.margins if (best := self._best(every, m)) is not None}
+            picks = {m: best for m in s.margins if (best := self._best(every, m) or self._known(m)) is not None}
             if all(m in picks and not self._leads(every, picks[m], m) for m in s.margins):
                 break
         missing = [m for m in s.margins if m not in picks]
@@ -1067,8 +1111,8 @@ class Optimizer:
         widest = max(s.margins)
         self._certify(self._distinct([x for x in states.values() if self.within(x, widest)], 2 * s.shortlist))
         # on the site a layout may turn out better than one the search ranks before it: the best of all that were checked
-        valid = [c for c in self.seen.values() if isinstance(c, Certified) and b.stations.wanted(c.state.key)]
-        picks = {m: min((c for c in valid if self.within(c, m)), key=lambda c: c.rank) for m in s.margins}
+        valid = self._valid()
+        picks = {m: best for m in s.margins if (best := self._known(m)) is not None}
         most = len(picks[primary].relocations)
         curve = {k: min((c for c in valid if self.within(c, primary) and len(c.relocations) <= k), key=lambda c: c.rank, default=stations_only) for k in sorted({0, most, *(k for k in s.curve if k < most)})}
         shortlist = self._distinct([c for c in valid if self.within(c, widest)], s.shortlist)
@@ -1087,6 +1131,14 @@ class Optimizer:
             if found:
                 return min(found, key=lambda c: c.rank)
         return None
+
+    def _valid(self) -> list[Certified]:
+        """Every layout found to pass the rules so far."""
+        return [c for c in self.seen.values() if isinstance(c, Certified) and self.b.stations.wanted(c.state.key)]
+
+    def _known(self, margin: float) -> Certified | None:
+        """The best of them within `margin`."""
+        return min((c for c in self._valid() if self.within(c, margin)), key=lambda c: c.rank, default=None)
 
     def _leads(self, states: Sequence[State], pick: Certified, margin: float) -> bool:
         """Whether the search reckons a layout not refused yet clearly better than `pick`."""
