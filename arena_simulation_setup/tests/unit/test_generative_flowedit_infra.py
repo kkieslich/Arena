@@ -109,7 +109,7 @@ def test_the_layout_suite_runs_each_copy_at_each_seed_with_the_fleet_and_its_ref
 def test_the_rate_asks_for_three_quarters_of_the_layouts_capacity() -> None:
     # 4 robots, 130 m at 0.26 m/s plus 25 s of holds: 525 s a job
     assert infra.fleet_rate(130.0, speed_mps=0.26) == pytest.approx(round(0.75 * 4 * 3600 / 525.0, 2))
-    assert infra.fleet_rate(130.0) == pytest.approx(round(0.75 * 4 * 3600 / (130.0 / infra.SPEED_MPS + 25.0), 2))
+    assert infra.fleet_rate(130.0) == pytest.approx(round(0.75 * 4 * 3600 / (130.0 / search.ROBOT_SPEED_MPS + 25.0), 2))
     with pytest.raises(ValueError):
         infra.fleet_rate(math.inf)
 
@@ -231,7 +231,7 @@ def test_cli_layouts_searches_saves_and_writes_the_fleet_suite(hospital_copy: Pa
     walkers = walkway.WalkerDemand.load(hospital_copy / "scenarios" / "mix")
     space = search.Search(site, loading=loading.objects[0].goto, keep_out=infra.keep_out(hospital_copy / "scenarios" / "mix" / "scenario.yaml"), mix=search.TaskMix(**manifest["mix"]), facts=place.SiteFacts(walkers=walkers))
     _, wide = search.premise_pair(space)
-    assert rate_from == {"estimate": "wide premise layout", "layout_id": wide.layout_id, "travel_m": pytest.approx(wide.travel_m, abs=1e-3), "speed_mps": infra.SPEED_MPS, "utilisation": infra.UTILISATION}
+    assert rate_from == {"estimate": "wide premise layout", "layout_id": wide.layout_id, "travel_m": pytest.approx(wide.travel_m, abs=1e-3), "speed_mps": search.ROBOT_SPEED_MPS, "utilisation": infra.UTILISATION}
     # and not the slowest layout the selection runs, wherever that one is slower
     slowest = max(r["travel_m"] for r in manifest["runs"])
     assert abs(slowest - wide.travel_m) < 1e-3 or rate != pytest.approx(infra.fleet_rate(slowest), abs=0.01)

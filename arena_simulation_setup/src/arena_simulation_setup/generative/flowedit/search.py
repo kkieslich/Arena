@@ -1,7 +1,7 @@
 """INFRA layout searches (study design §4, §5): the valid layouts of the catalog's elements on a site, the robot-only
 pick (the shortest expected robot travel for the §8 task stream and the robots' top-up trips, as in Kundu and Saha's
 charger placement), the joint search's ranking by predicted conflict exposure per walker group (`joint_exposure`: the
-time a group's member spends near the robots' routes or on the elements' floor, from the site-as-is reference runs;
+time a group's member spends near driving and standing robots, from the site-as-is reference runs;
 the older occupancy fallback `joint` beside it), the guideline placement (`guideline`) and random valid layouts.
 
 A layout places the charger pair, the bay pair and the locker on valid candidate spots (`place.candidate_spots`), with
@@ -80,9 +80,15 @@ GROUPS = ("adult", "wheelchair", "long_cane")
 #: The joint ranking's conflict band: a walker within this distance of a driving robot counts as exposed to it, a band
 #: about the robots' routes, since nav2 does not drive the exact shortest line [m]
 CONFLICT_BAND_M = 2.0
-#: The robots' speed while they drive a route, for the time they spend on it [m/s]
+#: The robots' speed while they drive a route, for the time they spend on it and for the rate estimate [m/s]
 #: (the jackals' measured mean over all moving time, crowds included, in twin recordings on the synced stack)
 ROBOT_SPEED_MPS = 1.14
+#: The share of jobs whose robot sets out from a bay slot, the others from a charger: 441 of 654 jobs in the fleet logs
+#: of the first study's 216 twin runs (66-69 % in each of its 6 layouts). Half the homes are bays, but the fleet gives a
+#: job to the fullest free robot
+BAY_SHARE = 0.67
+#: Seconds a robot holds where it loads and where it unloads (the fleet mode's defaults)
+LOAD_S, UNLOAD_S = 15.0, 10.0
 #: The joint top 10 are distinct layouts: one enters only if, against every better-ranked layout, at least one of its
 #: elements sits at least this far from that element's spot there [m]
 DISTINCT_M = 5.0
@@ -117,8 +123,8 @@ class TaskMix:
 
     Jobs come at `rate_per_h`, a share `pickup_share` of them pickups (locker to loading point), the rest deliveries
     (loading point to locker). The fleet mode sends a free robot home, so a job runs home, load end, unload end, home.
-    Homes are the 2 bay slots and the 2 chargers (`HOMES`), one robot each, so jobs start and end at each home equally
-    often. After `charges_per_job` of the jobs the robot drives to a charger instead of home and keeps it as its home
+    Homes are the 2 bay slots and the 2 chargers (`HOMES`), one robot each; a share `bay_share` of the jobs starts and
+    ends at a bay slot. After `charges_per_job` of the jobs the robot drives to a charger instead of home and keeps it as its home
     (the fleet mode's swap). Each robot charges `charges_per_robot` times per episode of `episode_s` (§8 sizes the battery
     for about once), so `charges_per_job` is robots x charges over the jobs of an episode, at most 1. Chained jobs (a
     robot that takes the next job where the last ended) are not modelled: the home legs are an upper bound.
@@ -135,10 +141,13 @@ class TaskMix:
     episode_s: float = 1500.0
     charges_per_robot: float = 1.0
     top_ups_per_job: float = 0.0
+    bay_share: float = BAY_SHARE
 
     def __attrs_post_init__(self) -> None:
         if self.top_ups_per_job < 0:
             raise ValueError(f"top_ups_per_job must not be negative, got {self.top_ups_per_job}")
+        if not 0.0 <= self.bay_share <= 1.0:
+            raise ValueError(f"bay_share must lie in [0, 1], got {self.bay_share}")
 
     @property
     def charges_per_job(self) -> float:
@@ -150,9 +159,16 @@ class TaskMix:
         slots and to the chargers; the loading point to locker leg counts once.
 
         A delivery (1 - p) drives home to L, L to K, then K home (1 - q) or K to a charger (q); a pickup (p) home to K,
-        K to L, then L home (1 - q) or L to a charger (q). A home is a bay slot or a charger, half and half."""
-        p, q = self.pickup_share, self.charges_per_job
-        return {"L_bay": (1 - p * q) / 2, "L_charger": (1 + p * q) / 2, "K_bay": (1 - q + p * q) / 2, "K_charger": (1 + q - p * q) / 2}
+        K to L, then L home (1 - q) or L to a charger (q). A home is a bay slot for a share `bay_share` of the jobs."""
+        p, q, b = self.pickup_share, self.charges_per_job, self.bay_share
+        l_bay, k_bay = b * (1 - p * q), b * (1 - q + p * q)
+        return {"L_bay": l_bay, "L_charger": 1 - l_bay, "K_bay": k_bay, "K_charger": 1 - k_bay}
+
+
+def stop_seconds(pickup_share: float) -> tuple[float, float]:
+    """Per job, the seconds a robot holds at the loading point and at the locker: it loads a delivery at the loading
+    point, a pickup at the locker."""
+    return (1.0 - pickup_share) * LOAD_S + pickup_share * UNLOAD_S, (1.0 - pickup_share) * UNLOAD_S + pickup_share * LOAD_S
 
 
 #: The edges of a path raster's cell to its neighbours, one way each (the other way is the same edge), by
@@ -493,6 +509,15 @@ class Occupancy:
         return float(np.sum(shapely.area(shapely.intersection(boxes, geometry)) * self.density[ii, jj]))
 
 
+def home_floor(spots: Sequence[Spot], band_m: float) -> BaseGeometry:
+    """The floor within `band_m` of a robot standing in a dock of `spots`, less the floor no walker stands on: the
+    footprints and the docks, which the simulator walls off for the crowd (the fleet mode's `keep_crowd_off`)."""
+    import shapely
+
+    near = shapely.union_all([shapely.Point(o.goto).buffer(band_m) for s in spots for o in s.objects])
+    return shapely.difference(near, shapely.union_all([s.taken for s in spots]))
+
+
 def approach_area(spot: Spot) -> BaseGeometry:
     """The floor of `spot` the fallback ranking reads occupancy under: the footprints, the docks and the clear zone."""
     import shapely
@@ -685,6 +710,8 @@ class Search:
         self._lengths: dict[str, np.ndarray] | None = None
         self._checked: dict[int, Checked] = {}
         self._people: dict[Occupancy, tuple[dict[str, list[float]], float]] = {}
+        self._homes: dict[tuple[int, float], tuple[Occupancy, np.ndarray]] = {}
+        self._stops: dict[tuple[int, float], tuple[Occupancy, float, np.ndarray]] = {}
         self._bay_charger: np.ndarray | None = None
         self._exposure: dict[Any, dict[str, np.ndarray]] = {}
 
@@ -944,8 +971,8 @@ class Search:
     def job_exposure(self, groups: Mapping[str, Occupancy], band_m: float = CONFLICT_BAND_M, speed_mps: float = ROBOT_SPEED_MPS) -> dict[str, np.ndarray]:
         """Per walker group and candidate, the walker-seconds of the group within `band_m` of a driving robot per job:
         the job-cycle legs weighed as in `travel` (the top-up drives included), driven at `speed_mps`. Walkers per path
-        cell come from each group's occupancy (the site as is). Robots standing at the docks count only through the
-        element term (`conflict`). Cached per groups, band, speed and task mix."""
+        cell come from each group's occupancy (the site as is). Standing robots count through the standing term
+        (`conflict`). Cached per groups, band, speed and task mix."""
         import numpy as np
 
         key = (tuple((name, id(occ)) for name, occ in groups.items()), float(band_m), float(speed_mps), self.mix)
@@ -967,35 +994,63 @@ class Search:
         self._exposure[key] = out
         return out
 
-    def element_people(self, occupancy: Occupancy) -> np.ndarray:
-        """Per candidate, the pedestrians under its elements and the loading point (`occupancy` of every candidate)."""
+    def home_people(self, occupancy: Occupancy, band_m: float = CONFLICT_BAND_M) -> np.ndarray:
+        """Per charger and bay spot (rows, columns), the pedestrians within `band_m` of the robots parked there
+        (`home_floor`), each once where the two spots' bands overlap. Cached."""
+        import numpy as np
+        import shapely
+
+        key = (id(occupancy), float(band_m))
+        if key not in self._homes:
+            spots = [self.spots[name] for name in SEARCHED[:2]]
+            alone = [np.array([occupancy.people(home_floor([s], band_m)) for s in pool], dtype=float) for pool in spots]
+            people = alone[0][:, None] + alone[1][None, :]
+            reach = [[shapely.union_all([shapely.Point(o.goto).buffer(band_m) for o in s.objects]) for s in pool] for pool in spots]
+            if reach[0] and reach[1]:
+                for b, c in shapely.STRtree(reach[0]).query(reach[1], predicate="intersects").T.tolist():
+                    people[c, b] = occupancy.people(home_floor([spots[0][c], spots[1][b]], band_m))
+            self._homes[key] = (occupancy, people)
+        return self._homes[key][1]
+
+    def stop_people(self, occupancy: Occupancy, band_m: float = CONFLICT_BAND_M) -> tuple[float, np.ndarray]:
+        """The pedestrians within `band_m` of a robot that loads or unloads: at the loading point, and per locker spot. Cached."""
         import numpy as np
 
-        per, loading = self._spot_people(occupancy)
+        key = (id(occupancy), float(band_m))
+        if key not in self._stops:
+            loading, *lockers = (occupancy.people(home_floor([s], band_m)) for s in (self.loading, *self.spots[SEARCHED[2]]))
+            self._stops[key] = (occupancy, loading, np.array(lockers, dtype=float))
+        return self._stops[key][1:]
+
+    def standing_people(self, occupancy: Occupancy, rate_per_h: float, band_m: float = CONFLICT_BAND_M) -> np.ndarray:
+        """Per candidate, the mean number of pedestrians within `band_m` of a standing robot: of the robots parked at
+        their homes, taken as always there, and of a robot at the loading point or the locker for its hold."""
         rows = self.candidates
-        return loading + np.asarray(per[SEARCHED[0]])[rows[:, 0]] + np.asarray(per[SEARCHED[1]])[rows[:, 1]] + np.asarray(per[SEARCHED[2]])[rows[:, 2]]
+        loading, lockers = self.stop_people(occupancy, band_m)
+        at_loading, at_locker = stop_seconds(self.mix.pickup_share)
+        return self.home_people(occupancy, band_m)[rows[:, 0], rows[:, 1]] + rate_per_h / 3600.0 * (at_loading * loading + at_locker * lockers[rows[:, 2]])
 
     def conflict_parts(self, groups: Mapping[str, Occupancy], rate_per_h: float, band_m: float = CONFLICT_BAND_M, speed_mps: float = ROBOT_SPEED_MPS) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """The two terms of `conflict` per walker group and candidate, in seconds per hour per member of the group: the
         traffic term (the time within `band_m` of a driving robot, `job_exposure` times `rate_per_h` jobs per hour) and
-        the element term (the time on an element's footprint, dock or approach zone, `element_people` times 3600), each
-        over the group's walkers present."""
+        the standing term (the time within `band_m` of a standing robot, `standing_people` times 3600), each over the
+        group's walkers present."""
         jobs = self.job_exposure(groups, band_m, speed_mps)
-        traffic, element = {}, {}
+        traffic, standing = {}, {}
         for name, occ in groups.items():
             present = occ.present
             if present <= 0:
                 raise ValueError(f"group {name!r} has no walker time in its occupancy")
             traffic[name] = rate_per_h * jobs[name] / present
-            element[name] = 3600.0 * self.element_people(occ) / present
-        return traffic, element
+            standing[name] = 3600.0 * self.standing_people(occ, rate_per_h, band_m) / present
+        return traffic, standing
 
     def conflict(self, groups: Mapping[str, Occupancy], rate_per_h: float, band_m: float = CONFLICT_BAND_M, speed_mps: float = ROBOT_SPEED_MPS) -> dict[str, np.ndarray]:
         """The joint ranking's predicted conflict exposure (§5) per walker group and candidate: the seconds per hour an
-        average member of the group spends within `band_m` of a driving robot or on an element's footprint, dock or
-        approach zone (`conflict_parts`, their sum). Lower is better."""
-        traffic, element = self.conflict_parts(groups, rate_per_h, band_m, speed_mps)
-        return {name: traffic[name] + element[name] for name in traffic}
+        average member of the group spends within `band_m` of a driving or a standing robot (`conflict_parts`, their
+        sum). Lower is better."""
+        traffic, standing = self.conflict_parts(groups, rate_per_h, band_m, speed_mps)
+        return {name: traffic[name] + standing[name] for name in traffic}
 
     def spot_centres(self) -> dict[str, np.ndarray]:
         """Per searched element, each spot's centre (the mean of its objects' goto points), by spot index."""
@@ -1125,9 +1180,9 @@ def joint_exposure(
     import numpy as np
 
     search = _search(site, kwargs)
-    traffic, element = search.conflict_parts(groups, rate_per_h, band_m, speed_mps)
+    traffic, standing = search.conflict_parts(groups, rate_per_h, band_m, speed_mps)
     names = list(traffic)
-    total = {name: traffic[name] + element[name] for name in names}
+    total = {name: traffic[name] + standing[name] for name in names}
     worst = np.max(np.stack([total[name] for name in names]), axis=0)
     travel = search.travel()
     among = np.arange(len(search.candidates)) if max_travel_m is None else search.within_travel(max_travel_m)
@@ -1152,8 +1207,8 @@ def joint_exposure(
 
 def exposure_of(search: Search, groups: Mapping[str, Occupancy], index: int, *, rate_per_h: float, band_m: float = CONFLICT_BAND_M, speed_mps: float = ROBOT_SPEED_MPS) -> tuple[dict[str, float], dict[str, float]]:
     """The predicted conflict exposure per group of candidate `index` (`joint_exposure`'s) and its traffic term."""
-    traffic, element = search.conflict_parts(groups, rate_per_h, band_m, speed_mps)
-    return {name: float(traffic[name][index] + element[name][index]) for name in traffic}, {name: float(traffic[name][index]) for name in traffic}
+    traffic, standing = search.conflict_parts(groups, rate_per_h, band_m, speed_mps)
+    return {name: float(traffic[name][index] + standing[name][index]) for name in traffic}, {name: float(traffic[name][index]) for name in traffic}
 
 
 def guideline(site: Site | Search, **kwargs: Any) -> Scored:

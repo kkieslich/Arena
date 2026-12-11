@@ -189,7 +189,7 @@ def test_the_full_check_is_check_layout_and_the_navr_filter(hospital: Site, spac
 
 
 def test_task_mix_weights_follow_the_job_cycle() -> None:
-    w = TaskMix(rate_per_h=12.0, pickup_share=0.0, robots=4, episode_s=1500.0, charges_per_robot=0.0).weights()
+    w = TaskMix(rate_per_h=12.0, pickup_share=0.0, robots=4, episode_s=1500.0, charges_per_robot=0.0, bay_share=0.5).weights()
     assert w == {"L_bay": 0.5, "L_charger": 0.5, "K_bay": 0.5, "K_charger": 0.5}  # deliveries home -> L -> K -> home
     mix = TaskMix(rate_per_h=24.0, pickup_share=0.25, robots=4, episode_s=1500.0, charges_per_robot=1.0)
     assert mix.charges_per_job == pytest.approx(4 / 10)
@@ -207,8 +207,8 @@ def test_travel_is_the_job_cycle_over_the_path_lengths(space: Search) -> None:
     d = space.paths.lengths([goto["loading_point"], goto["locker_1"]], homes)
     lk = space.paths.lengths([goto["loading_point"]], [goto["locker_1"]])[0, 0]
     p, q = space.mix.pickup_share, space.mix.charges_per_job
-    home_l, home_k = d[0].mean(), d[1].mean()
     charger_l, charger_k = d[0, 2:].mean(), d[1, 2:].mean()
+    home_l, home_k = (search.BAY_SHARE * row[:2].mean() + (1 - search.BAY_SHARE) * row[2:].mean() for row in d)
     delivery = home_l + lk + (1 - q) * home_k + q * charger_k
     pickup = home_k + lk + (1 - q) * home_l + q * charger_l
     assert space.travel(index)[0] == pytest.approx((1 - p) * delivery + p * pickup, rel=1e-6)
@@ -458,15 +458,44 @@ def test_conflict_exposure_on_a_uniform_crowd_follows_robot_travel(hospital: Sit
     expected = per_metre * travel / search.ROBOT_SPEED_MPS  # driving robots only: no hold term
     assert np.allclose(jobs[finite], expected[finite], rtol=1e-6)
     scores = space.conflict({"adult": occ, "wheelchair": occ}, rate_per_h=6.0)
-    elements = space.element_people(occ)
-    assert np.allclose(scores["adult"][finite], (6.0 * jobs[finite] + 3600.0 * elements[finite]) / occ.present)
-    traffic, element = space.conflict_parts({"adult": occ}, rate_per_h=6.0)
-    assert np.allclose(traffic["adult"][finite], 6.0 * jobs[finite] / occ.present) and np.allclose((traffic["adult"] + element["adult"])[finite], scores["adult"][finite])
+    standing = space.standing_people(occ, 6.0)
+    assert np.allclose(scores["adult"][finite], (6.0 * jobs[finite] + 3600.0 * standing[finite]) / occ.present)
+    traffic, near = space.conflict_parts({"adult": occ}, rate_per_h=6.0)
+    assert np.allclose(traffic["adult"][finite], 6.0 * jobs[finite] / occ.present) and np.allclose((traffic["adult"] + near["adult"])[finite], scores["adult"][finite])
     assert np.allclose(scores["adult"], scores["wheelchair"], equal_nan=True)
     index = int(np.flatnonzero(finite)[0])
-    assert elements[index] == pytest.approx(space.occupancy(occ, index))
+    charger, bay, locker = (space.spots[name][space.candidates[index, i]] for i, name in enumerate(SEARCHED))
+    parked = 0.1 * search.home_floor([charger, bay], search.CONFLICT_BAND_M).area
+    at_loading, at_locker = search.stop_seconds(space.mix.pickup_share)
+    stops = [0.1 * search.home_floor([s], search.CONFLICT_BAND_M).area for s in (loading, locker)]
+    assert standing[index] == pytest.approx(parked + 6.0 / 3600.0 * (at_loading * stops[0] + at_locker * stops[1]), rel=1e-6)
     with pytest.raises(ValueError, match="no walker time"):
         space.conflict({"adult": Occupancy(0.0, 0.0, 0.5, np.zeros((4, 4)))}, rate_per_h=6.0)
+
+
+def test_parked_robots_expose_the_walkers_beside_them_not_those_on_walled_off_floor(space: Search) -> None:
+    c, b = len(space.spots[SEARCHED[0]]) - 1, len(space.spots[SEARCHED[1]]) - 1
+    spots = [space.spots[SEARCHED[0]][c], space.spots[SEARCHED[1]][b]]
+    floor = search.home_floor(spots, 2.0)
+    dock = spots[1].objects[0].dock
+    assert floor.intersection(dock).area == pytest.approx(0.0, abs=1e-9) and all(floor.distance(o.dock) < 1e-6 for s in spots for o in s.objects)
+    x, y = spots[1].objects[0].goto
+
+    def crowd(dx: float, dy: float) -> Occupancy:
+        return Occupancy(x + dx - 0.05, y + dy - 0.05, 0.1, np.full((1, 1), 100.0))
+
+    assert space.home_people(crowd(0.0, 0.0), 2.0)[c, b] == 0.0  # on the dock itself: walled off
+    assert space.home_people(crowd(30.0, 30.0), 2.0)[c, b] == 0.0
+    beside = floor.representative_point()
+    near = Occupancy(beside.x - 0.05, beside.y - 0.05, 0.1, np.full((1, 1), 100.0))
+    assert space.home_people(near, 2.0).max() == pytest.approx(1.0)  # one walker, counted once however many robots are near
+
+
+def test_the_bay_share_weighs_the_home_legs() -> None:
+    w = TaskMix(pickup_share=0.0, charges_per_robot=0.0).weights()
+    assert w == pytest.approx({"L_bay": search.BAY_SHARE, "L_charger": 1 - search.BAY_SHARE, "K_bay": search.BAY_SHARE, "K_charger": 1 - search.BAY_SHARE})
+    with pytest.raises(ValueError, match="bay_share"):
+        TaskMix(bay_share=1.2)
 
 
 def test_the_joint_exposure_ranking_returns_distinct_valid_layouts_best_first(space: Search) -> None:

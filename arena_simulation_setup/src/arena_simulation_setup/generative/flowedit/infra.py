@@ -44,7 +44,7 @@ from . import place, site_walls
 from . import suite as SU
 from .links import LINK_APRON_M as LINK_APRON_M  # the apron is the links module's; infra callers read it here
 from .links import link_keep_out
-from .search import HOMES, Placement, Scored
+from .search import HOMES, LOAD_S, ROBOT_SPEED_MPS, UNLOAD_S, Placement, Scored
 
 if TYPE_CHECKING:
     import shapely
@@ -93,21 +93,13 @@ SOC_MAX = 100.0
 #: The fleet mode's charging thresholds (§8: 30 %; charge until 90 %)
 CHARGE_BELOW = 30.0
 CHARGE_UNTIL = 90.0
-#: The fleet mode's defaults for the job mix and the hold times at each end
+#: The fleet mode's default for the job mix (its hold times: `search.LOAD_S`, `search.UNLOAD_S`)
 PICKUP_SHARE = 0.3
-LOAD_S = 15.0
-UNLOAD_S = 10.0
 #: The fleet's planner: Nav2 DWB with the same parameters in every layout (§8). The inter planner replans at 4 Hz and
 #: clears the global costmap when planning fails (arena_robots config/nav2/interplanners): walkers marked there and
 #: left behind can otherwise close a passage for every later goal
 PLANNER = {"driver": "nav2", "local_planner": "dwb", "inter_planner": "navigate_w_replanning_time_clear"}
 FLEET_CONTESTANT = "fleet_dwb"
-#: The jackal's mean driving speed on open floor, for the rate estimate: moving time only (over 0.1 m/s), no walker within
-#: 3 m, from the ground-truth poses (tf_gt, 1 s steps) of the four jackals in three twin recordings on the upstream-synced
-#: stack (1.50 m/s over 288 s). The robots cruise at about 1.65 m/s, the speed Nav2 DWB commands, below the 2.0 m/s
-#: velocity limit of caps/mobile.yaml. An upper bound, since the crowd slows the robots: 1.14 m/s over all moving time,
-#: 0.84 m/s with three or more walkers within 3 m
-SPEED_MPS = 1.5
 #: The share of the fleet's capacity in the wide premise layout the rate asks for (§8: near 75 %)
 UTILISATION = 0.75
 #: The files a layout suite's writer leaves in the suite's bundle: the layouts' manifest (`evaluation infra` reads it
@@ -825,7 +817,7 @@ def fleet_config(rate_per_h: float, *, pickup_share: float = PICKUP_SHARE, load_
     }
 
 
-def fleet_rate(travel_m: float, *, robots: int = len(HOMES), speed_mps: float = SPEED_MPS, load_s: float = LOAD_S, unload_s: float = UNLOAD_S, utilisation: float = UTILISATION) -> float:
+def fleet_rate(travel_m: float, *, robots: int = len(HOMES), speed_mps: float = ROBOT_SPEED_MPS, load_s: float = LOAD_S, unload_s: float = UNLOAD_S, utilisation: float = UTILISATION) -> float:
     """A rate (jobs per hour) at `utilisation` of the fleet's capacity in the wide premise layout (every element at the
     widest section, `search.premise_pair`), whose expected robot travel per job is `travel_m`: a job takes its travel at
     `speed_mps` plus the holds. The same rate runs in every layout (§8); a layout slower than the wide one may build a

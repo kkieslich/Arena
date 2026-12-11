@@ -504,7 +504,11 @@ def test_score_parity_sequential_mode_non_shoreline_pockets_and_zero_gain_filter
 
     sq = MV.joint_movable_search(site, groups, mode="sequential", max_relocations=3, step_m=1.5, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
     jt = MV.joint_movable_search(site, groups, mode="joint", max_relocations=3, max_plans=5, step_m=1.5, top=3, loading=loading_spot, keep_out=keep_out, facts=facts)
-    assert st0[0].scored.score > sq[0].scored.score + 1.0
+    # joint weighs the furniture moves against the stations and gains. Sequential clears the shoreline first, whatever the
+    # stations then do: here the freed floor shortens the robot-only route, so the travel cap leaves out the quiet chargers
+    # and the robots park where the white-cane users walk
+    assert st0[0].scored.score > jt[0].scored.score + 1.0
+    assert sq[0].shoreline_after_s_h < st0[0].shoreline_after_s_h - 1.0
     assert sq[0].scored.score >= jt[0].scored.score - 1e-6
 
     no_south_cane = np.zeros((18, 42), dtype=float)
