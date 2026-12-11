@@ -999,12 +999,18 @@ class Found:
     traces: Mapping[float, Sequence[Sequence[tuple[int, float]]]]
     broken: int
 
+    def change(self, layout: Certified) -> dict[str, float]:
+        """Per group, the seconds an hour its members lose more than with the best stations on the site as it is."""
+        return {g: round(v - self.stations_only.cost[g], 4) for g, v in layout.cost.items()}
+
 
 class Optimizer:
-    """The optimization of `building` (see the module doc)."""
+    """The optimization of `building` (see the module doc); `against` is the reference of another, whose site with other
+    furniture `building` is."""
 
-    def __init__(self, building: Building) -> None:
+    def __init__(self, building: Building, against: Certified | None = None) -> None:
         self.b = building
+        self.against = against
         self.s = building.settings
         self.seen: dict[tuple[tuple[int, ...], Key], Certified | Broken] = {}
         self.home = (0,) * len(building.objects)
