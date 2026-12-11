@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import attrs
 
-from . import clearance, place, walkway
+from . import clearance, furnishing, place, walkway
 from . import generate as gen
 from . import infra as IN
 from .edit import EditType, Site, apply, world_object, write_costmap
@@ -287,6 +287,16 @@ class ClassifiedObject:
     humansim_block: Mapping[str, Any] | None = None
     powered: bool = False
     z_rel: float = 0.0
+    #: The floor people need to use it and where they come to it, in its own frame (`furnishing`)
+    use_local: BaseGeometry | None = None
+    use_at: Point | None = None
+    #: The object by itself, where it is part of a group or stands for one
+    single: ClassifiedObject | None = None
+
+    @property
+    def needs_floor(self) -> bool:
+        """Whether its users need floor beside it."""
+        return self.has_demand or self.use_local is not None
 
     @property
     def has_demand(self) -> bool:
@@ -759,6 +769,10 @@ def classify_site(
             face_str = gen._FACES.get((site.root, model))
             front = annotated_front(face_str)
             front_rad = float(front) if front is not None else (math.pi if hs_block is not None else 0.0)
+            if face_str == "xy" and local_fp is not None:
+                # a face along both axes names no side: people use such a table from a long side
+                fx0, fy0, fx1, fy1 = local_fp.bounds
+                front_rad = 0.0 if fx1 - fx0 <= fy1 - fy0 else math.pi / 2.0
 
             if o.name in station_members or fnmatch.fnmatchcase(o.name, "locker_*") or o.charge_power_w is not None or o.dock is not None:
                 cat, why = MovableCategory.FIXED_ARCHITECTURE, "station_element"
@@ -842,7 +856,7 @@ def classify_site(
                     out.append(attrs.evolve(item, rigid_children=kids))
             else:
                 out.append(item)
-    return out
+    return furnishing.grouped(out)
 
 
 _LEVEL_SHORE_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any, Any, Any, Any]] = {}
@@ -1034,6 +1048,12 @@ def _demand_service_geometry(
 ) -> tuple[Point, shapely.LineString, BaseGeometry, BaseGeometry, bool]:
     """Compute `(use_pt, queue_line, floor_body_zone, tactile_interaction_zone, is_line)` with `90°` wall-folded queue."""
     import shapely
+
+    if obj.use_local is not None and obj.use_at is not None:
+        zone = place._placed(obj.use_local, x, y, yaw)  # type: ignore[arg-type]
+        at = place._placed(shapely.Point(obj.use_at), x, y, yaw)  # type: ignore[arg-type]
+        use_pt = (float(at.x), float(at.y))
+        return use_pt, shapely.LineString([(float(fp.centroid.x), float(fp.centroid.y)), use_pt]), zone, zone, False
 
     facing = yaw + obj.front_angle
     fx, fy = math.cos(facing), math.sin(facing)
@@ -1270,7 +1290,7 @@ def candidate_relocations(
 
         use_pt: Point = (x, y)
         svc_zone: BaseGeometry | None = None
-        if obj.has_demand:
+        if obj.needs_floor:
             use_pt, qline, body_zone, interaction_zone, is_line = _demand_service_geometry(
                 obj,
                 fp,
@@ -1283,7 +1303,7 @@ def candidate_relocations(
                 tactile=local_tactile,
             )
             svc_zone = interaction_zone
-            if not local_floor_clipped.covers(body_zone) or local_walls_clipped.intersects(qline) or place._overlaps(body_zone, obj_obstacle_union) or place._overlaps(body_zone, local_doors_clipped):
+            if not local_floor_clipped.covers(body_zone) or local_walls_clipped.intersects(qline) or place._overlaps(body_zone, local_walls_clipped) or place._overlaps(body_zone, obj_obstacle_union) or place._overlaps(body_zone, local_doors_clipped):
                 problems.append("queue_obstructed" if is_line else "front_obstructed")
             if is_line:
                 if not local_door_spans_clipped.is_empty and float(qline.distance(local_door_spans_clipped)) < gen.DOOR_THROAT_M - 1e-6:
