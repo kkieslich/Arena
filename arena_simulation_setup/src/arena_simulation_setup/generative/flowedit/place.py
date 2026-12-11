@@ -1627,9 +1627,12 @@ def save_layout(site: Site, layout: Layout, name: str | None = None, *, check: b
     prefix = layout_prefix(site)
     if not name.startswith(prefix) or name == prefix:
         raise ValueError(f"a layout copy of {site.key} is named {prefix}<suffix>, not {name!r}: saving replaces any world of that name")
-    edited = apply_layout(site, layout, check=check)
-    fields = {f.name: getattr(edited, f.name) for f in attrs.fields(Site)}
-    return save(_NamedSite(**fields, world_name=name))
+    return save_as(apply_layout(site, layout, check=check), name)
+
+
+def save_as(site: Site, name: str) -> Path:
+    """Save the edited `site` through `edit.save` under the world name `name`, replacing a world of that name."""
+    return save(_NamedSite(**{f.name: getattr(site, f.name) for f in attrs.fields(Site)}, world_name=name))
 
 
 __all__ = [
@@ -1668,6 +1671,7 @@ __all__ = [
     "level_tactile_paths",
     "placed_elements",
     "remove_element",
+    "save_as",
     "model_sources",
     "resolve_models",
     "resolve_element",

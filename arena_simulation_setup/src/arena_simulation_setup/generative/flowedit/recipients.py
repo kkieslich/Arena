@@ -40,12 +40,14 @@ from typing import TYPE_CHECKING, Any
 import attrs
 
 from . import infra as IN
+from . import movable as MV
 from . import place
 from .demand import numbered
 from .search import LOADING, SEARCHED
 
 if TYPE_CHECKING:
     from .edit import Site
+    from .movable import ObjectRelocation
     from .place import Layout, Spot
     from .search import Search
 
@@ -132,14 +134,18 @@ class Recipient:
 
 
 def _placement(record: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (tuple(sorted((str(s["element"]), str(s["spot"])) for s in record["spots"])), tuple(sorted((str(k), tuple(v)) for k, v in record["serves"].items())))
+    return (
+        tuple(sorted((str(s["element"]), str(s["spot"])) for s in record["spots"])),
+        tuple(sorted((str(k), tuple(v)) for k, v in record["serves"].items())),
+        tuple(sorted((str(r["name"]), tuple(r["to_pose"])) for r in record.get("relocations") or ())),
+    )
 
 
 def layout_records(report: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401 - parsed JSON
     """Every layout record (`demand.EntranceSearch.record`) in a search report, by layout id: any mapping with a
     `layout_id`, `spots` and `serves`, wherever it sits (`flowedit infra search --out` keeps them under
-    `reaches[].layouts[]`). A layout reported more than once (two roles, two reaches) must have the same spots and
-    serve the same entrances each time."""
+    `reaches[].layouts[]`). A layout reported more than once (two roles, two reaches) must have the same spots, serve
+    the same entrances and move the same furniture each time."""
     out: dict[str, dict[str, Any]] = {}
 
     def walk(node: Any) -> None:  # noqa: ANN401
@@ -147,7 +153,7 @@ def layout_records(report: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401 - 
             if isinstance(node.get("layout_id"), str) and isinstance(node.get("spots"), list) and isinstance(node.get("serves"), Mapping):
                 known = out.setdefault(node["layout_id"], dict(node))
                 if _placement(known) != _placement(node):
-                    raise ValueError(f"layout {node['layout_id']} is reported twice with other spots or other entrances per locker")
+                    raise ValueError(f"layout {node['layout_id']} is reported twice with other spots, other entrances per locker or other furniture moves")
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -173,7 +179,7 @@ def _locker_number(element: str) -> int | None:
 
 def layout_of(search: Search, record: Mapping[str, Any]) -> Layout:
     """The layout of a record on `search`, the search space the record's search ran on (the same site, site config,
-    crowd scenario and locker rules): each spot is found by its id, which holds the element's and objects' names and
+    crowd scenario and locker rules, the furniture moved as the record moves it: `movable.relocated_search`): each spot is found by its id, which holds the element's and objects' names and
     poses to the mm, the lockers numbered as the record numbers them. ValueError for a spot the search space does not
     have, a loading point other than the search's, or a layout whose id is not the record's."""
     layout_id = record["layout_id"]
@@ -195,7 +201,7 @@ def layout_of(search: Search, record: Mapping[str, Any]) -> Layout:
             raise ValueError(f"layout {layout_id}: the search space has no {name} spot {spot_id} ({at}) among its {len(pool)}: the record comes from another site, site config, crowd scenario, loading point or locker rules")
         chosen.append(found)
     layout = place.Layout.of(chosen)
-    if layout.layout_id != layout_id:
+    if layout.layout_id != record.get("stations_id", layout_id):
         raise ValueError(f"the spots of record {layout_id} give layout {layout.layout_id}")
     return layout
 
@@ -417,9 +423,9 @@ def _world_path(name: str) -> Path:
     return WorldIdentifier(name).resolve_write_sync().path
 
 
-def copy_path(site: Site, layout: Layout) -> Path:
-    """Where `save_layout` saves the copy of `layout`."""
-    return _world_path(place.layout_name(site, layout))
+def copy_path(site: Site, layout: Layout, relocations: Sequence[ObjectRelocation] = ()) -> Path:
+    """Where `save_layout` saves the copy of `layout` with the furniture moves `relocations`."""
+    return _world_path(f"{place.layout_prefix(site)}{MV.joint_id(layout.layout_id, relocations)}")
 
 
 def save_layout(
@@ -428,9 +434,11 @@ def save_layout(
     scenario: Path,
     crowds: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Mapping[str, Any]], str]],
     *,
+    relocations: Sequence[ObjectRelocation] = (),
     check: Callable[[Path, str], str | None] | None = None,
 ) -> Path:
-    """Save the copy of `layout` (`place.save_layout`, assets hardlinked) and write its crowd scenarios `crowds`
+    """Save the copy of `layout` with the site's furniture moved by `relocations` (assets hardlinked; named by the
+    layout's id, with moves by `movable.joint_id`) and write its crowd scenarios `crowds`
     (scenario name -> `recipient_crowd`'s result), each a copy of the site's scenario directory `scenario` (without the
     first study's locker visitors file) with its document and the recipients' agent types written in. Nothing recorded
     is replaced: a copy that exists is kept when it holds this layout as this code places it (its `edits.yaml`), and a
@@ -445,17 +453,18 @@ def save_layout(
     from .edit import EDITS, dump_edits
 
     scenario = Path(scenario)
-    name = place.layout_name(site, layout)
-    path = _world_path(name)
+    layout_id = MV.joint_id(layout.layout_id, relocations)
+    path = copy_path(site, layout, relocations)
+    edited = place.apply_layout(MV.apply_relocations(site, relocations), layout)
     existed = path.exists()
     added: list[Path] = []
     if existed:
-        expected = to_yaml(dump_edits(place.apply_layout(site, layout)))
+        expected = to_yaml(dump_edits(edited))
         if not (path / EDITS).is_file() or (path / EDITS).read_text() != expected:
-            raise ValueError(f"{path} exists and is not the copy of layout {layout.layout_id} this would write: nothing recorded is replaced, move it away first")
+            raise ValueError(f"{path} exists and is not the copy of layout {layout_id} this would write: nothing recorded is replaced, move it away first")
     else:
-        IN._check_links(site, name)
-        path = place.save_layout(site, layout)
+        IN._check_links(site, path.name)
+        path = place.save_as(edited, path.name)
     if not IN.hardlinked(site.root, path):
         raise ValueError(f"{path}: the assets of {site.root} were copied, not hardlinked; save on the site's mount")
     lead = [line for line in itertools.takewhile(lambda line: line.startswith("#") or not line.strip(), (scenario / "scenario.yaml").read_text().splitlines()) if line.startswith("#")]
@@ -478,7 +487,7 @@ def save_layout(
     if wrong:
         for folder in added if existed else [path]:
             shutil.rmtree(folder)
-        raise ValueError(f"layout {layout.layout_id}: its crowd scenario fails the check the runtime runs at an episode's start (human.check), nothing of it is kept: {wrong}")
+        raise ValueError(f"layout {layout_id}: its crowd scenario fails the check the runtime runs at an episode's start (human.check), nothing of it is kept: {wrong}")
     return path
 
 

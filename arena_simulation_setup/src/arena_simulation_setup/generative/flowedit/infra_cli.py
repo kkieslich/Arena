@@ -840,6 +840,7 @@ def _cmd_entrance_runs(args: argparse.Namespace) -> int:
 
     from . import demand as DE
     from . import entrance_fleet as EF
+    from . import movable as MV
     from . import place
     from . import recipients as RC
 
@@ -881,10 +882,12 @@ def _cmd_entrance_runs(args: argparse.Namespace) -> int:
         mix = {group: (agent_type, args.recipient_mix.get(group, 0.0)) for group, agent_type, _ in IN.GROUPS if args.recipient_mix.get(group, 0.0) > 0}
     total = sum(share for _, share in mix.values())
     _log("recipients' walker groups: " + ", ".join(f"{group} {share / total:.4f} ({agent_type})" for group, (agent_type, share) in mix.items()) + (" (--recipient-mix)" if args.recipient_mix else f" (the crowd's mix of {mix_from}; scenario {space.scenario_name})"))
-    layouts, serves, roles = {}, {}, {}
+    layouts, serves, roles, moves = {}, {}, {}, {}
     for role, layout_id in args.layouts:
-        layout = RC.with_charge_power(RC.layout_of(space.search, records[layout_id]), args.charge_power)
-        problems = place.check_layout(space.site, layout)
+        moves[layout_id] = MV.relocations_of(space.site, records[layout_id])
+        search = MV.relocated_search(space.search, moves[layout_id], space.config.exclude if space.config is not None else SE.EXCLUDED_ZONES)
+        layout = RC.with_charge_power(RC.layout_of(search, records[layout_id]), args.charge_power)
+        problems = place.check_layout(search.site, layout)
         if problems:
             raise ValueError(f"layout {layout_id}: " + "; ".join(problems))
         layouts[layout_id], serves[layout_id], roles[layout_id] = layout, RC.serves_of(records[layout_id], layout), role
@@ -903,7 +906,7 @@ def _cmd_entrance_runs(args: argparse.Namespace) -> int:
         + json.dumps({group: sum(r.group == group for v in any_layout.values() for r in v) for group in mix})
     )
     for layout_id, layout in layouts.items():
-        _log(f"{roles[layout_id]:22s} {layout_id}: " + "; ".join(f"{locker} ({next(s.zone for s in layout.spots for o in s.objects if o.name == locker)}) serves {', '.join(es)}" for locker, es in serves[layout_id].items()))
+        _log(f"{roles[layout_id]:22s} {layout_id}: " + "; ".join(f"{locker} ({next(s.zone for s in layout.spots for o in s.objects if o.name == locker)}) serves {', '.join(es)}" for locker, es in serves[layout_id].items()) + "".join(f"; {r.name} moves {r.distance_m:.1f} m" for r in moves[layout_id]))
     names = {seed: f"{space.scenario_name}__{args.tag + '__' if args.tag else ''}fleet_only" if fleet_only else RC.scenario_name(space.scenario_name, seed, args.tag) for seed in seeds}
     out = _out(args, IN.ENTRANCE_SUITE)
     name = SU.name_of(out)
@@ -965,8 +968,8 @@ def _cmd_entrance_runs(args: argparse.Namespace) -> int:
                 "episodes": sum(IN.episodes(doc) for doc in made.values()),
             }
         )
-    worlds = {layout_id: RC.copy_path(space.site, layout) for layout_id, layout in layouts.items()}
-    keep = ("layout_id", "reach_m", "lockers", "travel_m", "floor_loss_m2", "serves", "walk", "walk_by_entrance")
+    worlds = {layout_id: RC.copy_path(space.site, layout, moves[layout_id]) for layout_id, layout in layouts.items()}
+    keep = ("layout_id", "stations_id", "relocations", "reach_m", "lockers", "travel_m", "floor_loss_m2", "serves", "walk", "walk_by_entrance")
     block = {key: value for key, value in fleet_block(next(iter(layouts)), seeds[0]).items() if key not in ("jobs", "lockers", "soc_log")}
     crowd_only = without if "without" in full else []
     record = {
@@ -1052,7 +1055,7 @@ def _cmd_entrance_runs(args: argparse.Namespace) -> int:
         else:
             crowds = {names[seed]: RC.recipient_crowd(scenario, layout, serves[layout_id], who[layout_id][seed], mix, patience_s=args.recipient_patience) for seed in seeds}
         # the targets and agent types are the same at every seed: one scenario is checked; a copy that fails is taken away again
-        saved = RC.save_layout(space.site, layout, space.scenario, crowds, check=check)
+        saved = RC.save_layout(space.site, layout, space.scenario, crowds, relocations=moves[layout_id], check=check)
         assert saved == worlds[layout_id], (saved, worlds[layout_id])
         _log(f"saved {saved} with {len(crowds)} crowd scenarios ({names[seeds[0]]} ...)")
     for path, text in files.items():
