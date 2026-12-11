@@ -17,7 +17,7 @@ from typing import Any
 import attrs
 import yaml
 
-from .plan import HALF, MIN_DOOR_M, Plan
+from .plan import HALF, MIN_DOOR_M, THROAT_M, Plan
 
 RULE = Path(__file__).with_name("rule.md")
 CROWD = Path(__file__).with_name("crowd.yaml")
@@ -208,9 +208,12 @@ def visitor(classes: list[str]) -> str:
 
 
 def place(p: Plan, family: Family, root: Path, rng: random.Random) -> None:
-    """The objects with a need, against walls by FLOWEDIT's own placement and refusals, into `p.demand`."""
+    """The objects with a need, against walls by FLOWEDIT's own placement and refusals, at least `THROAT_M` from every door,
+    into `p.demand`."""
+    import shapely
+
     from ..edit import EditType, apply, open_site
-    from ..generate import Spots, _edit_refusal
+    from ..generate import Spots, _edit_refusal, footprint, resolve_footprints
     from ..prefill import load_classes
 
     table = load_classes()
@@ -218,16 +221,20 @@ def place(p: Plan, family: Family, root: Path, rng: random.Random) -> None:
     level_id = next(iter(site.world.levels))
     rooms = {z["name"]: z for z in p.zones}
     lounges = sorted(n for n in rooms if n.startswith("lounge"))
+    doors = shapely.union_all([shapely.LineString(d["span"]) for d in p.doors])
     corridors = sorted(n for n in rooms if n.startswith(("corridor", "passage")))
     for cls, low, high in family.needs:
         block, dwell = table[cls].block or {}, dict(table[cls].dwell or {})
         model = (MEDICAL if family.name in ("clinic", "hospital", "school") else {}).get(cls, MODEL[cls])
+        resolve_footprints(site, [model])
         spots_here: list[tuple[float, float]] = []
         for k in range(rng.randint(low, high)):
             name = f"{block['type']}_{k + 1}"
             params = {"model": model, "level": level_id, **{key: block[key] for key in ("type", "capacity", "satisfies", "formation")}, "dwell": dwell}
 
             def fits(x: float, y: float, yaw: float, site: Any = site, name: str = name, params: dict[str, Any] = params) -> bool:  # noqa: ANN401
+                if footprint(site.root, params["model"], x, y, yaw).distance(doors) < THROAT_M:
+                    return False
                 try:
                     return _edit_refusal(site, EditType.INSERT, f"obj:{name}", {**params, "x": x, "y": y, "yaw": yaw}, 1)[1] is None
                 except ValueError:

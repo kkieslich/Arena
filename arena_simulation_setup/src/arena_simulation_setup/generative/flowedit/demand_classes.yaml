@@ -46,7 +46,8 @@ classes:
     humansim: {type: gathering_area, capacity: 0, formation: {type: f_formation, anchor: {kind: object, ref: '{name}'}, params: {base_radius: 0.8, radius_per_member: 0.12}}}
   # Dwell of the next five. coffee: 30 s for a repeat cup of a capsule machine (Consumer Reports), 15-30 s for a bean-to-cup
   # machine (vendor figures). printer: no measurement found; 4 pages, the median print job (InfoTrends 2006), at 25 pages/min
-  # and 10 s to the first page. snack: 19 s with a meal card, 27 s with cash at a university canteen till (UMSL case study).
+  # and 10 s to the first page. snack: 19 s with a meal card at a university canteen till (UMSL case study), 20 s per customer
+  # at another's busiest (2.95 customers/min, ABUAD).
   # ticket: 29 s for residents, 54 s for foreigners at Krakow's machines (Sustainability 13(14), 2021). toilet: 60 s men,
   # 90 s women (Ghent University queueing study, 2017).
   coffee:
@@ -63,7 +64,7 @@ classes:
     desc: a snack machine or food counter people queue at for something to eat
     words: [snackmachine, foodcounter]
     humansim: {type: snack_machine, capacity: 1, satisfies: {food: 100.0}, formation: {type: line, params: {base_step: 1.0, front_offset: 1.1}}}
-    dwell: {mean: 23.0, std: 5.0, clip_low: 12.0, clip_high: 40.0}
+    dwell: {mean: 20.0, std: 5.0, clip_low: 10.0, clip_high: 40.0}
   ticket:
     desc: a ticket machine people queue at before they travel
     words: [ticketmachine]
