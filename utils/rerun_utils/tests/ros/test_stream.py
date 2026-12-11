@@ -16,7 +16,7 @@ from sensor_msgs.msg import Image
 from rerun_utils.blueprint import blueprint
 from rerun_utils.renderers.image import image_archetype
 from rerun_utils.renderers.points3d import thinned
-from rerun_utils.stream import TIMELINE, Stream
+from rerun_utils.stream import TIMELINE, Stream, flush_tick
 from rerun_utils.tf_mirror import TransformMemo
 
 
@@ -120,6 +120,13 @@ def test_a_repeated_transform_is_unchanged_until_it_moves_or_changes_parent() ->
 
 def _frame(encoding: str, pixel: tuple[int, ...]) -> Image:
     return Image(height=2, width=2, encoding=encoding, data=bytes(pixel * 4))
+
+
+def test_the_recording_flushes_at_its_own_rate_but_not_above_the_cap() -> None:
+    assert flush_tick(30.0, 4.0) == 0.25
+    assert flush_tick(30.0, 20.0) == 0.05
+    assert flush_tick(2.0, 4.0) == 0.5
+    assert flush_tick(0.0, 4.0) == 0.25
 
 
 def test_an_unmoved_transform_is_resent_once_it_is_due() -> None:

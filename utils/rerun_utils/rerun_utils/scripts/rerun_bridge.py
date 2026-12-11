@@ -28,7 +28,7 @@ from rclpy.serialization import deserialize_message
 from rerun_utils.blueprint import blueprint
 from rerun_utils.entity_paths import display_path
 from rerun_utils.idle import POLL_PERIOD_S, IdleWatch, viewer_count
-from rerun_utils.params import GRPC_PORT, IDLE_TIMEOUT_S, MAX_RATE_HZ, MEMORY_LIMIT, WEB_PORT
+from rerun_utils.params import FLUSH_RATE_HZ, GRPC_PORT, IDLE_TIMEOUT_S, MAX_RATE_HZ, MEMORY_LIMIT, WEB_PORT
 from rerun_utils.renderers import REGISTRY, RendererCtx
 from rerun_utils.scene import Bounds, SceneBounds, moved
 from rerun_utils.stream import RawSubscriber, Stream, recording
@@ -49,6 +49,7 @@ class RerunBridge(ArenaMixinNode):
         self._grpc_port = declare(self, GRPC_PORT)
         self._memory_limit = declare(self, MEMORY_LIMIT)
         self._max_rate_hz = declare(self, MAX_RATE_HZ)
+        self._flush_rate_hz = declare(self, FLUSH_RATE_HZ)
         self._idle_timeout_s = declare(self, IDLE_TIMEOUT_S)
         self._dispatched: list[tuple[DisplayKind, str, str]] = []
 
@@ -126,7 +127,7 @@ class RerunBridge(ArenaMixinNode):
 
         web_port = self._web_port.value
         grpc_port = self._grpc_port.value
-        rec = recording(f"arena_env_{self._env_id}", self._max_rate_hz.value)
+        rec = recording(f"arena_env_{self._env_id}", self._max_rate_hz.value, self._flush_rate_hz.value)
         grpc_uri = rr.serve_grpc(
             grpc_port=grpc_port,
             server_memory_limit=self._memory_limit.value,
