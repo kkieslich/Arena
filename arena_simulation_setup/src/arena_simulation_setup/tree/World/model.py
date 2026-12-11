@@ -60,7 +60,7 @@ DOOR_DEPTH_M = 0.1
 #: A walker passes a door when no wall meets its passage: the strip this far either side of the door's line, from
 #: `DOOR_DEPTH_M` inside one jamb to as far inside the other [m]
 DOOR_PASSAGE_M = 0.15
-#: A door's side lies outside when the point this far off the middle of its span lies in no zone [m]
+#: A door's side lies outside when most of the line this far off its span lies in no zone [m]
 _DOOR_SIDE_M = 0.3
 #: A gap between walls narrower than this lets no walker's body through: HumanSim's smallest body radius, twice [m]
 _BODY_GAP_M = 0.3
@@ -427,7 +427,8 @@ class Level:
         return [piece for wall in _merge(raw) for piece in _cut(wall, door_spans)]
 
     def exterior_doors(self) -> list[Door]:
-        """The doors with one side in no zone of the level: the point `_DOOR_SIDE_M` off the middle of the span."""
+        """The doors with one side in no zone of the level: most of the line `_DOOR_SIDE_M` off the span lies in none. A
+        seam between two zones (the thickness of the wall line they meet at) that ends at a door leaves its side inside."""
         import shapely
 
         zones = [zone.shape() for zone in self.zones if len(zone.polygon) >= 3]
@@ -441,8 +442,9 @@ class Level:
             length = math.hypot(dx, dy)
             if length == 0.0:
                 continue
-            mx, my, nx, ny = (door.start.x + door.end.x) / 2, (door.start.y + door.end.y) / 2, -dy / length * _DOOR_SIDE_M, dx / length * _DOOR_SIDE_M
-            if inside.covers(shapely.Point(mx + nx, my + ny)) != inside.covers(shapely.Point(mx - nx, my - ny)):
+            nx, ny = -dy / length * _DOOR_SIDE_M, dx / length * _DOOR_SIDE_M
+            left, right = (shapely.LineString([(door.start.x + s * nx, door.start.y + s * ny), (door.end.x + s * nx, door.end.y + s * ny)]) for s in (1.0, -1.0))
+            if (left.intersection(inside).length > length / 2) != (right.intersection(inside).length > length / 2):
                 exterior.append(door)
         return exterior
 
