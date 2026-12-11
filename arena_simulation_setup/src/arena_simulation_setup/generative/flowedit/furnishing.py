@@ -22,9 +22,9 @@ may take, whatever pose the object gets:
 
 **Usable seats** (`usable_seats`, `lost_seats`). A layout takes no workplace and no meeting seat away. Every seat of a
 table that someone reaches from an exit today they still reach: past gaps of `ROUTE_M` (ASR A2.3:2022 Table 1 row 8, the
-way to a personal workplace), and a wheelchair user past gaps of `WHEELCHAIR_M` with a circle of `TURN_M` to turn in
-beside the seat, the loose seats there pushed aside (ISO 21542 and DIN 18040-1 ask 0.90 m and 1.50 m). What the site as it is does not give, a layout need
-not give.
+way to a personal workplace), and a wheelchair user past gaps of `WHEELCHAIR_M` (2010 ADA 403.5.1, as `walkway`) with a
+circle of `TURN_M` to turn in beside the seat, the loose seats there pushed aside (ASR V3a.2 annex A1.2: 1.50 x 1.50 m
+at a workplace). What the site as it is does not give, a layout need not give.
 """
 
 from __future__ import annotations
