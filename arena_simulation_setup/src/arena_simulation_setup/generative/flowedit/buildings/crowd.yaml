@@ -1,0 +1,14 @@
+# Crowd settings of the Stage 2 building pool, over the defaults of `flowedit/settings.py`. 30 people in every building and
+# the visitors, 35 at a time as in the Stage 2 pilot. Thirst keeps its default. The other needs come back after about
+# 10 min, which keeps the objects of a need busy about half of the time.
+count: 30
+needs:
+  coffee: &slow
+    initial: {mean: 55.0, std: 15.0, clip_low: 20.0, clip_high: 100.0}
+    decay_rate: {mean: 0.12, std: 0.03, clip_low: 0.04, clip_high: 0.2}
+  print: *slow
+  food: *slow
+  ticket: *slow
+  toilet:
+    initial: {mean: 55.0, std: 15.0, clip_low: 20.0, clip_high: 100.0}
+    decay_rate: {mean: 0.1, std: 0.03, clip_low: 0.03, clip_high: 0.17}
