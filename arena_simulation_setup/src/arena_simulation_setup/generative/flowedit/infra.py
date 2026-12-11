@@ -81,7 +81,7 @@ REFERENCES = ["unhindered_peds"]
 #: pedestrians' skeletons and bodies on /tf, their named and numbered frames, `arena_peds`, their animation states or the
 #: humans' tf topic (its only subscriber in a headless run is the recorder, and `hri_producer` idles without one); they
 #: grow with the crowd: 94 % of a pilot recording at 15-20 people, 93 % of a twin smoke at up to ~210 walkers
-RECORD = {"exclude": ["peds", "animation_states", "tf_humans"], "tf_frames": [[r"_agent_\d+$", -1.0], [r"^env_\d+/[^/]+$", -1.0], [r"^\d+$", -1.0]]}
+RECORD = {"exclude": ["peds", "animation_states", "tf_humans"], "tf_frames": [[r"_agent_\d+$", -1.0], [r"^env_\d+/[^/]+$", -1.0], [r"^(env_\d+/flow_)?\d+(/|$)", -1.0]]}
 #: The study battery: the longest job of either premise layout on the twin (28.6 Wh by the fleet's own energy estimate,
 #: the narrow layout's; the robot-only pick's 25.6 Wh) fits in the 80 % between `CHARGE_UNTIL` and the fleet's 10 %
 #: reserve (28.6 / 0.8 = 35.7 Wh). The chargers' power is `place.CHARGE_POWER_W` (the catalog writes it into the
