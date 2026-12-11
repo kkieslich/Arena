@@ -7,8 +7,8 @@ planner_plugins: ['GridBased']
 planner_plugins_dict:
   GridBased:
     plugin: 'arena_cflow_planner::DirectionalFlowPlanner'
-    flow_map_path: ''
-    flow_key: 'p_hat'
+    flow_map_path: '${flow_map:-}'
+    flow_key: '${flow_key:-p_hat}'
     flow_topic: '${flow_topic:-flow_grid}'
     env_map_frame: '${env_map_frame:-}'
     flow_topic_transient_local: true
