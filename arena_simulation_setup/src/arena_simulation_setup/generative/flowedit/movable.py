@@ -73,11 +73,11 @@ MOVABLE_CATEGORIES = (
 
 
 _FIXED_MOUNTS = frozenset({"ceiling", "wall"})
-_FIXED_KINDS = frozenset({"bed", "cookware", "curtain", "food", "lamp", "mirror", "sanitary", "shelf", "structure", "tableware"})
+_FIXED_KINDS = frozenset({"bed", "cookware", "curtain", "food", "lamp", "mirror", "safety", "sanitary", "shelf", "structure", "tableware"})
 _SIGNAGE_KINDS = frozenset({"sign"})
 _AMENITY_KINDS = frozenset({"bag", "barrier", "bin", "box", "container", "dispenser", "plant"})
 _FURNITURE_KINDS = frozenset({"bench", "cart", "chair", "counter", "desk", "sofa", "stool"})
-_AMBIGUOUS_KINDS = frozenset({"appliance", "cabinet", "decor", "equipment", "safety", "table"})
+_AMBIGUOUS_KINDS = frozenset({"appliance", "cabinet", "decor", "equipment", "table"})
 ASA_OBJECT_KINDS = _FIXED_KINDS | _SIGNAGE_KINDS | _AMENITY_KINDS | _FURNITURE_KINDS | _AMBIGUOUS_KINDS
 _DESK_TOKENS = frozenset({"table", "desk", "workstation", "counter", "receptiondesk"})
 _POWERED_KINDS = frozenset({"dispenser", "appliance"})
@@ -101,6 +101,29 @@ _POWERED_WORDS = frozenset(
 )
 _WALL_BACKED_DEMAND_CLASSES = frozenset({"fountain", "counter", "gathering_area"})
 
+#: Safety equipment stands where the escape plan and its signs say, whatever its kind
+_SAFETY_WORDS = frozenset(
+    {
+        "extinguisher",
+        "fireextinguisher",
+        "hydrant",
+        "firehydrant",
+        "firehose",
+        "fireblanket",
+        "firealarm",
+        "alarm",
+        "callpoint",
+        "sprinkler",
+        "smokedetector",
+        "firstaid",
+        "aed",
+        "defibrillator",
+        "exitsign",
+        "emergencyexit",
+        "emergencylight",
+        "eyewash",
+    }
+)
 _FIXED_WORDS = frozenset(
     {
         "wall",
@@ -120,8 +143,6 @@ _FIXED_WORDS = frozenset(
         "outlet",
         "poweroutlet",
         "socket",
-        "hydrant",
-        "firehydrant",
         "hosecabinet",
         "sink",
         "toilet",
@@ -186,8 +207,6 @@ _EXTRA_AMENITY_WORDS = frozenset(
         "mop",
         "scale",
         "weighingscale",
-        "extinguisher",
-        "fireextinguisher",
         "umbrella",
         "ashtray",
     }
@@ -537,6 +556,8 @@ def classify_by_semantics(
     model_tokens = set(prefill.name_words(model))
     label_tokens = set(tokenize_open_vocab(label))
     primary_tokens = model_tokens | label_tokens
+    if safety := sorted(primary_tokens & _SAFETY_WORDS):
+        return MovableCategory.FIXED_ARCHITECTURE, f"safety:{safety[0]}"
 
     for kind_val in parsed.get("kind", ()):
         if kind_val in _FIXED_KINDS:
@@ -1090,6 +1111,7 @@ class _MovableLevelEnv:
     w_floor: walkway.WalkerFloor | None
     w_walls: BaseGeometry | None
     w_routes: walkway.Routes | None
+    routes: BaseGeometry
 
 
 def _build_movable_level_env(
@@ -1122,7 +1144,7 @@ def _build_movable_level_env(
     else:
         wf, wr = None, None
     w_walls = wf.walls if wf is not None else None
-    return _MovableLevelEnv(base_ctx, base_obs, shore_lines, shore_tree, shore, tactile, tactile_margin, floor_inner_padded, zones_padded, walk, wf, w_walls, wr)
+    return _MovableLevelEnv(base_ctx, base_obs, shore_lines, shore_tree, shore, tactile, tactile_margin, floor_inner_padded, zones_padded, walk, wf, w_walls, wr, place.circulation_routes(site, level_id, facts))
 
 
 @attrs.frozen
@@ -1139,10 +1161,16 @@ class RelocationPlace:
     wall: bool
 
 
+def needs_wall(obj: ClassifiedObject) -> bool:
+    """Whether `obj` may only stand against a wall: what is used from its front alone, its back to a wall (fountains,
+    counters, gathering areas), and what has a power cable, which must not lie across the floor."""
+    return obj.demand_class in _WALL_BACKED_DEMAND_CLASSES or obj.powered
+
+
 def relocation_places(obj: ClassifiedObject, env: _MovableLevelEnv, *, step_m: float = place.STEP_M, max_relocation_m: float | None = None, include_pockets: bool = True) -> list[RelocationPlace]:
     """The places of `obj`'s own room it might go to, whatever stands there: against every wall piece every `step_m`,
     and every `step_m` (at least 1 m) over the open floor off the walls' shoreline, as it is turned and a quarter turn
-    on, for an object that needs no wall (`max_relocation_m`: within that far of where it stands only)."""
+    on, for an object that needs no wall (`needs_wall`; `max_relocation_m`: within that far of where it stands only)."""
     import shapely
 
     if not obj.is_movable or obj.home_zone not in env.base_ctx.shapes or obj.local_footprint is None:
@@ -1162,7 +1190,7 @@ def relocation_places(obj: ClassifiedObject, env: _MovableLevelEnv, *, step_m: f
             ((x, y, yaw, backed),) = place._members(piece, frame, obj.local_footprint, obj.front_angle, first + step * step_m, 1, 0.0)
             if 0.25 <= math.hypot(x - obj.x, y - obj.y) <= far + 1e-6:
                 out.append(RelocationPlace(index, step, x, y, yaw, backed, True))
-    if not include_pockets or obj.demand_class in _WALL_BACKED_DEMAND_CLASSES:
+    if not include_pockets or needs_wall(obj):
         return out
     pocket = env.base_ctx.shapes[obj.home_zone].buffer(-0.25).difference(env.shore.buffer(0.05))
     if max_relocation_m is not None:
@@ -1179,7 +1207,7 @@ def relocation_places(obj: ClassifiedObject, env: _MovableLevelEnv, *, step_m: f
             continue
         for turn in (0.0, math.pi / 2.0):
             if not place._placed(obj.local_footprint, x, y, obj.yaw + turn).intersects(env.shore):
-                out.append(RelocationPlace(-1, k, x, y, obj.yaw + turn, True, False))
+                out.append(RelocationPlace(-1, k, x, y, obj.yaw + turn, False, False))
     return out
 
 
@@ -1201,7 +1229,7 @@ def candidate_relocations(
 ) -> list[MovableCandidateSpot]:
     """The poses `obj` may move to in its own room, each with the rules it breaks (`MovableCandidateSpot.problems`):
     against every wall of the room, and on its open floor off the walls' shoreline for an object that needs no wall
-    (`max_relocation_m`: within that far of where it stands only). With `poses` (x, y, yaw), those instead."""
+    (`needs_wall`; `max_relocation_m`: within that far of where it stands only). With `poses` (x, y, yaw), those instead."""
     import numpy as np
     import shapely
 
@@ -1235,8 +1263,9 @@ def candidate_relocations(
     local_walls_clipped = shapely.clip_by_rect(ctx.walls, rx0, ry0, rx1, ry1) if not ctx.walls.is_empty else shapely.Polygon()
     local_doors_clipped = shapely.clip_by_rect(ctx.doors, rx0, ry0, rx1, ry1) if not ctx.doors.is_empty else shapely.Polygon()
     local_door_spans_clipped = shapely.clip_by_rect(ctx.door_spans, rx0, ry0, rx1, ry1) if not ctx.door_spans.is_empty else shapely.GeometryCollection()
+    local_routes = shapely.clip_by_rect(env.routes, rx0, ry0, rx1, ry1) if not env.routes.is_empty else shapely.Polygon()
     local_lifts_clipped = shapely.clip_by_rect(ctx.lifts, rx0, ry0, rx1, ry1) if not ctx.lifts.is_empty else shapely.GeometryCollection()
-    for lgeom in (local_shore, local_zone_padded, local_floor_clipped, local_floor_inner_padded, local_walls_clipped, local_doors_clipped, local_door_spans_clipped, local_lifts_clipped):
+    for lgeom in (local_shore, local_zone_padded, local_floor_clipped, local_floor_inner_padded, local_walls_clipped, local_doors_clipped, local_door_spans_clipped, local_lifts_clipped, local_routes):
         shapely.prepare(lgeom)
 
     local_tactile: BaseGeometry | None = None
@@ -1279,6 +1308,9 @@ def candidate_relocations(
         problems: list[str] = []
         if require_wall and not backed:
             problems.append("against_wall")
+        # against a wall the clearance rule keeps the route's width past it
+        if not backed and place._overlaps(fp, local_routes):
+            problems.append("circulation_route")
         if not local_zone_padded.covers(fp) or not local_floor_inner_padded.covers(fp):
             problems.append("zone_retention")
         if place._overlaps(fp, local_walls_clipped) or place._overlaps(fp, local_doors_clipped) or place._overlaps(fp, local_lifts_clipped):
@@ -1379,7 +1411,7 @@ def candidate_relocations(
         places = relocation_places(obj, env, step_m=step_m, max_relocation_m=max_relocation_m, include_pockets=include_pockets)
     else:
         walls = ctx.wall_pieces_for(obj.home_zone)
-        wall_backed = obj.demand_class in _WALL_BACKED_DEMAND_CLASSES
+        wall_backed = needs_wall(obj)
         places = [RelocationPlace(-1, k, x, y, yaw, any(gen.backs_onto_wall(w, place._placed(obj.local_footprint, 0.0, 0.0, yaw), x, y) for w in walls), wall_backed) for k, (x, y, yaw) in enumerate(poses)]
     candidates = [_eval_pose(q.piece, q.step, q.x, q.y, q.yaw, q.backed, q.wall) for q in places]
     if not candidates:

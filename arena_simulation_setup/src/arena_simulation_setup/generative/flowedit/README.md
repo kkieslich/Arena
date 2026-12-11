@@ -557,7 +557,7 @@ flowedit infra evaluation --report report.json --layouts travel_optimal=<id>,pra
 
 ### Moving the site's objects too
 
-`flowedit infra layouts --move all` and `flowedit infra search --move all` place the stations and every movable object of the site together ([`optimize.py`](optimize.py)): furniture, bins, dispensers, kiosks, signs ([`movable.py`](movable.py) tells which). An object may go anywhere in its own room its requirements allow; nothing caps how far or how many. The site config's `fixed_objects` (names or patterns) stay where they are, and each of its `object_groups` moves as one.
+`flowedit infra layouts --move all` and `flowedit infra search --move all` place the stations and every movable object of the site together ([`optimize.py`](optimize.py)): furniture, bins, dispensers, kiosks, signs ([`movable.py`](movable.py) tells which; safety equipment never moves). An object may go anywhere in its own room its requirements allow; nothing caps how far or how many. It stays out of the circulation routes ([`circulation.py`](circulation.py): from every door and opening of a room to every other, 1.8 m wide), and what is used from its front or has a cable stays against a wall. The site config's `fixed_objects` (names or patterns) stay where they are, and each of its `object_groups` moves as one.
 
 - **Cost** per walker group, in seconds a member loses per hour on the site: the stations' (as without `--move`), the group's own trips between the entrances taking longer than in the empty building ([`trips.py`](trips.py)), the detour to the nearest fountain, counter or seat (`--stops-per-h`, the one weight no source fixes), and for long-cane users what stands in the way along walls and tactile paths. The search minimises the worst-off group's cost, then the next group's, the drive time and the number of moved objects.
 - **Robots** may drive at most each margin times as long per job as in the reference: the quickest station layout on the site as it is, one number for the whole search. The drive time is the distance at the jackal's measured speed, slower where walkers are about ([`stations.py`](stations.py)).
@@ -662,6 +662,7 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `place.py` | INFRA elements, their candidate spots and §3 verdicts, layouts |
 | `furnishing.py` | furniture that moves as one (a desk and its chairs, a meeting table), the floor its users need, and the seats a layout may not take away |
 | `movable.py` | which objects of a site move, where each may stand, how far it stands in a long-cane user's way, saving a layout that moves them |
+| `circulation.py` | the circulation routes of a building, from its rooms, walls and doors |
 | `optimize.py` | the layout search over every movable object and the stations (`flowedit infra layouts`, `search` with `--move all`) |
 | `stations.py` | the stations' side of that search, over `search.py` and `demand.py` |
 | `trips.py`, `route_kernels.py` | what a layout costs a walker group on its own trips; its compiled shortest walks |

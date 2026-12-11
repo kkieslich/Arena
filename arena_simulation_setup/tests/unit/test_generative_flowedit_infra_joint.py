@@ -250,7 +250,7 @@ def test_rigid_support_parent_co_relocation_and_clinical_office_vocab(local_root
     assert MV.classify_by_semantics("Hospital/Biohazard_Container")[0] is MV.MovableCategory.MOVABLE_AMENITY
     assert MV.classify_by_semantics("Hospital/SM_MopSet_01a")[0] is MV.MovableCategory.MOVABLE_AMENITY
     assert MV.classify_by_semantics("Hospital/SM_Scale_01a")[0] is MV.MovableCategory.MOVABLE_AMENITY
-    assert MV.classify_by_semantics("Office/SM_Extinguisher")[0] is MV.MovableCategory.MOVABLE_AMENITY
+    assert MV.classify_by_semantics("Office/SM_Extinguisher")[0] is MV.MovableCategory.FIXED_ARCHITECTURE
     assert MV.classify_by_semantics("Hospital/Exam_Table")[0] is MV.MovableCategory.FIXED_ARCHITECTURE
 
     for mname, ann in (

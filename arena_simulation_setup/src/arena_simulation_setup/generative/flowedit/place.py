@@ -450,6 +450,7 @@ _WALKS: dict[tuple[Any, ...], Any] = {}
 _BARE_GRIDS: dict[tuple[Any, ...], tuple[np.ndarray, Any]] = {}
 _STATIC_GEOMS: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 _BARE_OBSTACLES: dict[tuple[Any, ...], Obstacles] = {}
+_CIRCULATION: dict[tuple[Any, ...], BaseGeometry] = {}
 _FLOORS: dict[tuple[Any, ...], WalkerFloor] = {}
 _ROUTES: dict[tuple[Any, ...], Routes] = {}
 #: The site's obstacles the clearance rule measures against, by site and level (`clearance_obstacles`)
@@ -478,6 +479,7 @@ def clear_cache() -> None:
     _BARE_GRIDS.clear()
     _STATIC_GEOMS.clear()
     _BARE_OBSTACLES.clear()
+    _CIRCULATION.clear()
     _FLOORS.clear()
     _ROUTES.clear()
     _OBSTACLES.clear()
@@ -512,7 +514,7 @@ def _wall_key(site: Site, level_id: str) -> tuple[str, str, str, str]:
     _WALL_KEYS.move_to_end(key)
     while len(_WALL_KEYS) > WALL_CACHE_SIZE:
         old, _ = _WALL_KEYS.popitem(last=False)
-        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES):
+        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES, _CIRCULATION):
             for stale in [k for k in cache if k[: len(old)] == old]:
                 del cache[stale]
     return key
@@ -526,7 +528,7 @@ def _bare_level_grid(root: Path, base_name: str, level_id: str, level: Level) ->
     _WALL_KEYS.move_to_end(wkey)
     while len(_WALL_KEYS) > WALL_CACHE_SIZE:
         old, _ = _WALL_KEYS.popitem(last=False)
-        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES):
+        for cache in (_CUT_OFF, _BASES, _WALKS, _BARE_GRIDS, _STATIC_GEOMS, _BARE_OBSTACLES, _CIRCULATION):
             for stale in [k for k in cache if k[: len(old)] == old]:
                 del cache[stale]
     if wkey not in _BARE_GRIDS:
@@ -824,6 +826,22 @@ def walking_paths(site: Site, level_id: str, radius: float | None = None, neighb
     if key not in _WALKS:
         _WALKS[key] = RobotPaths.from_base(_navr_base(site, level_id, radius), radius, WALK_RESOLUTION_M, int(neighbourhood))
     return _WALKS[key]
+
+
+def circulation_routes(site: Site, level_id: str, facts: SiteFacts | None = None) -> BaseGeometry:
+    """The floor of a level's circulation routes (`circulation.routes`, with the entrances of `facts`): nothing that can
+    stand elsewhere stands in them. Cached per wall-and-door geometry."""
+    import shapely
+
+    from . import circulation
+
+    entrances = tuple(e.anchor for e in facts.entrances if e.level in (None, level_id)) if facts is not None else ()
+    key = (*_wall_key(site, level_id), entrances)
+    if key not in _CIRCULATION:
+        floor = circulation.routes(site.world.levels[level_id], entrances)
+        shapely.prepare(floor)
+        _CIRCULATION[key] = floor
+    return _CIRCULATION[key]
 
 
 def _layout_objects(site: Site) -> frozenset[str]:

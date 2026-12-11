@@ -203,7 +203,7 @@ def test_the_search_moves_objects_for_lockers_at_the_entrances_and_its_record_be
     def stations(sp: search.Search, groups: Any, screened: bool) -> ST.EntranceLockers:
         return ST.EntranceLockers(DE.EntranceSearch(sp, ENTRANCES, reach_max_m=25.0, demand=DE.Demand(rate_per_h=3.0), groups=groups, bands=(2.0, ST.NEAR_M), screen=screened, screen_pairs=screened), 25.0, cost)
 
-    building = OP.Building(space, stations, group_occupancies(), scenario=_scenario(corridor), settings=OP.Settings(jobs=1, restarts=1, steps=40, margins=(1.5,), curve=(0, 1), shortlist=2, rounds=1))
+    building = OP.Building(space, stations, group_occupancies(), scenario=_scenario(corridor), settings=OP.Settings(jobs=1, restarts=1, steps=200, margins=(1.5,), curve=(0, 1), shortlist=2, rounds=1))
     pick = OP.Optimizer(building).run().picks[1.5]
     assert pick.relocations
     record = json.loads(json.dumps(pick.record()))
