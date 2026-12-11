@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 SAME_TRANSFORM_TOLERANCE = 1e-5
 ROOT_SETTLE_S = 0.3
+#: How often a live bridge re-sends an unmoved transform: the server drops old data, and a viewer that joins later
+#: cannot place a parked robot without it.
+REFRESH_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -73,16 +76,22 @@ class TFTree:
 
 
 class TransformMemo:
-    """The last transform logged into each frame, to tell a moved one from a repeat."""
+    """The last transform logged into each frame, to tell a moved one from a repeat; a repeat counts as moved once
+    `refresh_s` have passed since it was logged (0 = never)."""
 
-    def __init__(self) -> None:
+    def __init__(self, refresh_s: float = 0.0, clock: Callable[[], float] = time.monotonic) -> None:
         self._last: dict[str, tuple[str, tuple[float, ...]]] = {}
+        self._logged_at: dict[str, float] = {}
+        self._refresh_s = refresh_s
+        self._clock = clock
 
     def changed(self, child: str, parent: str, values: tuple[float, ...]) -> bool:
-        last = self._last.get(child)
-        if last is not None and last[0] == parent and max(abs(a - b) for a, b in zip(last[1], values, strict=True)) < SAME_TRANSFORM_TOLERANCE:
+        last, now = self._last.get(child), self._clock()
+        due = self._refresh_s > 0 and now - self._logged_at.get(child, now) >= self._refresh_s
+        if not due and last is not None and last[0] == parent and max(abs(a - b) for a, b in zip(last[1], values, strict=True)) < SAME_TRANSFORM_TOLERANCE:
             return False
         self._last[child] = (parent, values)
+        self._logged_at[child] = now
         return True
 
     def last(self, child: str) -> tuple[str, tuple[float, ...]] | None:
@@ -128,6 +137,7 @@ class TFMirror:
         subscribe: bool = True,
         clock: Callable[[], float] = time.monotonic,
         root_settle_s: float = ROOT_SETTLE_S,
+        refresh_s: float = 0.0,
     ) -> None:
         self._node = node
         self._stream = stream
@@ -136,7 +146,7 @@ class TFMirror:
         self._clock = clock
         self._root_settle_s = root_settle_s
         self._tree = TFTree()
-        self._memo = TransformMemo()
+        self._memo = TransformMemo(refresh_s, clock)
         self._root_since: dict[str, float] = {}
         self._tied_roots: set[str] = set()
         self._lock = threading.RLock()

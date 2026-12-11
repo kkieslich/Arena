@@ -11,11 +11,11 @@ from visualization_msgs.msg import Marker
 
 Color = tuple[int, int, int, int]
 MIN_RADIUS = 0.005
-#: World geometry (an env's latched walls and outlines) is drawn as lines of a fixed width on screen, opaque and no
-#: darker than `WORLD_MIN_LUMINANCE`: rviz-style metric widths (a 5 cm wall line) and translucent dark colours vanish on
-#: the viewer's dark background as soon as the whole site is in view.
+#: World geometry (an env's latched walls and outlines) is drawn as lines of a fixed width on screen, opaque and of a
+#: middle luminance: metric widths (a 5 cm wall line) and translucent dark colours vanish once the whole site is in view,
+#: and the viewer follows the system theme, so the colour must read on a near-black and on a pale background alike.
 WORLD_LINE_RADIUS = rr.Radius.ui_points(1.5)
-WORLD_MIN_LUMINANCE = 0.55
+WORLD_LUMINANCE = (0.16, 0.26)
 
 
 def _marker_color(m: Marker) -> Color:
@@ -29,12 +29,22 @@ def _point_colors(m: Marker, n: int) -> list[Color]:
     return [_marker_color(m)] * n
 
 
+def luminance(color: tuple[int, ...]) -> float:
+    """WCAG relative luminance of an sRGB color, 0 (black) to 1 (white)."""
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (v / 255.0 for v in color[:3])]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
 def legible(color: tuple[int, ...]) -> Color:
-    """`color` opaque and mixed toward white until its relative luminance reaches `WORLD_MIN_LUMINANCE`."""
-    r, g, b = (float(c) for c in color[:3])
-    luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-    t = max(0.0, (WORLD_MIN_LUMINANCE - luminance) / (1.0 - luminance)) if luminance < 1.0 else 0.0
-    return (round(r + (255 - r) * t), round(g + (255 - g) * t), round(b + (255 - b) * t), 255)
+    """`color` opaque, mixed toward white or black just far enough to bring its luminance into `WORLD_LUMINANCE`."""
+    low, high = WORLD_LUMINANCE
+    r, g, b = color[:3]
+    target = 255 if luminance(color) < low else 0
+    for step in range(101):
+        mixed = (round(r + (target - r) * step / 100), round(g + (target - g) * step / 100), round(b + (target - b) * step / 100))
+        if low <= luminance(mixed) <= high:
+            return (*mixed, 255)
+    return (r, g, b, 255)
 
 
 def world_lines(strips: list, colors: list[tuple[int, ...]]) -> rr.LineStrips3D:

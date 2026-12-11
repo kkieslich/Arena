@@ -27,7 +27,7 @@ ros2 launch rerun_utils rerun_bridge.launch.py ns:=/env_0 \
 | `ns` | required | Env namespace, e.g. `/env_0`. |
 | `web_port` | `9090` | Port of the rerun web viewer. |
 | `grpc_port` | `9876` | Port of the rerun gRPC server. |
-| `memory_limit` | `128MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it. |
+| `memory_limit` | `32MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it. |
 | `max_rate_hz` | `30.0` | Most updates a second logged per topic and per tf frame, `0` = uncapped. |
 | `idle_timeout_s` | `0.0` | Exit after this many seconds without a viewer on the gRPC port (counted from the start too), `0` = run until stopped. On-demand views (`viz_rerun_start`, the cockpit's Watch Live) pass `60`. |
 
@@ -64,7 +64,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 `rerun_utils/stream.py` decides how everything reaches the viewer:
 
-- The recording flushes its batches once per `max_rate_hz` period (33 ms by default and when uncapped).
+- The recording flushes its batches once per `max_rate_hz` period, but at most 4 times a second (`MIN_FLUSH_TICK_S`): every flush makes one message per entity that logged, and the web viewer takes messages in for only 10 ms per drawn frame, so a slow browser falls behind on their number.
 - Streams are logged on the `sim_time` timeline from their header stamps (the node's sim clock for unstamped ones).
 - One-time data is logged static: `tf_static`, the ties of tf roots, the map (costmaps stay temporal), latched marker
   arrays and the IMU series names. When the buffer is full the server drops the oldest temporal data first, so a
@@ -74,7 +74,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
   message that waits is converted only when it is logged, and the live bridge subscribes to `Stream.subscriber`
   topics serialized, so a dropped message is never decoded either. A subscriber may cap its key lower than the stream
   (the pedestrian roster: 10 Hz).
-- A dynamic transform that moved less than 1e-5 from the last one logged into its frame is skipped.
+- A dynamic transform that moved less than 1e-5 from the last one logged into its frame is skipped, but re-sent every 2 s, so a parked robot's frame outlives the server's dropped history.
 - 8-bit color and mono images are sent as JPEG (quality 80), `16UC1` and `32FC1` depth as 16-bit PNG in millimeters,
   other images raw.
 - Point clouds keep their finite points, every k-th of them when there are more than 20000.
@@ -83,7 +83,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 The package registers the `viz` MCP domain (`rerun_utils/mcp.py`, entry point `arena_mcp.domains`), which runs the same launch file for an env without a terminal:
 
-- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="128MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`. The bridge ends itself 60 s after its last viewer left (`views.IDLE_TIMEOUT_S`, or 60 s after the start when no viewer came), so closing the browser tab or losing the tunnel stops it.
+- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="32MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`. The bridge ends itself 60 s after its last viewer left (`views.IDLE_TIMEOUT_S`, or 60 s after the start when no viewer came), so closing the browser tab or losing the tunnel stops it.
 - `viz_rerun_stop(env_id=None)` sends SIGINT to the group, then SIGTERM and SIGKILL after the reaper grace windows: `{env_id, stopped}`.
 - `viz_rerun_list()` returns `{views: [{env_id, ns, pid, web_port, grpc_port, url, alive}]}`.
 
@@ -129,7 +129,7 @@ renderer.
 | `TRAJECTORY` | warn-and-skip (MoveIt-only) |
 | `PLANNING_SCENE` | warn-and-skip (MoveIt-only) |
 | `INTERACTIVE_MARKERS` | nothing logged (rviz-only drag handles) |
-| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, lightened to stay readable on the dark background (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
+| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, of a middle luminance that reads on the viewer's dark and light themes (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
 
 Marker fidelity against rviz. Arrow shafts follow `scale` (two-point arrows: `scale.x`; pose arrows: `scale.y`); the
 arrow head size is fixed by rerun. Not drawn: mesh resources (`MESH_RESOURCE`, `mesh_use_embedded_materials`), per-point
@@ -163,7 +163,9 @@ The renderer reads styling from `StyleSpec.from_json(d.style_json)`:
 recorded `episode_NNN/` directory (or direct `.mcap` file) into a cached `.rrd` beside the recording without starting a
 ROS 2 node, advancing the `Stream` rate limiter on simulated episode time and writing a `.rrd.meta.json` sidecar for
 fast cache hits. A recording holds no walls: they, and with them the 3D view's framing, come from the episode's
-`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds.
+`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds. The crowd is drawn from
+`agent_states` and `agent_meta`, from `arena_peds` only when they were not recorded: those decode ~100 times slower. It
+then stands on the ground on stairs too, and where the engine has it, not on its seat.
 
 ```bash
 mcap_to_rrd /path/to/episodes/episode_000
