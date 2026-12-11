@@ -20,7 +20,7 @@ from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
 from mcap.writer import Writer
 from nav_msgs.msg import OccupancyGrid, Path as NavPath
-from rclpy.serialization import serialize_message
+from rclpy.serialization import deserialize_message, serialize_message
 from rerun.chunk import RrdReader
 from sensor_msgs.msg import LaserScan
 from tf2_msgs.msg import TFMessage
@@ -51,7 +51,7 @@ def _tf_stamped(parent: str, child: str, x: float, y: float, yaw: float, t_s: fl
     return t
 
 
-def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False, with_map: bool = True) -> Path:
+def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False, use_arena_peds: bool = True, with_map: bool = True) -> Path:
     ep_dir.mkdir(parents=True, exist_ok=True)
     mcap_path = ep_dir / f"{ep_dir.name}.mcap"
     with mcap_path.open("wb") as fh:
@@ -111,12 +111,7 @@ def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False, wi
         emit("/state/robots", "arena_runtime_msgs/msg/RobotFleet", fleet, 1.0)
 
         if use_agent_states:
-            meta = AgentMeta()
-            meta.header.frame_id = "map"
-            meta.header.stamp = _stamp(1.0)
-            meta.agent_id = [7]
-            meta.name = ["alice"]
-            meta.agent_type = ["adult"]
+            meta = AgentMeta(agent_id=[7], name=[""], agent_type=["elderly"], source_name=["gate"])
             emit("/agent_meta", "arena_humansim_msgs/msg/AgentMeta", meta, 1.0)
 
         goal = PoseStamped()
@@ -223,7 +218,7 @@ def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False, wi
                 af.kind = [0]
                 af.animation_state = [1]
                 emit("/agent_states", "arena_humansim_msgs/msg/AgentFrame", af, t_s)
-            else:
+            if use_arena_peds:
                 ped = Pedestrian()
                 ped.id = 7
                 ped.name = "alice"
@@ -330,11 +325,23 @@ def test_the_world_the_run_archived_gives_the_replay_its_walls_and_framing(tmp_p
 
 def test_agent_states_fallback_renders_pedestrians_when_arena_peds_excluded(tmp_path: Path) -> None:
     ep_dir = tmp_path / "episode_002"
-    _write_synthetic_episode(ep_dir, use_agent_states=True)
+    _write_synthetic_episode(ep_dir, use_agent_states=True, use_arena_peds=False)
     rrd_path = ensure_episode_rrd(ep_dir, max_rate_hz=20.0)
     _, temporal_rows = _read_entity_summary(rrd_path)
     assert temporal_rows.get("/env_0/pedestrians/bodies", 0) >= 8
     assert temporal_rows.get("/env_0/pedestrians/headings", 0) >= 8
+
+
+def test_a_crowd_recorded_twice_is_drawn_from_agent_states_only(tmp_path: Path) -> None:
+    ep_dir = tmp_path / "episode_010"
+    _write_synthetic_episode(ep_dir, use_agent_states=True, use_arena_peds=True)
+    labels: set[str] = set()
+    for chunk in RrdReader(ensure_episode_rrd(ep_dir)).stream():
+        batch = chunk.to_record_batch()
+        if chunk.entity_path == "/env_0/pedestrians/bodies" and "Capsules3D:labels" in batch.schema.names:
+            labels |= {label for row in batch.column("Capsules3D:labels").to_pylist() for label in row or ()}
+    # alice is who arena_peds calls her; the engine left a flow's walker unnamed
+    assert "flow_7 (elderly)" in labels and not any("alice" in label for label in labels)
 
 
 def test_cache_hit_speed_and_invalidation_on_mtime_change(tmp_path: Path) -> None:
@@ -495,8 +502,8 @@ def test_recorded_tf_is_handled_once_per_message(tmp_path: Path) -> None:
     from mcap.records import Channel, Schema
 
     schema = Schema(id=1, name="tf2_msgs/msg/TFMessage", encoding="ros2msg", data=b"")
-    assert session.bind_channel(Channel(id=1, schema_id=1, topic="tf", message_encoding="cdr", metadata={}), schema, has_arena_peds=False)
-    assert session.bind_channel(Channel(id=2, schema_id=1, topic="tf_static", message_encoding="cdr", metadata={}), schema, has_arena_peds=False)
+    assert session.bind_channel(Channel(id=1, schema_id=1, topic="tf", message_encoding="cdr", metadata={}), schema, has_agent_states=False)
+    assert session.bind_channel(Channel(id=2, schema_id=1, topic="tf_static", message_encoding="cdr", metadata={}), schema, has_agent_states=False)
     assert {topic: len(cbs) for topic, cbs in node._subs.items()} == {"/tf": 1, "/tf_static": 1}
 
 
@@ -522,3 +529,37 @@ def test_cli_progress_lines_precede_the_rrd_path(tmp_path: Path, capsys: pytest.
     *progress, path = [line for line in " ".join(lines).replace("progress ", "progress=").split()]
     assert path == str(ep_dir / "episode_009.rrd")
     assert progress and all(item.startswith("progress=") for item in progress)
+
+
+def test_a_crowds_tf_is_decoded_only_when_something_is_drawn_in_it(tmp_path: Path) -> None:
+    import rerun as rr
+
+    import rerun_utils.mcap_replay as replay
+    from rerun_utils.stream import Stream
+
+    clock = replay._SimClock()
+    rec = rr.RecordingStream("test_crowd_tf", make_default=False)
+    rec.save(str(tmp_path / "x.rrd"))
+    session = replay._ReplaySession(tmp_path / "x.mcap", rec, Stream(rec, 0.0, sim_now=lambda: 1.0), replay.ReplayNode(clock), 0)
+    tf = replay._TFSubscriber(session)
+    decoded: list[float] = []
+
+    def offer(t_s: float, x: float) -> None:
+        def decode(raw: bytes) -> TFMessage:
+            decoded.append(t_s)
+            return deserialize_message(raw, TFMessage)
+
+        clock.advance(int(t_s * NS))
+        tf.offer_raw(decode, serialize_message(TFMessage(transforms=[_tf_stamped("map", f"env_0/flow_{k}/base_link", x, float(k), 0.0, t_s) for k in range(40)])))
+
+    for t_s in (1.0, 1.1, 1.5, 2.0, 2.1):
+        offer(t_s, t_s)
+    assert decoded == [1.0, 2.0]  # one a second, so every frame of the crowd is known
+    session.note_frame("map")  # what the crowd's frames hang in is no frame of theirs
+    offer(2.2, 2.2)
+    assert decoded == [1.0, 2.0]
+    session.note_frame("env_0/flow_7/base_link")
+    assert list(session.tf_mirror.to_root("env_0/flow_7/base_link")[1]) == [2.0, 7.0, 0.0]
+    offer(2.3, 2.3)
+    assert decoded == [1.0, 2.0, 2.3]
+    assert list(session.tf_mirror.to_root("env_0/flow_7/base_link")[1]) == [2.3, 7.0, 0.0]
