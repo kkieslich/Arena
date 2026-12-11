@@ -157,6 +157,15 @@ def test_a_partition_and_a_dry_run(split: tuple[Path, dict[str, Any]], worlds: P
     assert not (worlds / held / "scenarios" / printed["stages"][-1]["config"]["scenario"]["file"]).exists()
 
 
+def test_no_references_leaves_out_the_base_worlds_added_for_pairing(split: tuple[Path, dict[str, Any]], worlds: Path, tmp_path: Path) -> None:
+    path, doc = split
+    held = doc["partitions"]["held_out_edits"][0]
+    paired = _suite(path, worlds, tmp_path / "paired.yaml", "--partition", "held_out_edits")
+    alone = _suite(path, worlds, tmp_path / "alone.yaml", "--partition", "held_out_edits", "--no-references")
+    assert [s["map"] for s in paired["stages"]] == ["hospital_1", held]
+    assert alone["stages"] == [s for s in paired["stages"] if s["map"] == held]
+
+
 def test_a_built_suite_has_one_stage_per_job_and_a_dry_build_writes_no_scenario(split: tuple[Path, dict[str, Any]], worlds: Path) -> None:
     _, doc = split
     lines: list[str] = []
