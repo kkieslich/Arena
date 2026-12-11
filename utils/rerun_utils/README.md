@@ -52,7 +52,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 7. Each renderer creates a ROS subscription on the bridge node; callbacks
    log through the bridge's `Stream`.
 8. Send the layout: the 3D scene on `/`, and beside it a 2D view per IMAGE display and a plot of the last 10 s per IMU
-   display. Panels start collapsed.
+   display, in a narrow column when there are only plots. Panels start collapsed.
    Once the env's world geometry is in (the env-level latched marker arrays such as the walls and objects, and the
    map), resolved into the root through the mirrored tf and unchanged for a second, the layout is sent again with the
    3D view's eye on that box (`scene.py`), so a robot parked outside the world (a stationary robot at (1000, 1000))
@@ -130,7 +130,7 @@ renderer.
 | `TRAJECTORY` | warn-and-skip (MoveIt-only) |
 | `PLANNING_SCENE` | warn-and-skip (MoveIt-only) |
 | `INTERACTIVE_MARKERS` | nothing logged (rviz-only drag handles) |
-| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, of a middle luminance that reads on the viewer's dark and light themes (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
+| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, of a middle luminance that reads on the viewer's dark and light themes (`marker_geometry.world_lines`, which the replay's wall layer uses too), its names are dots that show the name on hover (`marker_geometry.world_names`), and it bounds the world the 3D view frames |
 
 Marker fidelity against rviz. Arrow shafts follow `scale` (two-point arrows: `scale.x`; pose arrows: `scale.y`); the
 arrow head size is fixed by rerun. Not drawn: mesh resources (`MESH_RESOURCE`, `mesh_use_embedded_materials`), per-point

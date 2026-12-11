@@ -173,6 +173,8 @@ def test_the_layout_adds_side_views_only_for_cameras_and_series() -> None:
     assert type(root).__name__ == "Horizontal"
     side = root.contents[1]
     assert [type(view).__name__ for view in side.contents] == ["Spatial2DView", "TimeSeriesView"]
+    assert list(root.column_shares) == [3, 2]
+    assert list(blueprint(displays[2:]).root_container.column_shares) == [4, 1], "plots alone take a narrow column"
     assert [type(view).__name__ for view in blueprint(displays[:1]).root_container.contents] == ["Spatial3DView"]
 
 
