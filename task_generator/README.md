@@ -24,6 +24,22 @@ launch files and the `episode` MCP domain, see the
 - [Modules](task_generator/tasks/modules/README.md): `TM_Module` lifecycle
   hooks, shipped modules.
 
+## A crowd alone
+
+`python3 -m task_generator.crowd_run requests.json --out DIR --jobs N` runs the
+crowds of worlds without robots, a launch or a ROS graph: one process and one
+thread per run, a run the same whatever runs beside it. A request is
+`{world, scenario, seed}` with optional `parked` (docked objects robots stand
+at, whose floor the crowd keeps off as under `task.fleet.keep_crowd_off`),
+`warmup_s`, `seconds` and `engine` (arena_humansim parameters). Its answer,
+`DIR/<request id>.npz`, is a
+[`CrowdRun`](../arena_simulation_setup/src/arena_simulation_setup/generative/flowedit/crowd_runs.py).
+
+[`crowd_host.py`](task_generator/crowd_host.py) holds the env: the world
+manager, environment manager, scenario mode and HumanSim adapter of an episode,
+with the engine in the same process. Scenarios with people of their own, a
+timeline or elevators need an episode and are refused.
+
 ## Internals
 
 ### The `Modes` registry
