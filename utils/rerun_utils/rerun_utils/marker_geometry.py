@@ -11,6 +11,11 @@ from visualization_msgs.msg import Marker
 
 Color = tuple[int, int, int, int]
 MIN_RADIUS = 0.005
+#: World geometry (an env's latched walls and outlines) is drawn as lines of a fixed width on screen, opaque and no
+#: darker than `WORLD_MIN_LUMINANCE`: rviz-style metric widths (a 5 cm wall line) and translucent dark colours vanish on
+#: the viewer's dark background as soon as the whole site is in view.
+WORLD_LINE_RADIUS = rr.Radius.ui_points(1.5)
+WORLD_MIN_LUMINANCE = 0.55
 
 
 def _marker_color(m: Marker) -> Color:
@@ -22,6 +27,20 @@ def _point_colors(m: Marker, n: int) -> list[Color]:
     if len(m.colors) == n:
         return [(int(c.r * 255), int(c.g * 255), int(c.b * 255), int(c.a * 255)) for c in m.colors]
     return [_marker_color(m)] * n
+
+
+def legible(color: tuple[int, ...]) -> Color:
+    """`color` opaque and mixed toward white until its relative luminance reaches `WORLD_MIN_LUMINANCE`."""
+    r, g, b = (float(c) for c in color[:3])
+    luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    t = max(0.0, (WORLD_MIN_LUMINANCE - luminance) / (1.0 - luminance)) if luminance < 1.0 else 0.0
+    return (round(r + (255 - r) * t), round(g + (255 - g) * t), round(b + (255 - b) * t), 255)
+
+
+def world_lines(strips: list, colors: list[tuple[int, ...]]) -> rr.LineStrips3D:
+    """World geometry as line strips: `WORLD_LINE_RADIUS` wide on screen in `legible` colours (the live markers and the
+    replay's own wall layer)."""
+    return rr.LineStrips3D(strips, colors=[legible(c) for c in colors], radii=WORLD_LINE_RADIUS)
 
 
 def _rotation(m: Marker) -> np.ndarray:
@@ -187,8 +206,9 @@ class MarkerGeometry:
             self.texts.labels.append(m.text)
             self.texts.colors.append(_marker_color(m))
 
-    def archetypes(self) -> dict[str, rr.AsComponents]:
-        """One archetype per non-empty kind, keyed by the entity part it is logged under."""
+    def archetypes(self, world: bool = False) -> dict[str, rr.AsComponents]:
+        """One archetype per non-empty kind, keyed by the entity part it is logged under; `world` geometry draws its
+        lines with `world_lines`."""
         out: dict[str, rr.AsComponents] = {}
         if self.boxes.centers:
             b = self.boxes
@@ -202,7 +222,8 @@ class MarkerGeometry:
         if self.arrows.origins:
             out["arrows"] = rr.Arrows3D(origins=self.arrows.origins, vectors=self.arrows.vectors, colors=self.arrows.colors, radii=self.arrows.radii)
         if self.strips.strips:
-            out["lines"] = rr.LineStrips3D(self.strips.strips, colors=self.strips.colors, radii=self.strips.radii)
+            strips = self.strips
+            out["lines"] = world_lines(strips.strips, strips.colors) if world else rr.LineStrips3D(strips.strips, colors=strips.colors, radii=strips.radii)
         if self.points.positions:
             out["points"] = rr.Points3D(self.points.positions, colors=self.points.colors, radii=self.points.radii)
         if self.triangles.vertex_positions:

@@ -27,7 +27,7 @@ ros2 launch rerun_utils rerun_bridge.launch.py ns:=/env_0 \
 | `ns` | required | Env namespace, e.g. `/env_0`. |
 | `web_port` | `9090` | Port of the rerun web viewer. |
 | `grpc_port` | `9876` | Port of the rerun gRPC server. |
-| `memory_limit` | `512MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. |
+| `memory_limit` | `128MiB` | What the gRPC server buffers for viewers that connect later, in rerun size syntax. The bridge's memory grows by this much while the buffer fills (~1 MB/s for a crowd run), and a viewer that (re)connects downloads all of it. |
 | `max_rate_hz` | `30.0` | Most updates a second logged per topic and per tf frame, `0` = uncapped. |
 | `idle_timeout_s` | `0.0` | Exit after this many seconds without a viewer on the gRPC port (counted from the start too), `0` = run until stopped. On-demand views (`viz_rerun_start`, the cockpit's Watch Live) pass `60`. |
 
@@ -52,6 +52,10 @@ The bridge follows the same lifecycle as `rviz_utils`:
    log through the bridge's `Stream`.
 8. Send the layout: the 3D scene on `/`, and beside it a 2D view per IMAGE display and a plot of the last 10 s per IMU
    display. Panels start collapsed.
+   Once the env's world geometry is in (the env-level latched marker arrays such as the walls and objects, and the
+   map), resolved into the root through the mirrored tf and unchanged for a second, the layout is sent again with the
+   3D view's eye on that box (`scene.py`), so a robot parked outside the world (a stationary robot at (1000, 1000))
+   does not make the scene a kilometre wide. It is re-sent only when the world changes by more than 5 %.
 9. With `idle_timeout_s` set, count the TCP connections established to the gRPC port once a second and shut down
    when there has been none for that long; the launch ends with the bridge, so the view's pid is gone too. SIGINT and
    SIGTERM tear the node down cleanly.
@@ -79,7 +83,7 @@ The bridge follows the same lifecycle as `rviz_utils`:
 
 The package registers the `viz` MCP domain (`rerun_utils/mcp.py`, entry point `arena_mcp.domains`), which runs the same launch file for an env without a terminal:
 
-- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="512MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`. The bridge ends itself 60 s after its last viewer left (`views.IDLE_TIMEOUT_S`, or 60 s after the start when no viewer came), so closing the browser tab or losing the tunnel stops it.
+- `viz_rerun_start(env_id=None, web_port=0, grpc_port=0, memory_limit="128MiB", max_rate_hz=30.0)` starts the bridge of the env's task generator detached in its own process group, logging to `$ROS_LOG_DIR/rerun_view_env_<id>_<time>.log`. A port of 0 picks a free one. It returns once the web port accepts connections: `{env_id, ns, pid, web_port, grpc_port, url, started}`. A live view is returned unchanged with `started: false`. The bridge ends itself 60 s after its last viewer left (`views.IDLE_TIMEOUT_S`, or 60 s after the start when no viewer came), so closing the browser tab or losing the tunnel stops it.
 - `viz_rerun_stop(env_id=None)` sends SIGINT to the group, then SIGTERM and SIGKILL after the reaper grace windows: `{env_id, stopped}`.
 - `viz_rerun_list()` returns `{views: [{env_id, ns, pid, web_port, grpc_port, url, alive}]}`.
 
@@ -125,7 +129,7 @@ renderer.
 | `TRAJECTORY` | warn-and-skip (MoveIt-only) |
 | `PLANNING_SCENE` | warn-and-skip (MoveIt-only) |
 | `INTERACTIVE_MARKERS` | nothing logged (rviz-only drag handles) |
-| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted |
+| `MARKER_ARRAY` | cubes, spheres, cylinders, arrows, lines, points, cube/sphere lists, triangles and text per namespace and frame; added markers kept until deleted. An env-level latched display is world geometry (walls, outlines): its lines are 1.5 UI points wide and opaque, lightened to stay readable on the dark background (`marker_geometry.world_lines`, which the replay's wall layer uses too), and it bounds the world the 3D view frames |
 
 Marker fidelity against rviz. Arrow shafts follow `scale` (two-point arrows: `scale.x`; pose arrows: `scale.y`); the
 arrow head size is fixed by rerun. Not drawn: mesh resources (`MESH_RESOURCE`, `mesh_use_embedded_materials`), per-point
@@ -158,7 +162,8 @@ The renderer reads styling from `StyleSpec.from_json(d.style_json)`:
 `rerun_utils.mcap_replay.ensure_episode_rrd(episode_path, *, out_path=None, force=False, max_rate_hz=20.0)` converts a
 recorded `episode_NNN/` directory (or direct `.mcap` file) into a cached `.rrd` beside the recording without starting a
 ROS 2 node, advancing the `Stream` rate limiter on simulated episode time and writing a `.rrd.meta.json` sidecar for
-fast cache hits.
+fast cache hits. A recording holds no walls: they, and with them the 3D view's framing, come from the episode's
+`world.yaml`, looked up in the run's own copy (`<run>/worlds`) before the installed worlds.
 
 ```bash
 mcap_to_rrd /path/to/episodes/episode_000

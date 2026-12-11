@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytest.importorskip("rclpy")
 pytest.importorskip("mcap")
@@ -24,6 +26,7 @@ from sensor_msgs.msg import LaserScan
 from tf2_msgs.msg import TFMessage
 
 from rerun_utils.mcap_replay import SCHEMA_VERSION, ensure_episode_rrd, resolve_episode_mcap
+from rerun_utils.scene import Bounds
 from rerun_utils.scripts import mcap_to_rrd
 from rerun_utils.stream import TIMELINE
 
@@ -48,7 +51,7 @@ def _tf_stamped(parent: str, child: str, x: float, y: float, yaw: float, t_s: fl
     return t
 
 
-def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False) -> Path:
+def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False, with_map: bool = True) -> Path:
     ep_dir.mkdir(parents=True, exist_ok=True)
     mcap_path = ep_dir / f"{ep_dir.name}.mcap"
     with mcap_path.open("wb") as fh:
@@ -89,7 +92,8 @@ def _write_synthetic_episode(ep_dir: Path, *, use_agent_states: bool = False) ->
         grid.info.resolution = 0.5
         grid.info.origin.orientation.w = 1.0
         grid.data = [100 if (r in (0, 7) or c in (0, 7)) else 0 for r in range(8) for c in range(8)]
-        emit("/map", "nav_msgs/msg/OccupancyGrid", grid, 1.0)
+        if with_map:
+            emit("/map", "nav_msgs/msg/OccupancyGrid", grid, 1.0)
 
         fleet = RobotFleet(
             robots=[
@@ -298,6 +302,32 @@ def test_synthetic_mcap_renders_all_layers_across_sim_time(tmp_path: Path) -> No
     assert temporal_rows.get("/env_0/telemetry/power_w/jackal", 0) >= 8
 
 
+def test_the_world_the_run_archived_gives_the_replay_its_walls_and_framing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rerun_utils.mcap_replay as replay
+
+    # a suite's own world: only in <run>/worlds, not installed
+    world_dir = tmp_path / "run" / "worlds" / "synthetic_world"
+    world_dir.mkdir(parents=True)
+    outline = {"path": [[0.0, -5.0], [100.0, -5.0], [100.0, 5.0], [0.0, 5.0]], "closed": True}
+    (world_dir / "world.yaml").write_text(yaml.safe_dump({"format": "arena-world/2", "levels": [{"id": "0", "walls": [outline]}]}))
+    ep_dir = tmp_path / "run" / "episodes" / "episode_000"
+    _write_synthetic_episode(ep_dir, with_map=False)
+
+    framed: list[Bounds | None] = []
+    real_blueprint = replay.blueprint
+    monkeypatch.setattr(replay, "blueprint", lambda *a, **k: (framed.append(k.get("world")), real_blueprint(*a, **k))[1])
+    drawn: list[list[list[float]]] = []
+    real_lines = replay.world_lines
+    monkeypatch.setattr(replay, "world_lines", lambda strips, colors: (drawn.extend(strips), real_lines(strips, colors))[1])
+    static_rows, _ = _read_entity_summary(ensure_episode_rrd(ep_dir))
+    assert "/env_0/world_walls" in static_rows
+    # all four sides, the one that closes the outline too
+    assert len(drawn) == 4 and [0.0, 5.0, 0.0] in [p for strip in drawn for p in strip] and any({tuple(a), tuple(b)} == {(0.0, 5.0, 0.0), (0.0, -5.0, 0.0)} for a, b in drawn)
+    assert framed[-1] is not None
+    lo, hi = framed[-1]
+    assert list(lo) == [0.0, -5.0, 0.0] and list(hi) == [100.0, 5.0, 0.0]
+
+
 def test_agent_states_fallback_renders_pedestrians_when_arena_peds_excluded(tmp_path: Path) -> None:
     ep_dir = tmp_path / "episode_002"
     _write_synthetic_episode(ep_dir, use_agent_states=True)
@@ -328,7 +358,12 @@ def test_cache_hit_speed_and_invalidation_on_mtime_change(tmp_path: Path) -> Non
     rebuilt = ensure_episode_rrd(ep_dir, max_rate_hz=20.0)
     assert rebuilt == rrd_path
     assert rrd_path.stat().st_mtime_ns != first_rrd_mtime
-    assert SCHEMA_VERSION == 3
+
+    # So does a conversion by an older version of the code.
+    meta_path = rrd_path.with_name(f"{rrd_path.name}.meta.json")
+    meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), "schema_version": SCHEMA_VERSION - 1}))
+    rebuilt_mtime = rrd_path.stat().st_mtime_ns
+    assert ensure_episode_rrd(ep_dir, max_rate_hz=20.0).stat().st_mtime_ns != rebuilt_mtime
 
 
 def test_cli_mcap_to_rrd_prints_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

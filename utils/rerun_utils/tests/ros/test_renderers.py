@@ -283,3 +283,27 @@ def test_arrow_shaft_width_follows_the_scale_rviz_reads_for_its_form() -> None:
     geometry = convert([two_point, posed_arrow])
     assert geometry.arrows.radii == pytest.approx([0.05, 0.04])
     assert geometry.arrows.vectors[1] == pytest.approx([2.0, 0.0, 0.0])
+
+
+def test_world_lines_are_screen_wide_opaque_and_light_enough_to_read_on_the_dark_background() -> None:
+    from rerun_utils.marker_geometry import WORLD_MIN_LUMINANCE, legible, world_lines
+
+    def luminance(c: tuple[int, ...]) -> float:
+        return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0
+
+    wall_red = legible((153, 0, 0, 153))
+    assert wall_red[3] == 255 and wall_red[0] > wall_red[1] == wall_red[2]
+    assert luminance(wall_red) == pytest.approx(WORLD_MIN_LUMINANCE, abs=0.01)
+    assert legible((240, 240, 240, 10)) == (240, 240, 240, 255)
+    lines = world_lines([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], [(75, 80, 90)])
+    radii = lines.radii.as_arrow_array().to_pylist()
+    assert radii and all(r < 0 for r in radii)
+
+
+def test_only_world_marker_lines_take_the_world_line_style() -> None:
+    wall = _at(_marker(Marker.LINE_LIST, points=[(0.0, 0.0, 0.0), (5.0, 0.0, 0.0)]), "map")
+    wall.ns = "walls"
+    for world, ui_points in ((False, False), (True, True)):
+        (entry,) = MarkerLog("env_0/Static_Walls", world=world).entries({("walls", "map"): [wall]})
+        radii = entry.archetype.radii.as_arrow_array().to_pylist()
+        assert (radii[0] < 0) is ui_points
