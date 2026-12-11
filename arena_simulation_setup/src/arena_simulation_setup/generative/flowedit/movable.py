@@ -1056,8 +1056,7 @@ def _demand_service_geometry(
 
     if obj.use_local is not None and obj.use_at is not None:
         zone = place._placed(obj.use_local, x, y, yaw)  # type: ignore[arg-type]
-        at = place._placed(shapely.Point(obj.use_at), x, y, yaw)  # type: ignore[arg-type]
-        use_pt = (float(at.x), float(at.y))
+        use_pt = furnishing.placed_point(obj.use_at, x, y, yaw)
         return use_pt, shapely.LineString([(float(fp.centroid.x), float(fp.centroid.y)), use_pt]), zone, zone, False
 
     facing = yaw + obj.front_angle

@@ -205,8 +205,8 @@ def _store_floor(c: ClassifiedObject) -> tuple[shapely.Polygon, Point]:
     turned = shapely.affinity.rotate(c.local_footprint, -c.front_angle, origin=(0, 0), use_radians=True)
     _, y0, x1, y1 = turned.bounds
     floor = shapely.affinity.rotate(shapely.box(x1, y0, x1 + STORE_DEPTH_M, y1), c.front_angle, origin=(0, 0), use_radians=True)
-    end = shapely.affinity.rotate(shapely.Point(x1 + STORE_DEPTH_M, (y0 + y1) / 2.0), c.front_angle, origin=(0, 0), use_radians=True)
-    return place._placed(floor, c.x, c.y, c.yaw), _xy(place._placed(end, c.x, c.y, c.yaw))  # type: ignore[arg-type]
+    end = placed_point((x1 + STORE_DEPTH_M, (y0 + y1) / 2.0), 0.0, 0.0, c.front_angle)
+    return place._placed(floor, c.x, c.y, c.yaw), placed_point(end, c.x, c.y, c.yaw)
 
 
 def _point(at: Point) -> shapely.Point:
@@ -217,6 +217,12 @@ def _point(at: Point) -> shapely.Point:
 
 def _xy(point: BaseGeometry) -> Point:
     return (float(point.centroid.x), float(point.centroid.y))
+
+
+def placed_point(at: Point, x: float, y: float, yaw: float) -> Point:
+    """Point `at` of an object's frame where the object stands at (`x`, `y`, `yaw`)."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (x + c * at[0] - s * at[1], y + s * at[0] + c * at[1])
 
 
 def _local(geometry: BaseGeometry, c: ClassifiedObject) -> BaseGeometry:
@@ -328,7 +334,7 @@ def usable_seats(site: Site, level_id: str, seats: Sequence[SeatPlace]) -> dict[
         if found is None:
             continue
         pose = found[0].objects[found[1]].pose
-        end = _xy(place._placed(_point((seat.x, seat.y)), pose.position.x, pose.position.y, pose.orientation.to_yaw()))  # type: ignore[arg-type]
+        end = placed_point((seat.x, seat.y), pose.position.x, pose.position.y, pose.orientation.to_yaw())
         out[seat.name] = Seat(seat.name, seat.room, floor.near(walk, end, REACH_M), floor.near(wheel, end, REACH_M) and floor.near(turn, end, TURN_REACH_M))
     return out
 
@@ -381,4 +387,4 @@ class _Floor:
         return bool(cells[self._disc(at, radius)].any())
 
 
-__all__ = ["Seat", "SeatPlace", "grouped", "groups", "lost_seats", "seat_places", "seats_at", "usable_seats"]
+__all__ = ["Seat", "SeatPlace", "grouped", "groups", "lost_seats", "placed_point", "seat_places", "seats_at", "usable_seats"]
