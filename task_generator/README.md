@@ -26,19 +26,12 @@ launch files and the `episode` MCP domain, see the
 
 ## A crowd alone
 
-`python3 -m task_generator.crowd_run requests.json --out DIR --jobs N` runs the
-crowds of worlds without robots, a launch or a ROS graph: one process and one
-thread per run, a run the same whatever runs beside it. A request is
-`{world, scenario, seed}` with optional `parked` (docked objects robots stand
-at, whose floor the crowd keeps off as under `task.fleet.keep_crowd_off`),
-`warmup_s`, `seconds` and `engine` (arena_humansim parameters). Its answer,
-`DIR/<request id>.npz`, is a
-[`CrowdRun`](../arena_simulation_setup/src/arena_simulation_setup/generative/flowedit/crowd_runs.py).
-
-[`crowd_host.py`](task_generator/crowd_host.py) holds the env: the world
-manager, environment manager, scenario mode and HumanSim adapter of an episode,
-with the engine in the same process. Scenarios with people of their own, a
-timeline or elevators need an episode and are refused.
+`crowd_scenario(node=, ctx=)` of the layer hands arena_runtime's crowd-only host
+the scenario mode
+([`scenario/crowd.py`](task_generator/tasks/obstacles/scenario/crowd.py)): the
+`TM_Scenario` an episode runs, the parked spots closed under the fleet mode's
+`CROWD_OFF_KEY`. The runs themselves are
+[`arena_runtime.env.crowd_run`](../arena_runtime/arena_runtime/arena_runtime/env/README.md#a-crowd-alone).
 
 ## Internals
 

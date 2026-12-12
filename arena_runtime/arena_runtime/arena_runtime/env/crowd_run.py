@@ -1,4 +1,4 @@
-"""Crowd-only runs of layouts, without ROS: `python3 -m task_generator.crowd_run <requests.json> --out DIR [--jobs N]`.
+"""Crowd-only runs of layouts, without ROS: `python3 -m arena_runtime.env.crowd_run <requests.json> --out DIR [--jobs N]`.
 
 A request names a world, its crowd scenario, a seed and the spots robots stand at; its answer is a `CrowdRun`
 (`<out>/<request id>.npz`). Runs are deterministic: a request's answer is the same whichever process runs it, and beside
@@ -51,7 +51,7 @@ async def run(request: CrowdRequest) -> Any:  # noqa: ANN401 - a CrowdRun (impor
     from arena_simulation_setup.generative.flowedit.crowd_runs import CrowdRecorder
     from arena_simulation_setup.generative.flowedit.forecast.maps import FlowGrid
 
-    from task_generator.crowd_host import crowd_host
+    from arena_runtime.env.crowd_host import crowd_host
 
     clock = time.perf_counter
     t0 = clock()
@@ -108,7 +108,7 @@ def run_all(requests: Sequence[CrowdRequest], out: Path, *, jobs: int = 1) -> di
         while waiting and len(running) < jobs:
             request = waiting.pop(0)
             with (out / f"{request.id}.log").open("wb") as log:
-                running[subprocess.Popen([sys.executable, "-m", "task_generator.crowd_run", "-", "--out", str(out)], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env)] = request
+                running[subprocess.Popen([sys.executable, "-m", "arena_runtime.env.crowd_run", "-", "--out", str(out)], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env)] = request
             process = next(reversed(running))
             assert process.stdin is not None
             process.stdin.write(json.dumps(attrs.asdict(request)).encode())

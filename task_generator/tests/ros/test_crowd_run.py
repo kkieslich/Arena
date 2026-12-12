@@ -40,7 +40,7 @@ def _write_world() -> Path:
 
 
 def _request(**kwargs: object):  # noqa: ANN202
-    from task_generator.crowd_run import CrowdRequest
+    from arena_runtime.env.crowd_run import CrowdRequest
 
     return CrowdRequest(**({"world": WORLD, "scenario": "crowd", "seed": 1, "warmup_s": 5.0, "seconds": 40.0, "engine": {}} | kwargs))
 
@@ -48,7 +48,7 @@ def _request(**kwargs: object):  # noqa: ANN202
 def _runs(out: Path, *requests: object, jobs: int = 2) -> list:
     from arena_simulation_setup.generative.flowedit.crowd_runs import CrowdRun
 
-    from task_generator.crowd_run import run_all
+    from arena_runtime.env.crowd_run import run_all
 
     answers = run_all(list(requests), out, jobs=jobs)
     return [CrowdRun.load(answers[r.id]) for r in requests]
@@ -76,7 +76,7 @@ def test_the_crowd_keeps_off_the_floor_of_a_parked_robot(tmp_path: Path) -> None
 
 
 def test_a_failed_run_is_named_once_the_rest_are_done(tmp_path: Path) -> None:
-    from task_generator.crowd_run import run_all
+    from arena_runtime.env.crowd_run import run_all
 
     _write_world()
     good, bad = _request(seconds=5.0), _request(parked=("nothing",))
@@ -87,8 +87,8 @@ def test_a_failed_run_is_named_once_the_rest_are_done(tmp_path: Path) -> None:
 
 
 def test_a_crowd_alone_plays_no_timeline(tmp_path: Path) -> None:
-    from task_generator.crowd_host import _no_timeline
-    from task_generator.crowd_run import CrowdRequest
+    from arena_runtime.env.crowd_host import _no_timeline
+    from arena_runtime.env.crowd_run import CrowdRequest
 
     with pytest.raises(ValueError, match="timeline"):
         _no_timeline([object()], 1)

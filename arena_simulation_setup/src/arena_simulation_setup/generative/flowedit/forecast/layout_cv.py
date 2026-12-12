@@ -2,7 +2,7 @@
 order the crowd simulation does (`ranking`), and by how much each misses the simulated change.
 
 `python3 -m arena_simulation_setup.generative.flowedit.forecast.layout_cv score WORLDS RUNS ...` reads corpus worlds
-(`crowd_corpus`: buildings and their `<building>__layout_<n>`) and their simulated runs (`task_generator.crowd_run`
+(`crowd_corpus`: buildings and their `<building>__layout_<n>`) and their simulated runs (`arena_runtime.env.crowd_run`
 answers), and writes every arm's measures. Every forecast is of a change, anchored on the building's simulated map; none
 sees a run of the layout it is scored on. `inputs` and `train` make the networks, each with one building held out.
 

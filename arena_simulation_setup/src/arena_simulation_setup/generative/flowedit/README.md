@@ -568,7 +568,7 @@ flowedit infra evaluation --report report.json --layouts travel_optimal=<id>,pra
 
 ### Crowd response of a layout (Step B)
 
-How a crowd walks in a layout is simulated without an episode: the layout's crowd alone, in one process per run, through the loaders an episode uses (`task_generator.crowd_run`, see [task_generator](../../../../../task_generator/README.md#a-crowd-alone)). The engine's inputs are an episode's to the bit, so the run is an episode's crowd.
+How a crowd walks in a layout is simulated without an episode: the layout's crowd alone, in one process per run, through the loaders an episode uses (`arena_runtime.env.crowd_run`, see [arena_runtime](../../../../../arena_runtime/arena_runtime/arena_runtime/env/README.md#a-crowd-alone)). The engine's inputs are an episode's to the bit, so the run is an episode's crowd.
 
 - **A run** ([`crowd_runs.py`](crowd_runs.py), `CrowdRun`): the flow map of each walker group (adult, wheelchair, long cane), every walker's trip, the walkers that got stuck. Runs of two layouts at one seed have the same walkers, so `delay` compares trips walker by walker.
 - **Step B** ([`crowd_step_b.py`](crowd_step_b.py)): `Simulated` answers a layout search's shortlist with each group's density map and delay; `Forecast` answers it with the density maps the flow forecaster makes of the simulated site as is.

@@ -1,6 +1,6 @@
 """How a crowd walks a layout: what one crowd-only run of it is recorded as, and how two layouts' runs compare.
 
-A run (`task_generator.crowd_run`) is sampled into a `CrowdRun`: a flow map per walker group (pedestrian-seconds per
+A run (`arena_runtime.env.crowd_run`) is sampled into a `CrowdRun`: a flow map per walker group (pedestrian-seconds per
 cell and heading, `forecast.maps`), every walker's trip, and the walkers that got stuck. Runs of two layouts at one seed have the same walkers: a
 source's arrivals, their speeds and their sinks depend on the seed alone, so walker `<source>#<k>` of one run is that of
 the other and their trip times subtract pairwise (`delay`).
