@@ -43,24 +43,17 @@ def _node_levels(description) -> dict[str, str | None]:
 def test_map_server_bringup_is_under_the_namespace() -> None:
     from arena_runtime.env.world_manager.world_manager_ros import map_server_launch_description
 
-    assert set(_node_levels(map_server_launch_description("/arena/env_3/arena_env_node", "warn"))) == {
-        "/arena/env_3/arena_env_node/map_server",
-        "/arena/env_3/arena_env_node/lifecycle_manager_map_server",
-    }
+    assert set(_node_levels(map_server_launch_description("/arena/env_3/arena_env_node", "warn"))) == {"/arena/env_3/arena_env_node/map_server"}
 
 
 def test_map_server_bringup_logs_by_the_env_rule_set() -> None:
     from arena_runtime.env.world_manager.world_manager_ros import map_server_launch_description
 
-    levels = _node_levels(map_server_launch_description("/arena/env_3/arena_env_node", "{**/map_server:info, warn}"))
-    assert levels == {
-        "/arena/env_3/arena_env_node/map_server": "info",
-        "/arena/env_3/arena_env_node/lifecycle_manager_map_server": "warn",
-    }
+    assert _node_levels(map_server_launch_description("/arena/env_3/arena_env_node", "{**/map_server:info, warn}")) == {"/arena/env_3/arena_env_node/map_server": "info"}
+    assert _node_levels(map_server_launch_description("/arena/env_3/arena_env_node", "{**/lifecycle_manager:info, warn}")) == {"/arena/env_3/arena_env_node/map_server": "warn"}
 
 
 def test_relaunch_replaces_the_bringup_in_the_namespace() -> None:
-    import lifecycle_msgs.msg
     import rclpy
     from arena_rclpy_mixins.LifecycleClient import AsyncLifecycleClient
     from rclpy.context import Context
@@ -78,16 +71,12 @@ def test_relaunch_replaces_the_bringup_in_the_namespace() -> None:
         executor.add_node(node)
         threading.Thread(target=executor.spin, daemon=True).start()
         handler = MapServerHandler(node=node)
-        map_server = f"{namespace}/probe/map_server"
-        active = lifecycle_msgs.msg.State.PRIMARY_STATE_ACTIVE
         try:
-            await handler.launch_map_server("warn")
+            first_active = await handler.launch_map_server("warn", timeout=90.0)
             first = handler._map_server_launch
             assert first is not None
-            first_active = await node.wait_for_lifecycle_state_async(map_server, active, timeout=90.0)
-            await handler.launch_map_server("warn")
+            relaunch_active = await handler.launch_map_server("warn", timeout=90.0)
             first_gone = first.task.done()
-            relaunch_active = await node.wait_for_lifecycle_state_async(map_server, active, timeout=90.0)
             deadline = time.monotonic() + 10.0
             while True:
                 map_servers = [(name, ns) for name, ns in node.get_node_names_and_namespaces() if name == "map_server" and ns in ("/", f"{namespace}/probe")]
@@ -109,3 +98,50 @@ def test_relaunch_replaces_the_bringup_in_the_namespace() -> None:
     assert first_gone
     assert relaunch_active
     assert map_servers == [("map_server", f"{namespace}/probe")]
+
+
+def test_bringup_steps_past_a_late_reply() -> None:
+    """A map_server that stalls past a reply, as on a loaded host, still comes up ACTIVE.
+
+    nav2's lifecycle_manager gave each get_state one fixed 2 s and aborted the bringup for good on a miss.
+    """
+    import rclpy
+    from arena_rclpy_mixins.LifecycleClient import AsyncLifecycleClient
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.lifecycle import LifecycleNode, LifecycleState, TransitionCallbackReturn
+
+    from arena_runtime.env.world_manager.world_manager_ros import MapServerHandler
+
+    class StallingMapServer(LifecycleNode):
+        def on_configure(self, state: LifecycleState) -> TransitionCallbackReturn:
+            def stall() -> None:
+                timer.cancel()
+                time.sleep(3.0)
+
+            timer = self.create_timer(0.0, stall)
+            return TransitionCallbackReturn.SUCCESS
+
+    namespace = f"/map_server_stall_{os.getpid()}"
+    context = Context()
+    rclpy.init(context=context)
+
+    async def main() -> bool:
+        node = AsyncLifecycleClient("probe", namespace=namespace, context=context)
+        server = StallingMapServer("map_server", namespace=f"{namespace}/probe", context=context)
+        executors = [SingleThreadedExecutor(context=context) for _ in range(2)]
+        for executor, spun in zip(executors, (node, server), strict=True):
+            executor.add_node(spun)
+            threading.Thread(target=executor.spin, daemon=True).start()
+        try:
+            return await MapServerHandler(node=node)._activate_map_server(30.0)
+        finally:
+            for executor in executors:
+                executor.shutdown()
+            server.destroy_node()
+            node.destroy_node()
+
+    try:
+        assert asyncio.run(main())
+    finally:
+        rclpy.shutdown(context=context)

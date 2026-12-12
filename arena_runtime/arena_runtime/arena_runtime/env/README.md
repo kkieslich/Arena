@@ -522,10 +522,12 @@ uses `ClientWrapper` to call `map_server/load_map`, and triggers registered
 callbacks when the world changes. The `start()` coroutine must be awaited
 before the first reset.
 
-`require_map_server()` launches `map_server` and its lifecycle manager under
-the task generator namespace, logging by the env's `log_level` rule set. When the server does not report ACTIVE,
-`ensure_map_server()` shuts that bringup down and launches a fresh one in the
-same namespace.
+`require_map_server()` launches `map_server` under the task generator
+namespace, logging by the env's `log_level` rule set, and steps it through
+configure and activate itself: each step starts from the state the server
+reports, so a reply that is late or lost under load costs a step, not the
+bringup. When the server does not reach ACTIVE, `ensure_map_server()` shuts it
+down and launches a fresh one in the same namespace.
 
 It also publishes the latched `world_markers` MarkerArray
 ([`world_manager/markers.py`](world_manager/markers.py)): zone outlines and
