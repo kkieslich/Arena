@@ -159,4 +159,4 @@ see [Sim-paused invariant](../../arena_runtime/arena_runtime/arena_runtime/sim/R
 | File | Purpose |
 |---|---|
 | [`utils/fake_localization.launch.py`](utils/fake_localization.launch.py) | Publishes a static `map -> odom` TF (zero transform). Args: `global_frame_id` (default `map`), `odom_frame_id` (default `odom`). Used for `complexity=1` (position known). |
-| [`utils/map_server.launch.py`](utils/map_server.launch.py) | Starts `nav2_map_server` with `nav2_lifecycle_manager` (autostart, `bond_timeout=0`). No launch args - callers remap parameters directly. |
+| [`utils/map_server.launch.py`](utils/map_server.launch.py) | Starts `nav2_map_server` unconfigured; the caller steps it to active (arena_runtime's `MapServerHandler`). No launch args - callers remap parameters directly. |

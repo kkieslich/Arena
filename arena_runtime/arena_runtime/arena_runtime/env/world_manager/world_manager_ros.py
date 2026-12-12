@@ -16,6 +16,7 @@ import launch.actions
 import launch.launch_description_sources
 import launch_ros.actions
 import lifecycle_msgs.msg
+import lifecycle_msgs.srv
 import nav2_msgs.srv
 import nav_msgs.msg
 import numpy as np
@@ -29,7 +30,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from arena_rclpy_mixins.Async import ClientWrapper, LaunchHandle
 from arena_rclpy_mixins.params import declare
-from arena_rclpy_mixins.shared import FrameNamespace
+from arena_rclpy_mixins.shared import FrameNamespace, Namespace
 from arena_simulation_setup.shared import Door, Obstacle, Position, Wall
 from arena_simulation_setup.tree.World import Level, World, WorldIdentifier, WorldView
 from arena_simulation_setup.tree.World.model import render_door_polygons, render_elevator_polygons
@@ -55,7 +56,7 @@ _DOOR_MASK_BUFFER_M = 0.2
 
 
 def map_server_launch_description(namespace: str, log_spec: str) -> launch.LaunchDescription:
-    """The map_server bringup with its lifecycle manager under namespace, logging by the rule set log_spec."""
+    """The map_server under namespace, unconfigured, logging by the rule set log_spec; MapServerHandler steps it to ACTIVE."""
     return launch.LaunchDescription(
         [
             launch.actions.GroupAction(
@@ -69,6 +70,16 @@ def map_server_launch_description(namespace: str, log_spec: str) -> launch.Launc
     )
 
 
+# the next transition towards ACTIVE from each primary state it starts from
+_TOWARDS_ACTIVE = {
+    lifecycle_msgs.msg.State.PRIMARY_STATE_UNCONFIGURED: lifecycle_msgs.msg.Transition.TRANSITION_CONFIGURE,
+    lifecycle_msgs.msg.State.PRIMARY_STATE_INACTIVE: lifecycle_msgs.msg.Transition.TRANSITION_ACTIVATE,
+}
+_MAP_SERVER_BRINGUP_S = 15.0
+# how long one lifecycle call waits for its reply before the state is read again; a late or lost reply costs one step
+_LIFECYCLE_STEP_S = 2.0
+
+
 class MapServerHandler(NodeInterface):
     """Handler functions for the map server lifecycle."""
 
@@ -78,25 +89,64 @@ class MapServerHandler(NodeInterface):
         super().__init__(*args, **kwargs)
         self._map_server_launch = None
 
-    async def launch_map_server(self, log_spec: str) -> None:
-        """Replace any running map_server bringup with a fresh one in the node namespace."""
+    async def launch_map_server(self, log_spec: str, timeout: float = _MAP_SERVER_BRINGUP_S) -> bool:
+        """Replace any running map_server with a fresh one in the node namespace and step it to ACTIVE, False when it is not ACTIVE within timeout."""
+        await self._replace_map_server(log_spec)
+        return await self._activate_map_server(timeout)
+
+    async def _replace_map_server(self, log_spec: str) -> None:
         if self._map_server_launch is not None:
             await self._map_server_launch.shutdown()
         self._map_server_launch = await self.node.do_launch_tracked(map_server_launch_description(self.node.get_fully_qualified_name(), log_spec))
+
+    async def _activate_map_server(self, timeout: float) -> bool:
+        """Step map_server through configure and activate until it reports ACTIVE, False when it does not within timeout or refuses a step.
+
+        Every step starts from the state map_server reports, so a reply that comes late or never under load costs one
+        step, not the bringup: a transition sent again after map_server already took it is refused as invalid for its new
+        state and the next read moves on. nav2's lifecycle_manager gave each get_state one fixed 2 s and on a miss
+        aborted the bringup for good, leaving map_server INACTIVE.
+        """
+        service = Namespace(self.node.get_fully_qualified_name())('map_server')
+        get_state = self.node.create_client_wrapper(lifecycle_msgs.srv.GetState, service('get_state'))
+        change_state = self.node.create_client_wrapper(lifecycle_msgs.srv.ChangeState, service('change_state'))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        refused_from: int | None = None
+        try:
+            while (remaining := deadline - loop.time()) > 0:
+                step = min(_LIFECYCLE_STEP_S, remaining)
+                if not await get_state.ensure(timeout_sec=step):
+                    continue
+                res = await get_state.call_timeout(lifecycle_msgs.srv.GetState.Request(), timeout_sec=step)
+                if res is None:
+                    continue
+                state = res.current_state.id
+                if state == lifecycle_msgs.msg.State.PRIMARY_STATE_ACTIVE:
+                    return True
+                if state == refused_from or state == lifecycle_msgs.msg.State.PRIMARY_STATE_FINALIZED:
+                    self._logger.warn(f'map server stuck in {res.current_state.label}.')
+                    return False
+                transition = _TOWARDS_ACTIVE.get(state)
+                if transition is None:
+                    await asyncio.sleep(0.1)
+                    continue
+                res = await change_state.call_timeout(lifecycle_msgs.srv.ChangeState.Request(transition=lifecycle_msgs.msg.Transition(id=transition)), timeout_sec=step)
+                refused_from = state if res is not None and not res.success else None
+            return False
+        finally:
+            self.node.destroy_client(get_state.client)
+            self.node.destroy_client(change_state.client)
 
     def _env_log_spec(self) -> str:
         return self.node.conf.General.LOG_LEVEL.value or rclpy.logging.get_logger_effective_level(self.node.get_logger().name).name.lower()
 
     async def ensure_map_server(self):
-        """Restart the map server if it is not active."""
+        """Step the map server to ACTIVE, relaunching it while it does not get there."""
 
-        wait_interval = 15.0
+        wait_interval = _MAP_SERVER_BRINGUP_S
 
-        while not await self.node.wait_for_lifecycle_state_async(
-            self.node.service_namespace('map_server'),
-            lifecycle_msgs.msg.State.PRIMARY_STATE_ACTIVE,
-            timeout=wait_interval,
-        ):
+        while not await self._activate_map_server(wait_interval):
             wait_interval = min(wait_interval * 2, 60.0)
 
             self._logger.warn('shutting down map server...')
@@ -110,7 +160,7 @@ class MapServerHandler(NodeInterface):
 
             self._logger.warn('relaunching map server...')
 
-            await self.launch_map_server(self._env_log_spec())
+            await self._replace_map_server(self._env_log_spec())
 
         self._logger.info('map server launched.')
 
@@ -612,13 +662,13 @@ class WorldManagerROS(MapServerHandler, WorldManager):
             if not self._map_server_present:
                 await self.launch_map_server(self._env_log_spec())
                 self._map_server_present = True
+            await self.ensure_map_server()
             if self._cli is None:
                 self._cli = self.node.create_client_wrapper(
                     nav2_msgs.srv.LoadMap,
                     self.node.service_namespace('map_server', 'load_map'),
                 )
             await self._cli.ensure()
-            await self.ensure_map_server()
             if self._world_name:
                 bare_wn, wn_filter = WorldIdentifier.split_filter(self._world_name)
                 world_view = await WorldIdentifier(bare_wn).resolve()
