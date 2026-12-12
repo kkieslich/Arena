@@ -198,6 +198,7 @@ setup(entry_points={"arena_runtime.task_layer": ["my_runtime = my_runtime.layer"
 | `fleet_only_robots()` | Robot modes reachable only through a fleet config. |
 | `EpisodeTask.fleet_for(record, params)` | The `FleetEntry` (model, optional name) list the record wants live, or `None` for no opinion. |
 | `next_episode(previous=, queued=)` | Chooses what the next episode changes, given the finished record and what was queued. |
+| `crowd_scenario(node=, ctx=)` | Optional (`CrowdLayer`): the scenario mode bound to an env whose crowd runs alone, see [A crowd alone](#a-crowd-alone). |
 
 `mode_param(axis)` is the parameter that selects an axis, `selection_args(modes)`
 the `k:=v` launch arguments that select a whole selection, and
@@ -396,6 +397,26 @@ collision trackers are spun there too: they count as answered while the side
 thread beats, and a side thread that missed its beats for a whole timeout is named
 alone. The 1 s watchdog tick warns `env executor ran <s>s behind` when it came two
 or more seconds late.
+
+## A crowd alone
+
+`python3 -m arena_runtime.env.crowd_run requests.json --out DIR --jobs N`
+([`crowd_run.py`](crowd_run.py)) runs the crowds of worlds without robots, a
+launch or a ROS graph: one process and one thread per run, a run the same
+whatever runs beside it. A request is `{world, scenario, seed}` with optional
+`parked` (docked objects robots stand at, whose floor the crowd keeps off as
+under `task.fleet.keep_crowd_off`), `warmup_s`, `seconds` and `engine`
+(arena_humansim parameters). Its answer, `DIR/<request id>.npz`, is a
+[`CrowdRun`](../../../../arena_simulation_setup/src/arena_simulation_setup/generative/flowedit/crowd_runs.py).
+
+[`crowd_host.py`](crowd_host.py) holds the env: an `EnvNode` with the world
+manager, environment manager and HumanSim adapter of an episode and the engine in
+the same process. The scenario mode comes from the task layer, as an env's task
+does: a layer that runs crowds alone is a `CrowdLayer`, whose
+`crowd_scenario(node=, ctx=)` binds a `CrowdScenario` to the host's
+`TaskContext` (task_generator's is its `TM_Scenario`, the parked spots closed
+under the fleet mode's wall set). Scenarios with people of their own, a timeline
+or elevators need an episode and are refused.
 
 ## Map generator
 

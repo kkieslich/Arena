@@ -24,6 +24,15 @@ launch files and the `episode` MCP domain, see the
 - [Modules](task_generator/tasks/modules/README.md): `TM_Module` lifecycle
   hooks, shipped modules.
 
+## A crowd alone
+
+`crowd_scenario(node=, ctx=)` of the layer hands arena_runtime's crowd-only host
+the scenario mode
+([`scenario/crowd.py`](task_generator/tasks/obstacles/scenario/crowd.py)): the
+`TM_Scenario` an episode runs, the parked spots closed under the fleet mode's
+`CROWD_OFF_KEY`. The runs themselves are
+[`arena_runtime.env.crowd_run`](../arena_runtime/arena_runtime/arena_runtime/env/README.md#a-crowd-alone).
+
 ## Internals
 
 ### The `Modes` registry

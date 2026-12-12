@@ -140,10 +140,12 @@ def train(
     seed: int = 0,
     device: str | None = None,
     demand_model: Params | None = None,
+    start: Any | None = None,  # noqa: ANN401 - net.Forecaster
     log: Callable[[str], None] = print,
 ) -> tuple[Any, dict[str, Any]]:
     """The trained network and a summary (losses, time) of `steps` Adam steps of Poisson NLL on `found`; `demand_model`
-    gives the network the demand model's forecast with these params as extra input layers."""
+    gives the network the demand model's forecast with these params as extra input layers, `start` is a trained network
+    of the same inputs to go on from."""
     import numpy as np
     import torch
 
@@ -160,6 +162,8 @@ def train(
     targets = [torch.as_tensor(s.counts, device=dev) for s in found]
     model = Forecaster(demand, extra=0 if demand_model is None else BINS).to(dev)
     model.demand_model = demand_model
+    if start is not None:
+        model.load_state_dict(start.state_dict())
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=steps, pct_start=0.1)
     losses = []

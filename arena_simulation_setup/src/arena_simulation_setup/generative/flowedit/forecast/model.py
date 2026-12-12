@@ -17,6 +17,9 @@ Per person, over the run's `duration` T (`schedule`):
 - **queues**: the objects' arrival rates give each a utilisation rho = lambda * dwell / capacity and a wait
   `queue` * dwell * rho^c / (2 c (1 - rho)) (M/D/c, rho at most 0.9), stood on the queue's spots behind the front.
 
+Walkers who only pass through (`Stream`: a concourse's crowd between its entrances) walk from where they come in to where
+they leave, as many as their rate sends in over the run.
+
 Paths are shortest on the free space with HumanSim's comfort radius as a cost. Walking time goes to each step's heading,
 averaged over HEADING_WINDOW steps and spread over the heading bins by `heading` rad; standing time goes to the standing
 bin. A person whose start is off the free space or cut off from its stops stands there the whole run, as HumanSim's
@@ -64,6 +67,21 @@ class Person:
     stops: tuple[Point, ...]
     speed: float
     weight: float = 1.0
+
+
+@attrs.frozen
+class Stream:
+    """Walkers that pass through: `rate` of them a second come in at `start`, walk to `end` at `speed` and leave."""
+
+    start: Point
+    end: Point
+    speed: float
+    rate: float
+
+    @property
+    def present(self) -> float:
+        """How many of them are on the way at a time, were the way straight."""
+        return self.rate * math.dist(self.start, self.end) / self.speed
 
 
 @attrs.frozen
@@ -121,6 +139,7 @@ class Scene:
     name: str = ""
     notes: list[str] = attrs.Factory(list)
     links: tuple[ConnectorLink, ...] = ()
+    streams: tuple[Stream, ...] = ()
 
     @property
     def nav_res(self) -> float:
@@ -252,7 +271,7 @@ def schedule(first: float, segments: Sequence[float] | np.ndarray, trips_s: Sequ
 
 # --- layers: every walk on shortest paths, once per scene -------------------------------------------------------------
 
-IDLE_WALK, IDLE_STAND, FIRST_WALK, TRIP_WALK, STUCK = range(5)
+IDLE_WALK, IDLE_STAND, FIRST_WALK, TRIP_WALK, STUCK, THROUGH_WALK = range(6)
 
 
 @attrs.define
@@ -276,7 +295,9 @@ class Layers:
     #: per person and segment: expected seconds in it over the run (`schedule`), and the seconds one pass takes
     cover: Any
     passes: Any
+    #: per person, then per stream: how many of it there are, and the seconds each is there (a person the whole run)
     weight: Any
+    stay: Any
     #: per person and demand: path length to and from (m, inf when unreachable), and walking time (s), by where trips start
     trip_m: Any
     trip_walk_s: Any
@@ -528,14 +549,15 @@ def layers(scene: Scene) -> Layers:
     to_fronts = paths.trees(front_ids, reverse=True) if paths.directed else fronts
     stop_nodes = [[paths.node(p) for p in person.stops] for person in people]
     start_nodes = [paths.node(person.start) for person in people]
-    n_people, n_demands = len(people), len(demands)
+    n_people, n_demands = len(people) + len(scene.streams), len(demands)
+    stay = np.full(n_people, float(scene.duration))
     width = 1 + 2 * max((len(s) for s in stop_nodes), default=0)
     passes, cover = np.zeros((n_people, width)), np.zeros((n_people, width))
     stuck = np.zeros(n_people, bool)
 
     # idle: the walk to the first stop, the stand at each stop and the walk on to the next
-    for k in range(0, n_people, PEOPLE_BATCH):
-        chunk = range(k, min(n_people, k + PEOPLE_BATCH))
+    for k in range(0, len(people), PEOPLE_BATCH):
+        chunk = range(k, min(len(people), k + PEOPLE_BATCH))
         trees = paths.trees([n for p in chunk for n in [start_nodes[p], *stop_nodes[p]]])
         for p in chunk:
             person, stops = people[p], stop_nodes[p]
@@ -557,6 +579,16 @@ def layers(scene: Scene) -> Layers:
                     add(f, s, p, IDLE_WALK, segment=2 + 2 * i, h=h)
                     passes[p, 2 + 2 * i] = t
 
+    # streams: the walk through
+    ends = [(paths.node(s.start), paths.node(s.end)) for s in scene.streams]
+    entered = paths.trees([a for a, _ in ends])
+    for p, (stream, (a, b)) in enumerate(zip(scene.streams, ends, strict=True), start=len(people)):
+        route = paths.trace(entered[a][1], a, b)
+        stay[p] = 0.0
+        if route is not None:
+            f, h, s, _, stay[p] = paths.deposit(route, stream.speed)
+            add(f, s, p, THROUGH_WALK, h=h)
+
     # trips: per person and object, the walk there from each stop and the walk back to the first stop
     parts: dict[tuple[int, int], tuple[tuple, list[tuple | None]]] = {}
     for o in range(n_demands):
@@ -576,7 +608,7 @@ def layers(scene: Scene) -> Layers:
     # schedules: each need's trips go to its nearest object from each stop
     trips = np.zeros((n_people, len(needs)))
     origin: dict[tuple[int, int], np.ndarray] = {}
-    for p in range(n_people):
+    for p in range(len(people)):
         if stuck[p]:
             continue
         k = len(stop_nodes[p])
@@ -637,7 +669,8 @@ def layers(scene: Scene) -> Layers:
         mask=mask,
         cover=cover,
         passes=passes,
-        weight=np.array([p.weight for p in people]),
+        weight=np.array([*(p.weight for p in people), *(s.rate * scene.duration for s in scene.streams)]),
+        stay=stay,
         trip_m=trip_m,
         trip_walk_s=trip_walk_s,
         trips=trips,
@@ -719,7 +752,7 @@ def predict(layers: Layers, params: Params) -> np.ndarray:
     idle_kind = (kind == IDLE_WALK) | (kind == IDLE_STAND) | (kind == FIRST_WALK)
     scale[idle_kind] = per_pass[p[idle_kind], layers.segment[idle_kind]]
     scale[(kind == IDLE_WALK) | (kind == FIRST_WALK)] *= params.walk
-    scale[kind == STUCK] = 1.0
+    scale[(kind == STUCK) | (kind == THROUGH_WALK)] = 1.0
     trip = kind == TRIP_WALK
     scale[trip] = shares[p[trip], layers.demand[trip]] * params.walk
     scale *= layers.weight[p]
@@ -727,7 +760,8 @@ def predict(layers: Layers, params: Params) -> np.ndarray:
     size = g.ny * g.nx * BINS
     mass = layers.seconds * scale
     walking = layers.heading >= 0
-    out = np.bincount(layers.flat[~walking], weights=mass[~walking], minlength=size)[:size]
+    # bincount counts in integers where nobody stands anywhere
+    out = np.bincount(layers.flat[~walking], weights=mass[~walking], minlength=size)[:size].astype(float)
     shares_of = heading_table(params.heading)[layers.heading[walking]]
     out += np.bincount((layers.flat[walking][:, None] + np.arange(HEADINGS)).ravel(), weights=(mass[walking][:, None] * shares_of).ravel(), minlength=size)[:size]
 
@@ -749,8 +783,8 @@ def predict(layers: Layers, params: Params) -> np.ndarray:
         out = scipy.ndimage.gaussian_filter(out, sigma=(s, s, 0), mode="constant", truncate=3.0)
     out *= layers.mask[:, :, None]
     total = float(out.sum())
-    people_s = float(layers.weight.sum()) * T
+    people_s = float((layers.weight * layers.stay).sum())
     return out * (people_s / total) if total > 0 else out
 
 
-__all__ = ["PARAM_BOUNDS", "PARAM_FIELDS", "ConnectorLink", "Demand", "Layers", "Need", "Params", "Person", "Scene", "heading_table", "layers", "predict", "schedule", "trip_shares", "waits"]
+__all__ = ["PARAM_BOUNDS", "PARAM_FIELDS", "ConnectorLink", "Demand", "Layers", "Need", "Params", "Person", "Scene", "Stream", "heading_table", "layers", "predict", "schedule", "trip_shares", "waits"]

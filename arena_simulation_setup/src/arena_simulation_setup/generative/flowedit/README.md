@@ -555,6 +555,27 @@ flowedit infra evaluation --report report.json --layouts travel_optimal=<id>,pra
 - **Fleet-only run and charge states**: `--fleet-only --charge-log DIR` writes the fleet stages on a scenario without walkers (`<scenario>__fleet_only`) and has the fleet log the robots' charge and homes to `DIR/<stage>.csv`; `flowedit infra charge-states --log <csv> ... --from-s S --every-s S --out states.json` cuts the logs after a run-in, thins them and writes the charge states in the order of the robots' start spots. A capacity run of one layout is `--arms fleet` at each job rate, with a `--tag` and an `--out` per rate (the recipients follow the jobs).
 - **Nothing written is replaced**: every suite and the manifest are worked out before anything is written, and one that exists with other content stops the command there; a copy or a scenario that exists is kept when it is what the command would write and refused otherwise (`--tag` names the scenarios of other recipient settings). Each copy's scenario is checked as the runtime checks it at an episode's start; a copy that fails is taken away again.
 
+### Moving the site's objects too
+
+`flowedit infra layouts --move all` and `flowedit infra search --move all` place the stations and every movable object of the site together ([`optimize.py`](optimize.py)): furniture, bins, dispensers, kiosks, signs ([`movable.py`](movable.py) tells which; safety equipment never moves). An object may go anywhere in its own room its requirements allow; nothing caps how far or how many. It stays out of the circulation routes ([`circulation.py`](circulation.py): from every door and opening of a room to every other, 1.8 m wide), and what is used from its front or has a cable stays against a wall. The site config's `fixed_objects` (names or patterns) stay where they are, and each of its `object_groups` moves as one.
+
+- **Cost** per walker group, in seconds a member loses per hour on the site: the stations' (as without `--move`), the group's own trips between the entrances taking longer than in the empty building ([`trips.py`](trips.py)), the detour to the nearest fountain, counter or seat (`--stops-per-h`, the one weight no source fixes), and for long-cane users what stands in the way along walls and tactile paths. The search minimises the worst-off group's cost, then the next group's, the drive time and the number of moved objects.
+- **Robots** may drive at most each margin times as long per job as in the reference: the quickest station layout on the site as it is, one number for the whole search. The drive time is the distance at the jackal's measured speed, slower where walkers are about ([`stations.py`](stations.py)).
+- **Search**: large neighbourhoods with simulated annealing (`--steps`, `--restarts`, `--seed`, `--jobs`), the stations by the exact searches above. The same seed gives the same layouts whatever `--jobs`.
+- **Every layout it returns** was rebuilt on the site and passed every rule there (`Building.certify`).
+- **Output**: the pick per margin, the Pareto front between the worst-off group's cost and the drive time, the best layout per number of moved objects (`curve`) and a shortlist. `layouts` saves the shortlist's first as world copies with every moved object in their scenarios and costmaps; `search` writes them to its report, and `flowedit infra evaluation --report` saves the copies by their `joint_id`.
+- The shortlist is for a crowd simulation or a flow predictor to judge: `Optimizer.run(step_b)` hands it the candidates (`LayoutCandidate`) and scores them anew with the crowd's response (`CrowdResponse`).
+
+### Crowd response of a layout (Step B)
+
+How a crowd walks in a layout is simulated without an episode: the layout's crowd alone, in one process per run, through the loaders an episode uses (`arena_runtime.env.crowd_run`, see [arena_runtime](../../../../../arena_runtime/arena_runtime/arena_runtime/env/README.md#a-crowd-alone)). The engine's inputs are an episode's to the bit, so the run is an episode's crowd.
+
+- **A run** ([`crowd_runs.py`](crowd_runs.py), `CrowdRun`): the flow map of each walker group (adult, wheelchair, long cane), every walker's trip, the walkers that got stuck. Runs of two layouts at one seed have the same walkers, so `delay` compares trips walker by walker.
+- **Step B** ([`crowd_step_b.py`](crowd_step_b.py)): `Simulated` answers a layout search's shortlist with each group's density map and delay; `Forecast` answers it with the density maps the flow forecaster makes of the simulated site as is.
+- **Crowds that pass through** ([`forecast/streams.py`](forecast/streams.py)): the flow forecaster on a crowd between entrances: one forecast per walker group, wheelchair users on step-free floor.
+- **Corpus** ([`crowd_corpus.py`](crowd_corpus.py)): random furnished concourses and existing buildings, and random valid rearrangements of everything that moves in them.
+- **Which forecast to trust** ([`forecast/ranking.py`](forecast/ranking.py), [`forecast/layout_cv.py`](forecast/layout_cv.py)): whether it orders a building's layouts as the simulation does, each building held out in turn, beside the baselines it must beat.
+
 ## Map baselines
 
 `flowedit forecast baseline` builds the forecaster's map baselines on a split's recorded runs. Each one predicts the post-edit map on the base world's flow grid and is scored by the same pooled JSD, beside a floor. Stale and transplanted are in `forecast score`; room-purpose crowds are runs of their own.
@@ -649,12 +670,19 @@ A map file (`geometry`, `deepflow predict`) has one map per world in the columns
 | `edit.py` | edit operations, sites, saving edited worlds |
 | `generate.py` | sampling edits from a seed, geometry-only controls, the manifest |
 | `place.py` | INFRA elements, their candidate spots and §3 verdicts, layouts |
-| `movable.py` | semantic and open-vocabulary movable-object classifier, white-cane wall-shoreline clearance, and joint station + movable-object search |
 | `furnishing.py` | furniture that moves as one (a desk and its chairs, a meeting table), the floor its users need, and the seats a layout may not take away |
+| `movable.py` | which objects of a site move, where each may stand, how far it stands in a long-cane user's way, saving a layout that moves them |
+| `circulation.py` | the circulation routes of a building, from its rooms, walls and doors |
+| `optimize.py` | the layout search over every movable object and the stations (`flowedit infra layouts`, `search` with `--move all`) |
+| `rows.py` | a room's desks laid out again in rows, for that search |
+| `stations.py` | the stations' side of that search, over `search.py` and `demand.py` |
+| `trips.py`, `route_kernels.py` | what a layout costs a walker group on its own trips; its compiled shortest walks |
+| `processes.py` | work spread over forked processes |
 | `search.py` | INFRA layout searches: robot-only (with top-up trips), joint (predicted conflict exposure; the older occupancy fallback), guideline, random valid |
 | `demand.py` | INFRA layout searches for demand at the recipient entrances: several lockers by reach, walk to the locker, travel-optimal, pedestrian-aware and practice-based picks |
 | `infra.py`, `infra_cli.py` | the INFRA Stage 1 suites (site as is, premise check, selection, evaluation), the site config, locker visitors |
 | `infra_sites/` | INFRA site configs: a site's facts (entrances, courier access point, outlets) and its crowd |
+| `crowd_runs.py`, `crowd_step_b.py`, `crowd_corpus.py` | a layout's crowd alone, as the layout search's Step B and as the forecaster's corpus |
 | `run.py` | one edit, settings and seed to a recorded run and its tracks |
 | `split.py` | split files and the sweep over them |
 | `suite.py` | a split as a seed-paired benchmark suite |
