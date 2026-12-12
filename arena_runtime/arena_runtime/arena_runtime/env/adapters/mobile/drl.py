@@ -197,6 +197,7 @@ class DrlAdapter(MobileAdapter):
         kwargs = dict(self._bringup_kwargs)
         kwargs.pop("global_planner", None)
         kwargs.pop("use_goal_to_plan_bridge", None)
+        flow_map, flow_key = (str(kwargs.pop(key, None) or "") for key in ("flow_map", "flow_key"))
         return GroupAction(
             [
                 *self.bringup._launch_actions(
@@ -206,6 +207,8 @@ class DrlAdapter(MobileAdapter):
                     env_namespace=ctx.env_namespace,
                     global_planner=self._global_planner if self._depends_global_plan else "none",
                     use_goal_to_plan_bridge=not self._needs_global_plan(),
+                    flow_map=flow_map,
+                    flow_key=flow_key,
                     **kwargs,
                 ),
             ]

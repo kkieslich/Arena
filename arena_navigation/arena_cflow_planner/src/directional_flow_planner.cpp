@@ -174,9 +174,10 @@ void DirectionalFlowPlanner::configure(
     if (!flow_map_path_.empty()) {
       std::string err;
       if (!reloadFlowFileLocked(flow_map_path_, flow_key_, &err)) {
-        RCLCPP_WARN(
-          logger_, "DirectionalFlowPlanner (%s): initial flow_map_path load failed (%s); starting with zero flow",
-          name_.c_str(), err.c_str());
+        // Zero flow here would silently turn a flow-map run into a shortest-path run.
+        throw std::runtime_error(
+          "DirectionalFlowPlanner (" + name_ + "): cannot load flow map '" + flow_map_path_ +
+          "' [key=" + flow_key_ + "]: " + err);
       }
     }
   }
@@ -454,9 +455,10 @@ rcl_interfaces::msg::SetParametersResult DirectionalFlowPlanner::dynamicParamete
         res.reason = "Failed to load flow_map_path: " + err;
         return res;
       }
-      flow_map_path_ = std::move(next_path);
-      flow_key_ = std::move(next_key);
     }
+    // kept without a reload too: a key set before its file must be the one the file loads with
+    flow_map_path_ = std::move(next_path);
+    flow_key_ = std::move(next_key);
   }
 
   if (resubscribe_topic) {

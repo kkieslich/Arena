@@ -350,7 +350,7 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     # before any world is generated or read: an empty suite would only show after every world was made
     if not SP.jobs(doc, parts, args.crowd):
         raise ValueError(f"crowd {args.crowd} runs on {SP.partitions_of(doc, args.crowd)}, none of {parts} lists a world for it: the suite would be empty")
-    suite = SU.build(doc, crowd, parts, worlds=args.worlds, robot=args.robot, crowd_name=args.crowd, regenerate=not args.no_generate, dry_run=args.dry_run, log=lambda m: print(m, file=sys.stderr))
+    suite = SU.build(doc, crowd, parts, worlds=args.worlds, robot=args.robot, crowd_name=args.crowd, regenerate=not args.no_generate, references=not args.no_references, dry_run=args.dry_run, log=lambda m: print(m, file=sys.stderr))
     stages = len(suite["stages"])
     contestants = SP.contest_of(doc)
     if args.dry_run:
@@ -524,6 +524,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--lanes", type=int, default=2, help="lanes in the printed benchmark call (default 2)")
     p.add_argument("--worlds", type=Path, default=None, help="worlds root to read (default: the ARENA_WORLD_PATH roots, then $ARENA_DIR/arena_simulation_setup/worlds, then the resolvers)")
     p.add_argument("--no-generate", action="store_true", help="skip generating the edited worlds again")
+    p.add_argument("--no-references", action="store_true", help="leave out the base-world stages added only for the edits to pair with, when the contestants are compared on the edited world itself (e.g. one planner with different flow maps)")
     p.add_argument("--force", action="store_true", help="replace a suite file flowedit did not write")
     p.add_argument("--dry-run", action="store_true", help="print the suite without writing scenarios or the suite")
     p.set_defaults(fn=_cmd_suite)
