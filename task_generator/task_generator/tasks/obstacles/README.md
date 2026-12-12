@@ -86,6 +86,9 @@ Declared under `task.scenario.*`:
 `TM_Scenario` resolves the scenario via
 `WorldIdentifier(world_name).resolve_sync().scenario(name).resolve_sync().load()`
 and returns `scenario.objects` / `scenario.humans` unchanged on each reset.
+[`scenario/crowd.py`](scenario/crowd.py) binds it to arena_runtime's crowd-only
+host through the layer's `crowd_scenario`, see
+[A crowd alone](../../../README.md#a-crowd-alone).
 
 ### `TM_Environment` params
 

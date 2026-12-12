@@ -19,7 +19,7 @@ from task_generator.tasks.task import Task
 if typing.TYPE_CHECKING:
     from arena_rclpy_mixins import ArenaMixinNode
     from arena_rclpy_mixins.ROSParamServer import ROSParamServer
-    from arena_runtime.env.task_layer import TaskParams
+    from arena_runtime.env.task_layer import CrowdScenario, TaskParams
 
 
 _REGISTRIES: dict[str, tuple[type[enum.Enum], TaskModeRegistry]] = {
@@ -119,6 +119,13 @@ async def create_task(*, node: ArenaMixinNode, ctx: TaskContext, params: TaskPar
     register_prompt_mode(ctx.conf.HUMAN.value)
     mode_params = typing.cast("TaskModeParams", params)
     return await Task.create(node=node, ctx=ctx, params=mode_params, modules=mode_params.modules)
+
+
+def crowd_scenario(*, node: ArenaMixinNode, ctx: TaskContext) -> CrowdScenario:
+    """The scenario mode for an env whose crowd runs alone."""
+    from task_generator.tasks.obstacles.scenario.crowd import CrowdScenarioMode
+
+    return CrowdScenarioMode(node=node, ctx=ctx)
 
 
 def declare_mode_schema(node: ROSParamServer, axis: str, mode: str) -> None:

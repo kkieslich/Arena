@@ -2,7 +2,8 @@
 
 The world manager, the environment manager, the scenario mode and the HumanSim adapter are the ones an episode runs on,
 so the engine gets the inputs an episode gives it. Only what carries them differs: the adapter's service clients hand
-their requests to the engine's own callbacks (`_Direct`), and the caller gives the engine its clock.
+their requests to the engine's own callbacks (`_Direct`), and the caller gives the engine its clock. The scenario mode
+comes from the task layer, as an env's task does: its `crowd_scenario` (`CrowdLayer`).
 """
 
 from __future__ import annotations
@@ -16,16 +17,6 @@ from arena_humansim.core.agent_manager import AgentManager
 from arena_humansim.params import MODE_SUBSYSTEM
 from arena_rclpy_mixins.Async import ClientWrapper
 from arena_rclpy_mixins.Time import Time
-from arena_runtime.acoustics.noop import NoopAcousticsSimulator
-from arena_runtime.env.environment_manager import EnvironmentManager, authored_statics
-from arena_runtime.env.node import EnvNode
-from arena_runtime.env.realizer import Realizer
-from arena_runtime.env.robot_manager import RobotsManager
-from arena_runtime.env.task_layer import EpisodeContext, TaskConfiguration, TaskContext
-from arena_runtime.env.world_manager.world_manager_ros import WorldManagerROS
-from arena_runtime.humans.arena_humansim.arena_humansim import ArenaHumanSimulator
-from arena_runtime.registry import EnvRegistry
-from arena_runtime.sim.dummy_simulator import DummySimulator
 from arena_runtime_msgs.msg import LockstepChannel
 from arena_runtime_msgs.srv import ConfirmWorld
 from arena_simulation_setup.tree.World import World, point_scenario_assets
@@ -34,10 +25,16 @@ from rclpy.parameter import Parameter
 from rclpy.serialization import deserialize_message, serialize_message
 from rosgraph_msgs.msg import Clock
 
-from task_generator.modes import Modes
-from task_generator.tasks.obstacles.scenario.impl import TM_Scenario
-from task_generator.tasks.registry import OBSTACLES_MODES
-from task_generator.tasks.robots.fleet.impl import CROWD_OFF_KEY
+from arena_runtime.acoustics.noop import NoopAcousticsSimulator
+from arena_runtime.env.environment_manager import EnvironmentManager
+from arena_runtime.env.node import EnvNode
+from arena_runtime.env.realizer import Realizer
+from arena_runtime.env.robot_manager import RobotsManager
+from arena_runtime.env.task_layer import CrowdLayer, EpisodeContext, TaskConfiguration, TaskContext, task_layer, task_layer_name
+from arena_runtime.env.world_manager.world_manager_ros import WorldManagerROS
+from arena_runtime.humans.arena_humansim.arena_humansim import ArenaHumanSimulator
+from arena_runtime.registry import EnvRegistry
+from arena_runtime.sim.dummy_simulator import DummySimulator
 
 Answer = typing.Callable[[str, typing.Any, typing.Any], typing.Any]
 
@@ -141,9 +138,12 @@ class CrowdHost(EnvNode):
         if any(level.all_elevators for level in self._world_manager.world.all_levels):
             raise NotImplementedError("a crowd alone takes no elevators: a simulator drives their doors")
         self._robots_manager = RobotsManager(node=self, environment_manager=self._environment_manager)
-        self._scenario = TM_Scenario(
+        name = task_layer_name()
+        layer = task_layer(name)
+        if not isinstance(layer, CrowdLayer):
+            raise LookupError(f"task layer {name!r} has no crowd_scenario: it runs no crowd alone")
+        self._scenario = layer.crowd_scenario(
             node=self,
-            namespace=OBSTACLES_MODES.meta(Modes.TM_Obstacles.SCENARIO).namespace,
             ctx=TaskContext(
                 environment_manager=self._environment_manager,
                 robots_manager=self._robots_manager,
@@ -176,15 +176,9 @@ class CrowdHost(EnvNode):
         environment = self._environment_manager
         self.conf.General.RNG.reseed(seed)
         point_scenario_assets(None)
-        self.rosparam[str].set("task.scenario.file", scenario)
         await environment.before_reset_episode()
         await environment.configure_humans([])
-        world = authored_statics(self._world_manager.world_compacted())
-        polygons = {spot: world.lookup_zone_polygon(spot) for spot in parked}
-        if missing := sorted(spot for spot, polygon in polygons.items() if polygon is None):
-            raise ValueError(f"{missing} are no spots of world {self._world_manager.loaded_world!r}")
-        await environment.keep_crowd_off(CROWD_OFF_KEY, [polygon for polygon in polygons.values() if polygon is not None])
-        objects, people = await self._scenario.reset(seed=seed)
+        objects, people = await self._scenario.reset(scenario=scenario, seed=seed, parked=parked)
         if people:
             raise ValueError(f"scenario {scenario!r} places {len(people)} people of its own, a crowd alone comes from sources")
 
