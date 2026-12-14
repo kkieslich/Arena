@@ -7,10 +7,16 @@ the site:
 
 - *stations*: the time near driving and standing robots and the walk to the parcel lockers (`stations`);
 - *trips*: the time the group's own trips between the entrances take longer than in the building empty of movable
-  objects and stations (`trips`);
+  objects and stations (`trips`), on the ways HumanSim routes them and with the waits where they take turns;
 - *stops*: the detour to the nearest fountain, counter, seat... of a kind, for `Settings.stops_per_h` stops an hour;
 - *guidance* (long-cane users): the time they walk where an object or a station stands in their way along a wall or a
   tactile path (`movable.shoreline_exposure`).
+
+Before any cost, a layout is ranked by the share of each group's trips without a way at its planning width (`trips`:
+those HumanSim sends down a narrow way, or none), the worst-off group's first: a layout that opens such a way beats any
+that does not. None may leave more of a group's trips without one than its stations leave with every object where it
+stands. This is a ranking, not a bar: a site where some trips have no such way in any layout (office_1's wheelchair
+users) still gets its layouts.
 
 The reference is the station layout with the least drive seconds on the site as it is: one number for every search.
 
@@ -71,6 +77,13 @@ RULE_REACH_M = WK.WINDOW_M
 #: Where long-cane users' guidance counts, by group (`all`: a crowd recorded as one group)
 CANE_GROUPS = ("long_cane", "all")
 TERMS = ("stations", "trips", "stops", "guidance")
+#: Shares of trips closer than this many decimals are the same: sums of trip weights, which differ by their rounding
+PLANNED_DIGITS = 9
+
+
+def planned_rank(unplanned: Collection[float]) -> tuple[float, ...]:
+    """The shares of the groups' trips without a planning way, the largest first, as layouts are ranked by them."""
+    return tuple(round(max(float(u), 0.0), PLANNED_DIGITS) + 0.0 for u in sorted(unplanned, reverse=True))
 
 
 @attrs.frozen
@@ -130,7 +143,7 @@ StationsOf = Callable[[Search, Mapping[str, Occupancy], bool], Stations]
 class Pose:
     """Where a movable object may stand: its pose and footprint, the floor its users stand on (`service`) and where
     they come to (`use`); the seconds per hour per member of each group it costs there by itself (`trips`,
-    `guidance`)."""
+    `guidance`), and the share of each group's trips it leaves without a planning way (`unplanned`)."""
 
     x: float
     y: float
@@ -141,6 +154,7 @@ class Pose:
     use: place.Point | None = None
     guidance_s_h: float = 0.0
     trips_s_h: tuple[float, ...] = ()
+    unplanned: tuple[float, ...] = ()
 
 
 class Building:
@@ -187,7 +201,9 @@ class Building:
         self.space = self._search(self.empty, jobs=self.settings.jobs, path_resolution=max(SCREEN_PATH_M, search.path_resolution))
         self.stations = stations_of(self.space, self.groups, True)
         self.names = self.stations.groups
-        self.trips = self._trips(scenario)
+        #: Whether the trips are a crowd's: where walkers take turns they wait for those coming the other way (`trips`);
+        #: between the entrances there is no one to wait for
+        self.trips, self._crowd = self._trips(scenario)
         self._cane = next((self.names.index(g) for g in CANE_GROUPS if g in self.names), None)
         self._price_spots()
         self._price_poses(step_m)
@@ -215,8 +231,16 @@ class Building:
 
         # the trips on the site as it is; what a spot or a pose costs them is counted from there
         self._home = [t.walk([t.floor.covered(c.footprint) for c in self.objects if c.footprint is not None]) for t in self.trips]
+        if self._crowd:
+            # the crowd walks the site as it is
+            TR.crowd(self.trips, self._home)
+            self._home = [t.walk([t.floor.covered(c.footprint) for c in self.objects if c.footprint is not None]) for t in self.trips]
         self._home_s_h = np.array([t.lost_s_h(w) for t, w in zip(self.trips, self._home, strict=True)])
-        self._trip_cost = {name: np.array(spread(lambda s: self.trip_change(None, [self.station_floor(s)])[0], list(pool), self.settings.jobs)).reshape(-1, len(self.names)).T for name, pool in self.stations.pools.items()}
+        self._home_unplanned = np.array([t.unplanned(w) for t, w in zip(self.trips, self._home, strict=True)])
+        changes = {name: spread(lambda s: self.trip_change(None, [self.station_floor(s)])[0], list(pool), self.settings.jobs) for name, pool in self.stations.pools.items()}
+        self._trip_cost = {name: np.array([lost for lost, _ in found]).reshape(-1, len(self.names)).T for name, found in changes.items()}
+        #: Per station spot and group, the share of the group's trips it leaves without a planning way
+        self._spot_unplanned = {name: np.array([share for _, share in found]).reshape(-1, len(self.names)).T for name, found in changes.items()}
         self._guide_cost = {name: np.array([[self._guidance(self.station_floor(s)) if i == self._cane else 0.0 for s in pool] for i in range(len(self.names))]).reshape(len(self.names), -1) for name, pool in self.stations.pools.items()}
         self.stations.obstruct(self._trip_cost)
         self.stations.obstruct(self._guide_cost)
@@ -231,6 +255,8 @@ class Building:
         self.poses = self._poses(step_m)
         self._cost = [np.array([p.trips_s_h for p in poses]) for poses in self.poses]
         self._rest = self._home_s_h - sum((costs[0] for costs in self._cost), np.zeros(len(self.names)))
+        self._unplanned = [np.array([p.unplanned for p in poses]) for poses in self.poses]
+        self._rest_unplanned = self._home_unplanned - sum((shares[0] for shares in self._unplanned), np.zeros(len(self.names)))
         if self._cane is not None:
             for costs, poses in zip(self._cost, self.poses, strict=True):
                 costs[:, self._cane] += [p.guidance_s_h for p in poses]
@@ -238,6 +264,7 @@ class Building:
         every = [p for poses in self.poses for p in poses]
         self._first = np.cumsum([0, *(len(poses) for poses in self.poses)])[:-1]
         self._all_cost = np.concatenate(self._cost) if every else np.zeros((0, len(self.names)))
+        self._all_unplanned = np.concatenate(self._unplanned) if every else np.zeros((0, len(self.names)))
         self._centres = np.array([(p.x, p.y) for p in every]).reshape(-1, 2)
         self._reach = np.array([_reach_of(p) for p in every])
         #: How far from where its object stands on the site each pose lies [m]
@@ -263,13 +290,14 @@ class Building:
         s = self.search
         return Search(site, **{"loading": s.loading, "pins": s.pins, "exclude": self.exclude, "placements": s.placements, "keep_out": s.keep_out, "mix": s.mix, "facts": s.facts, "elements": s.elements, **more})
 
-    def _trips(self, scenario: Mapping[str, Any] | None) -> list[TR.Trips]:
-        """The trips of each group on the empty floor."""
+    def _trips(self, scenario: Mapping[str, Any] | None) -> tuple[list[TR.Trips], bool]:
+        """The trips of each group on the empty floor, and whether they are a crowd's."""
         flows = TR.group_flows(scenario or {}, self.names)
-        if not all(d.flows for d in flows.values()):
+        crowd = all(d.flows for d in flows.values())
+        if not crowd:
             flows = dict.fromkeys(self.names, TR.all_pairs(self._entrances()))
         walks = DE.site_walks(self.empty, self.level, self._links)
-        return [TR.Trips(TR.Floor.of(self.space.base, walks, g), flows[g]) for g in self.names]
+        return [TR.Trips(TR.Floor.of(self.space.base, walks, g), flows[g]) for g in self.names], crowd
 
     def _entrances(self) -> list[place.Point]:
         """Where walkers come in: the site's entrances on the level, else its doors."""
@@ -330,21 +358,37 @@ class Building:
         """Per group, its trips past `floors`."""
         return [t.walk([t.floor.covered(f) for f in floors if not f.is_empty]) for t in self.trips]
 
-    def trip_change(self, o: int | None, floors: Sequence[BaseGeometry]) -> list[tuple[float, ...]]:
-        """Per floor of `floors` and group, what its trips lose to it on the site as it is, object `o` taken out."""
+    def trip_change(self, o: int | None, floors: Sequence[BaseGeometry]) -> list[tuple[tuple[float, ...], tuple[float, ...]]]:
+        """Per floor of `floors`, what each group's trips lose to it on the site as it is, object `o` taken out: the
+        seconds per hour per member, and the share of the trips it leaves without a planning way."""
         before = self._home
         if o is not None and (mine := self.objects[o].footprint) is not None:
             before = [t.moved(w, [t.floor.covered(mine)], ()) for t, w in zip(self.trips, before, strict=True)]
         lost = [t.lost_s_h(w) for t, w in zip(self.trips, before, strict=True)]
-        return [tuple(t.lost_s_h(t.moved(w, (), [t.floor.covered(f)])) - was for t, w, was in zip(self.trips, before, lost, strict=True)) for f in floors]
+        shares = [t.unplanned(w) for t, w in zip(self.trips, before, strict=True)]
+        out = []
+        for f in floors:
+            after = [t.moved(w, (), [t.floor.covered(f)]) for t, w in zip(self.trips, before, strict=True)]
+            out.append((tuple(t.lost_s_h(a) - was for t, a, was in zip(self.trips, after, lost, strict=True)), tuple(t.unplanned(a) - was for t, a, was in zip(self.trips, after, shares, strict=True))))
+        return out
 
     def _with_trips(self, o: int, poses: Sequence[Pose]) -> list[Pose]:
         """Poses of object `o` with what they cost the trips."""
-        return [attrs.evolve(p, trips_s_h=change) for p, change in zip(poses, self.trip_change(o, [p.footprint for p in poses]), strict=True)]
+        return [attrs.evolve(p, trips_s_h=lost, unplanned=share) for p, (lost, share) in zip(poses, self.trip_change(o, [p.footprint for p in poses]), strict=True)]
 
     def placed_s_h(self, at: Sequence[int]) -> np.ndarray:
         """Per group, what the objects cost its trips, its stops and its guidance, as the search reckons it."""
         return self._rest + self._all_cost[self.rows(at)].sum(axis=0) + self.stops_s_h(at)
+
+    def placed_unplanned(self, at: Sequence[int], key: Key) -> np.ndarray:
+        """Per group, the share of its trips without a planning way, as the search reckons it."""
+        return self._rest_unplanned + self._all_unplanned[self.rows(at)].sum(axis=0) + self.spots_unplanned(key)
+
+    def spots_unplanned(self, key: Key) -> np.ndarray:
+        """Per group, the share of its trips the stations of `key` leave without a planning way."""
+        import numpy as np
+
+        return sum((self._spot_unplanned[name][:, k] for name, k in self.stations.members(key)), np.zeros(len(self.names)))
 
     def rows(self, at: Sequence[int]) -> np.ndarray:
         """Where the poses of `at` stand among every object's (`_first`)."""
@@ -572,8 +616,15 @@ class Building:
         if problems:
             near = [why for o, why in moved.items() if any(s.taken.distance(self.poses[o][state.at[o]].footprint) < RULE_REACH_M for s in spots)]
             out.append(("; ".join(problems), stations.union(*near)))
-        if any(after > before + 1e-9 for before, after in zip(self._home_cut_off, [t.cut_off(w) for t, w in zip(self.trips, self.walked(self.floors(state.at, spots)), strict=True)], strict=True)):
+        walked = self.walked(self.floors(state.at, spots))
+        if any(after > before + 1e-9 for before, after in zip(self._home_cut_off, [t.cut_off(w) for t, w in zip(self.trips, walked, strict=True)], strict=True)):
             out.append(("no way left for a group's trip", stations.union(*moved.values())))
+        if moved:
+            # the stations as they are, every object where it stands
+            home = self.walked(self.floors([0] * len(state.at), spots))
+            worse = [g for g, t, w, h in zip(self.names, self.trips, walked, home, strict=True) if t.unplanned(w) > t.unplanned(h) + 1e-9]
+            if worse:
+                out.append((f"the moved objects leave more trips of {', '.join(worse)} without a way at the planning width", frozenset().union(*moved.values())))
 
         def stranded(at: Sequence[int]) -> float:
             return navr_check(self.space.base, [place.PlacedElement(c.name, self.poses[o][at[o]].footprint, None, True) for o, c in enumerate(self.objects)]).floor_loss_m2  # type: ignore[arg-type]
@@ -624,14 +675,16 @@ class Building:
         stations = self.stations_of(search, groups, False)
         key: Key = (0, 0, tuple(range(len(search.spots[SEARCHED[2]]))))
         floors = self.floors(state.at, [self.stations.pools[n][k] for n, k in self.stations.members(state.key)])
-        terms = {"stations": stations.cost(key), "trips": np.array([t.lost_s_h(w) for t, w in zip(self.trips, self.walked(floors), strict=True)]), "stops": self.stops_s_h(state.at), "guidance": np.zeros(len(self.names))}
+        walked = self.walked(floors)
+        terms = {"stations": stations.cost(key), "trips": np.array([t.lost_s_h(w) for t, w in zip(self.trips, walked, strict=True)]), "stops": self.stops_s_h(state.at), "guidance": np.zeros(len(self.names))}
+        unplanned = {g: t.unplanned(w) for g, t, w in zip(self.names, self.trips, walked, strict=True)}
         if response is not None:
             terms["trips"] = np.array([response.delay_s_h.get(g, t) for g, t in zip(self.names, terms["trips"], strict=True)])
         if self._cane is not None:
             cane = groups[self.names[self._cane]]
             terms["guidance"][self._cane] = sum(MV.shoreline_exposure(self.empty, self.level, f, long_cane=cane, facts=self.search.facts).cane_exposure_s_h for f in floors)  # type: ignore[arg-type]
         by_group = {name: {g: float(v) for g, v in zip(self.names, values, strict=True)} for name, values in terms.items()}
-        return Certified(state, layout, relocations, navr, by_group, stations.seconds(key), stations.metres(key), stations.record(key))
+        return Certified(state, layout, relocations, navr, by_group, stations.seconds(key), stations.metres(key), stations.record(key), unplanned)
 
     def site_of(self, certified: Certified) -> Site:
         """The site with the objects `certified` moves moved."""
@@ -690,6 +743,7 @@ class State:
     cost: tuple[float, ...]
     seconds: float
     metres_moved: float = 0.0
+    unplanned: tuple[float, ...] = ()
 
     @property
     def moved(self) -> int:
@@ -697,9 +751,10 @@ class State:
 
     @property
     def rank(self) -> tuple[float, ...]:
-        """What a better layout has less of: the worst-off group's cost, the next group's and so on, the drive seconds,
-        the moved objects and how far they move."""
-        return (*(round(c / RESOLUTION_S_H) for c in sorted(self.cost, reverse=True)), round(self.seconds, 2), self.moved, round(self.metres_moved, 1))
+        """What a better layout has less of: the share of the worst-off group's trips without a planning way, the next
+        group's and so on (`planned_rank`); the worst-off group's cost, the next group's and so on, the drive seconds, the
+        moved objects and how far they move."""
+        return (*planned_rank(self.unplanned), *(round(c / RESOLUTION_S_H) for c in sorted(self.cost, reverse=True)), round(self.seconds, 2), self.moved, round(self.metres_moved, 1))
 
 
 @attrs.frozen(eq=False)
@@ -715,7 +770,7 @@ class Broken:
 class Certified:
     """A layout that passes every rule on the site: its stations and their NAV@r verdict, the objects it moves, its
     `terms` (`TERMS`) per group [s per h per member], the robots' drive seconds and metres per job, and its stations
-    as their search reports them."""
+    as their search reports them; per group the share of its trips without a way at its planning width (`unplanned`)."""
 
     state: State
     layout: Layout
@@ -725,6 +780,7 @@ class Certified:
     seconds: float
     metres: float
     stations: Mapping[str, Any]
+    unplanned: Mapping[str, float] = attrs.field(factory=dict)
 
     @property
     def joint(self) -> MV.JointLayout:
@@ -744,7 +800,7 @@ class Certified:
 
     @property
     def rank(self) -> tuple[float, ...]:
-        return (*(round(c / RESOLUTION_S_H) for c in sorted(self.cost.values(), reverse=True)), round(self.seconds, 2), len(self.relocations), round(self.state.metres_moved, 1))
+        return (*planned_rank(self.unplanned.values()), *(round(c / RESOLUTION_S_H) for c in sorted(self.cost.values(), reverse=True)), round(self.seconds, 2), len(self.relocations), round(self.state.metres_moved, 1))
 
     def record(self) -> dict[str, Any]:
         """The layout as its station search reports one, with the objects it moves and what it costs."""
@@ -754,6 +810,7 @@ class Certified:
             "worst_group": self.worst[0],
             "cost": {g: round(v, 4) for g, v in self.cost.items()},
             "terms": {t: {g: round(v, 4) for g, v in by.items()} for t, by in self.terms.items()},
+            "unplanned": {g: round(v, 4) for g, v in self.unplanned.items()},
             "drive_s": round(self.seconds, 3),
             "travel_m": round(self.metres, 3),
             "moved": len(self.relocations),
@@ -792,7 +849,7 @@ class Walk:
     def state(self, at: Sequence[int], key: Key) -> State:
         b = self.b
         cost = b.stations.cost(key) + b.placed_s_h(at)
-        return State(tuple(int(p) for p in at), key, tuple(float(c) for c in cost), b.stations.seconds(key), float(b._away[b.rows(at)].sum()))
+        return State(tuple(int(p) for p in at), key, tuple(float(c) for c in cost), b.stations.seconds(key), float(b._away[b.rows(at)].sum()), tuple(float(u) for u in b.placed_unplanned(at, key)))
 
     @staticmethod
     def score(cost: Sequence[float] | np.ndarray) -> float:
@@ -842,6 +899,7 @@ class Walk:
         stays = np.array([o not in left for o in range(self.n)])
         moved = int(np.count_nonzero(np.asarray(at)[stays]))
         rest = b.stations.cost(key) + b._rest + b._all_cost[b.rows(at)[stays]].sum(axis=0)
+        rest_unplanned = b._rest_unplanned + b._all_unplanned[b.rows(at)[stays]].sum(axis=0) + b.spots_unplanned(key)
         for o in self.rng.permutation(np.asarray(out, dtype=np.int64)).tolist():
             full = self.run.most is not None and moved >= self.run.most
             tries = np.zeros(1, dtype=np.int64) if full else np.arange(len(b.poses[o]))
@@ -853,8 +911,10 @@ class Walk:
             cost = rest[None, :] + b._cost[o][tries]
             cost = cost + (b.stops_by_pose(at, o)[tries] if b.objects[o].has_demand else b.stops_s_h(at)[None, :])
             worst = -np.sort(-cost, axis=1)
+            shares = -np.sort(-(rest_unplanned[None, :] + b._unplanned[o][tries]), axis=1)
             away = b._away[b._first[o] + tries]
-            for i in np.lexsort((away, *(np.round(worst[:, g] / RESOLUTION_S_H) for g in reversed(range(worst.shape[1]))))).tolist():
+            keys = (*(np.round(worst[:, g] / RESOLUTION_S_H) for g in reversed(range(worst.shape[1]))), *(np.round(shares[:, g], PLANNED_DIGITS) for g in reversed(range(shares.shape[1]))))
+            for i in np.lexsort((away, *keys)).tolist():
                 if not math.isfinite(worst[i, 0]):
                     return None
                 at[o] = int(tries[i])
@@ -865,6 +925,7 @@ class Walk:
             left.discard(o)
             moved += at[o] != 0
             rest = rest + b._cost[o][at[o]]
+            rest_unplanned = rest_unplanned + b._unplanned[o][at[o]]
         return at
 
     def new_stations(self, state: State, *, eject: bool) -> tuple[Key, list[int]] | None:
@@ -973,7 +1034,9 @@ class Walk:
                 continue
             heat = hot * (cold / hot) ** (i / max(1, self.run.steps - 1)) if hot > 0 else 0.0
             worse = self.score(new.cost) - self.score(state.cost)
-            if worse <= 0 or (heat > 0 and self.rng.random() < math.exp(-worse / heat)):
+            ahead, behind = planned_rank(new.unplanned), planned_rank(state.unplanned)
+            # fewer trips without a planning way first, whatever the cost; as many, by the cost
+            if ahead < behind or (ahead == behind and (worse <= 0 or (heat > 0 and self.rng.random() < math.exp(-worse / heat)))):
                 state = new
                 keep[(new.at, new.key)] = new
             if new.rank < best.rank:

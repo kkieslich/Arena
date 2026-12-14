@@ -91,20 +91,21 @@ def search(
     epoch: int,
     key: np.ndarray,
     item: np.ndarray,
+    off: float = 0.0,
 ) -> float:
     """The seconds of the shortest walk from cell `src` to cell `dst` (-1: to every cell, left in `best` where `seen` is
-    `epoch`) past the `blocked` cells; `guide` is a lower bound of the seconds from each cell to `dst`."""
+    `epoch`) past the `blocked` cells; `guide` less `off` is a lower bound of the seconds from each cell to `dst`."""
     if blocked[src] > 0 or (dst >= 0 and blocked[dst] > 0):
         return math.inf
     guided = dst >= 0
     best[src], seen[src], parent[src] = 0.0, epoch, -1
-    size = _push(key, item, 0, guide[src] if guided else 0.0, src)
+    size = _push(key, item, 0, max(guide[src] - off, 0.0) if guided else 0.0, src)
     while size > 0:
         k, u, size = _pop(key, item, size)
         d = best[u]
         if u == dst:
             return d
-        bound = (guide[u] if guided else 0.0) + d * (1.0 - _TIE)
+        bound = (max(guide[u] - off, 0.0) if guided else 0.0) + d * (1.0 - _TIE)
         if k > bound + 1e-9:
             continue
         for m in range(nbr.shape[1]):
@@ -114,7 +115,7 @@ def search(
             nd = d + step_s[m]
             if seen[v] != epoch or nd < best[v] - 1e-9:
                 best[v], seen[v], parent[v] = nd, epoch, u
-                size = _push(key, item, size, (guide[v] if guided else 0.0) + nd * (1.0 - _TIE), v)
+                size = _push(key, item, size, (max(guide[v] - off, 0.0) if guided else 0.0) + nd * (1.0 - _TIE), v)
         if has_link[u]:
             for e in range(len(link_from)):
                 if link_from[e] != u:
@@ -125,7 +126,7 @@ def search(
                 nd = d + link_s[e]
                 if seen[v] != epoch or nd < best[v] - 1e-9:
                     best[v], seen[v], parent[v] = nd, epoch, u
-                    size = _push(key, item, size, (guide[v] if guided else 0.0) + nd * (1.0 - _TIE), v)
+                    size = _push(key, item, size, (max(guide[v] - off, 0.0) if guided else 0.0) + nd * (1.0 - _TIE), v)
     return math.inf
 
 
@@ -141,13 +142,21 @@ def _sees(ids: np.ndarray, blocked: np.ndarray, r0: int, c0: int, r1: int, c1: i
 
 
 @njit(cache=True)
-def _taut(ids: np.ndarray, blocked: np.ndarray, rows: np.ndarray, cols: np.ndarray, best: np.ndarray, parent: np.ndarray, dst: int, cell_s: float, path: np.ndarray) -> float:
-    """The seconds of the way `search` left in `parent`, pulled taut: straight wherever the floor between is free."""
+def _trace(parent: np.ndarray, dst: int, path: np.ndarray) -> int:
+    """The cells of the way `search` left in `parent`, from `dst` back to where it began, into `path`; their number."""
     n, at = 0, dst
     while at >= 0:
         path[n] = at
         n += 1
         at = int(parent[at])
+    return n
+
+
+@njit(cache=True)
+def _taut(ids: np.ndarray, blocked: np.ndarray, rows: np.ndarray, cols: np.ndarray, best: np.ndarray, parent: np.ndarray, dst: int, cell_s: float, path: np.ndarray) -> float:
+    """The seconds of the way `search` left in `parent`, pulled taut: straight wherever the floor between is free. The
+    way's cells, from `dst` back, are left in `path`."""
+    n = _trace(parent, dst, path)
     total, i = 0.0, 0
     while i < n - 1:
         a = int(path[i])
@@ -179,14 +188,121 @@ def _taut(ids: np.ndarray, blocked: np.ndarray, rows: np.ndarray, cols: np.ndarr
 
 
 @njit(cache=True)
+def _snap(nbr: np.ndarray, step_s: np.ndarray, blocked: np.ndarray, closed: np.ndarray, src: int, limit_s: float, best: np.ndarray, seen: np.ndarray, epoch: int, key: np.ndarray, item: np.ndarray) -> tuple[int, float]:
+    """The cell nearest `src` along the floor (past the `blocked` cells) that is not `closed`, and its seconds from
+    `src`; (-1, inf) where none lies within `limit_s`."""
+    if blocked[src] > 0:
+        return -1, math.inf
+    if closed[src] == 0:
+        return src, 0.0
+    best[src], seen[src] = 0.0, epoch
+    size = _push(key, item, 0, 0.0, src)
+    while size > 0:
+        k, u, size = _pop(key, item, size)
+        if k > best[u] + 1e-12:
+            continue
+        if closed[u] == 0:
+            return u, k
+        for m in range(nbr.shape[1]):
+            v = nbr[u, m]
+            if v < 0 or blocked[v] > 0:
+                continue
+            nd = k + step_s[m]
+            if nd > limit_s + 1e-9:
+                continue
+            if seen[v] != epoch or nd < best[v] - 1e-9:
+                best[v], seen[v] = nd, epoch
+                size = _push(key, item, size, nd, v)
+    return -1, math.inf
+
+
+@njit(cache=True)
+def _waits(
+    path: np.ndarray,
+    n: int,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    narrow: np.ndarray,
+    cell_m: float,
+    room_m: float,
+    cf_ptr: np.ndarray,
+    cf_path: np.ndarray,
+    cf_pos: np.ndarray,
+    q_ptr: np.ndarray,
+    q_rows: np.ndarray,
+    q_cols: np.ndarray,
+    q_a: np.ndarray,
+    mark: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    found: np.ndarray,
+    stamp: int,
+) -> tuple[float, int]:
+    """The seconds a walk (the `n` cells of `path`, from its goal back to its start) waits at the stretches it takes
+    by turns: the runs of its `narrow` cells, two less than `room_m` apart one. Per stretch, the sum of rate over speed
+    squared of its opposing walkers (`q_a` of the crowd's ways that cross it against the walk) times its length squared,
+    halved. Returns them and the last `stamp` used on `mark`."""
+    total = 0.0
+    i = n - 1
+    while i >= 0:
+        if not narrow[path[i]]:
+            i -= 1
+            continue
+        last, length, pending = i, cell_m, 0.0
+        k = i
+        while k > 0:
+            a, b = path[k], path[k - 1]
+            if max(abs(rows[b] - rows[a]), abs(cols[b] - cols[a])) > 2:
+                break
+            pending += cell_m * math.hypot(rows[b] - rows[a], cols[b] - cols[a])
+            if pending >= room_m:
+                break
+            if narrow[b]:
+                length += pending
+                pending = 0.0
+                last = k - 1
+            k -= 1
+        j = last
+        # the stretch's way: from the cell before it to the cell after it
+        a, b = path[min(i + 1, n - 1)], path[max(j - 1, 0)]
+        dr, dc = rows[b] - rows[a], cols[b] - cols[a]
+        stamp += 1
+        count = 0
+        for x in range(j, i + 1):
+            c = path[x]
+            for e in range(cf_ptr[c], cf_ptr[c + 1]):
+                q, pos = cf_path[e], cf_pos[e]
+                if mark[q] != stamp:
+                    mark[q], lo[q], hi[q] = stamp, pos, pos
+                    found[count] = q
+                    count += 1
+                else:
+                    lo[q] = min(lo[q], pos)
+                    hi[q] = max(hi[q], pos)
+        against = 0.0
+        for x in range(count):
+            q = found[x]
+            first, end = q_ptr[q] + max(lo[q] - 1, 0), q_ptr[q] + min(hi[q] + 1, q_ptr[q + 1] - q_ptr[q] - 1)
+            if (q_rows[end] - q_rows[first]) * dr + (q_cols[end] - q_cols[first]) * dc < 0:
+                against += float(q_a[q])
+        total += against * length * length / 2.0
+        i = j - 1
+    return total, stamp
+
+
+@njit(cache=True)
 def walk_pairs(
     nbr: np.ndarray,
     step_s: np.ndarray,
     cell_s: float,
+    cell_m: float,
+    room_m: float,
     ids: np.ndarray,
     rows: np.ndarray,
     cols: np.ndarray,
     blocked: np.ndarray,
+    closed: np.ndarray,
+    narrow: np.ndarray,
     link_from: np.ndarray,
     link_to: np.ndarray,
     link_s: np.ndarray,
@@ -195,21 +311,86 @@ def walk_pairs(
     goals: np.ndarray,
     goal_row: np.ndarray,
     to_goal: np.ndarray,
+    snap_s: float,
+    crowd: tuple[np.ndarray, ...],
     todo: np.ndarray,
     grid_s: np.ndarray,
     taut_s: np.ndarray,
+    planned: np.ndarray,
     work: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     epoch: int,
-) -> int:
-    """Walk the pairs `todo` (from cell `starts[p]` to `goals[p]`, its guide row `goal_row[p]` of `to_goal`): their
-    seconds along the grid into `grid_s`, pulled taut into `taut_s`. Returns the last epoch used."""
+    stamp: int,
+) -> tuple[int, int]:
+    """Walk the pairs `todo` (from cell `starts[p]` to `goals[p]`, its guide row `goal_row[p]` of `to_goal`) as
+    HumanSim's planner routes them: between the cells nearest their ends (within `snap_s`) that are not `closed` (the
+    planning floor), where those are joined there (`planned`); else the shortest way past the `blocked` cells, waiting
+    where it takes stretches of `narrow` cells by turns against the `crowd` (`_waits`, two stretches less than `room_m`
+    apart one). Their seconds along the grid into `grid_s`
+    (legs to the planning floor included, waits not), pulled taut and with the waits into `taut_s`. Returns the last
+    epoch used and the last stamp on the crowd's marks."""
     best, seen, parent, key, item, path = work
+    cf_ptr, cf_path, cf_pos, q_ptr, q_rows, q_cols, q_a, mark, lo, hi, found = crowd
     for p in todo:
+        s0, g0 = int(starts[p]), int(goals[p])
+        guide = to_goal[goal_row[p]]
         epoch += 1
-        s = search(nbr, step_s, blocked, link_from, link_to, link_s, has_link, int(starts[p]), int(goals[p]), to_goal[goal_row[p]], best, seen, parent, epoch, key, item)
+        a, leg_a = _snap(nbr, step_s, blocked, closed, s0, snap_s, best, seen, epoch, key, item)
+        epoch += 1
+        b, leg_b = _snap(nbr, step_s, blocked, closed, g0, snap_s, best, seen, epoch, key, item)
+        s = math.inf
+        if a >= 0 and b >= 0:
+            epoch += 1
+            s = search(nbr, step_s, closed, link_from, link_to, link_s, has_link, a, b, guide, best, seen, parent, epoch, key, item, leg_b)
+        if s < math.inf:
+            planned[p] = True
+            grid_s[p] = s + leg_a + leg_b
+            taut_s[p] = _taut(ids, closed, rows, cols, best, parent, b, cell_s, path) + leg_a + leg_b
+            continue
+        planned[p] = False
+        epoch += 1
+        s = search(nbr, step_s, blocked, link_from, link_to, link_s, has_link, s0, g0, guide, best, seen, parent, epoch, key, item, 0.0)
         grid_s[p] = s
-        taut_s[p] = _taut(ids, blocked, rows, cols, best, parent, int(goals[p]), cell_s, path) if s < math.inf else math.inf
-    return epoch
+        if s == math.inf:
+            taut_s[p] = math.inf
+            continue
+        taut = _taut(ids, blocked, rows, cols, best, parent, g0, cell_s, path)
+        wait, stamp = _waits(path, _trace(parent, g0, path), rows, cols, narrow, cell_m, room_m, cf_ptr, cf_path, cf_pos, q_ptr, q_rows, q_cols, q_a, mark, lo, hi, found, stamp)
+        taut_s[p] = taut + wait
+    return epoch, stamp
+
+
+@njit(cache=True)
+def way_of(
+    nbr: np.ndarray,
+    step_s: np.ndarray,
+    blocked: np.ndarray,
+    closed: np.ndarray,
+    link_from: np.ndarray,
+    link_to: np.ndarray,
+    link_s: np.ndarray,
+    has_link: np.ndarray,
+    s0: int,
+    g0: int,
+    guide: np.ndarray,
+    snap_s: float,
+    work: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    epoch: int,
+) -> tuple[int, int]:
+    """The cells of the way `walk_pairs` walks from `s0` to `g0`, from the goal back, into the work's path (without the
+    legs to the planning floor); their number (0: no way) and the last epoch used."""
+    best, seen, parent, key, item, path = work
+    epoch += 1
+    a, _ = _snap(nbr, step_s, blocked, closed, s0, snap_s, best, seen, epoch, key, item)
+    epoch += 1
+    b, leg_b = _snap(nbr, step_s, blocked, closed, g0, snap_s, best, seen, epoch, key, item)
+    if a >= 0 and b >= 0:
+        epoch += 1
+        if search(nbr, step_s, closed, link_from, link_to, link_s, has_link, a, b, guide, best, seen, parent, epoch, key, item, leg_b) < math.inf:
+            return _trace(parent, b, path), epoch
+    epoch += 1
+    if search(nbr, step_s, blocked, link_from, link_to, link_s, has_link, s0, g0, guide, best, seen, parent, epoch, key, item, 0.0) < math.inf:
+        return _trace(parent, g0, path), epoch
+    return 0, epoch
 
 
 @njit(cache=True)
@@ -227,4 +408,4 @@ def touched(from_start: np.ndarray, to_goal: np.ndarray, start_row: np.ndarray, 
     return out[:n]
 
 
-__all__ = ["MOVES", "neighbours", "search", "touched", "walk_pairs"]
+__all__ = ["MOVES", "neighbours", "search", "touched", "walk_pairs", "way_of"]
