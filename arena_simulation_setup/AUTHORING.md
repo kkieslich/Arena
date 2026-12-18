@@ -1420,6 +1420,20 @@ A captured object (`arena-assets splat --object`) is placed like any other
 object, as an `objects:` entry. Isaac renders it and its sensors see it. It is
 visual only, so robots drive through it, unless the bundle carries a collider.
 
+A scanned site becomes a world with its furniture as separate objects with
+one command. `arena-assets splat-segment SCAN --detect --out-world WORLD`
+takes the scan's world (zones, walls, stairs, and the scan splat with its
+collider mesh as one object) and writes WORLD: each bench, bin, plant, counter
+and the like carved out of the scan as its own object bundle with ASA tags,
+placed in `objects:`, and the floor's tactile guidance strips as
+`tactile_paths:`. The objects are found with open-vocabulary detection on
+virtual camera views and named by a vision-language model served locally,
+for example by the `vllm` feature (see the [README](../README.md#vllm)); the
+scan never leaves the machine. `flowedit build WORLD` and
+`flowedit demand WORLD --propose` take the world from there. The
+[arena_assets README](../arena_assets/README.md#scan-to-world) lists the
+stages, options and GPU needs.
+
 Any object bundle can carry a collider mesh that `annotation.yaml` names under
 `collider:`. It is baked into the bundle's USD and SDF models, where it takes
 the place of the visual meshes as the collision. Without one, objects collide
