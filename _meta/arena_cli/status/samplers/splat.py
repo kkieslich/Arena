@@ -17,7 +17,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from arena_cli.status import splatview
+from arena_cli.status import splatview, viser
 from arena_cli.status.record import Record, make
 from arena_cli.status.samplers import sh, tail_lines
 
@@ -143,9 +143,15 @@ def _running(ctx: dict[str, Any]) -> set[str]:
     return ctx["containers"]
 
 
-def view_links(run: str) -> list[dict[str, str]] | None:
-    """A View link to the 3DGS web viewer once the run has a compressed copy (splatview.py)."""
-    return [{"label": "View", "href": f"splat/{run}/"}] if splatview.ready(run) else None
+def view_links(run: str, live: bool = False) -> list[dict[str, str]] | None:
+    """Viewer links: live viser of a running training; for a finished run the compressed copy in the browser
+    (splatview.py) and the exact render by viser on the GPU, started on demand (viser.py)."""
+    if live:
+        return [{"label": "View live", "href": f"view/{run}/"}]
+    links = [{"label": "View", "href": f"splat/{run}/"}] if splatview.ready(run) else []
+    if viser.finished(run):
+        links.append({"label": "Exact view (GPU)", "href": f"view/{run}/"})
+    return links or None
 
 
 def _metrics(m: dict[str, Any]) -> dict[str, float]:
@@ -193,6 +199,7 @@ def training(ctx: dict[str, Any]) -> list[Record]:
                     "splat.train",
                     name,
                     "running",
+                    links=view_links(name, live=viser.TRAIN_PREFIX + name in running),
                     rate=rate,
                     eta_s=eta,
                     metrics={"train_psnr": round(psnr, 3)} if psnr is not None else None,
