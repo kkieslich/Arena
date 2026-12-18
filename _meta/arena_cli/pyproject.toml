@@ -10,5 +10,6 @@ requires-python = ">=3.10"
 dependencies = []
 
 [tool.setuptools]
-packages = ["arena_cli", "arena_cli.features"]
+packages = ["arena_cli", "arena_cli.features", "arena_cli.status", "arena_cli.status.samplers"]
 package-dir = { "arena_cli" = "." }
+package-data = { "arena_cli.status" = ["page.html", "README.md"] }
