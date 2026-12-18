@@ -42,7 +42,7 @@ the underlying launch file or tool."""
 
 SECTIONS = {
     "Simulation": ["runtime", "env", "viz", "cleanup", "launch", "train", "demo", "lockstep"],
-    "Attach": ["human", "robot", "cam", "web", "mcp"],
+    "Attach": ["human", "robot", "cam", "web", "status", "mcp"],
     "Workspace": ["healthcheck", "build", "rebuild", "test", "deps", "update", "preload", "uninstall", "settings", "fork"],
     "Data": ["asset", "evaluation"],
     "Features": ["feature", "registry"],
@@ -509,6 +509,22 @@ def web(args: list[str]) -> int:
     from arena_cli import web as _web_mod
 
     return _web_mod.main(args)
+
+
+@verb("status", passthrough=True)
+def status(args: list[str]) -> int:
+    """Report and watch what Arena runs, pipelines and machines are doing.
+
+      status serve  [--listen unix:PATH|127.0.0.1:PORT] [--profile P] [--auth-file F | --no-auth]
+      status emit   KIND NAME STATE [--progress DONE/TOTAL[:UNIT]] [--metric K=V]... [--stage S] [--parent ID]
+      status ingest | push | sample | list
+
+    Producers report records into a per-host store (`emit`, or `arena_cli.status.emit` from Python); `serve` samples
+    the host, reads the store and serves a phone page plus /api/status behind basic auth. See _meta/arena_cli/status/README.md.
+    """
+    from arena_cli.status.__main__ import main as _status_main
+
+    return _status_main(args)
 
 
 @verb("lockstep", complete=_LOCKSTEP_SPEC)

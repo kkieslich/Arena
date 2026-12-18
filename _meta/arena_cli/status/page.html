@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#111418">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Arena status</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1b1f24;--mut:#667080;--line:#e3e6ea;--bar:#e9ecf0;
+  --ok:#2e9e5b;--run:#2f6fdb;--warn:#d48a0b;--err:#d43c3c;--idle:#9aa3ad;--pre:#f6f7f9}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1215;--card:#181c21;--fg:#e6e9ed;--mut:#8b95a1;--line:#262c33;
+  --bar:#262c33;--ok:#3fbf74;--run:#5b93f0;--warn:#e6a23c;--err:#f06464;--idle:#6b7580;--pre:#12161a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  padding:env(safe-area-inset-top) 0 calc(24px + env(safe-area-inset-bottom))}
+header{position:sticky;top:0;z-index:2;background:var(--bg);padding:10px 12px 8px;border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:baseline;gap:8px}
+h1{font-size:18px;margin:0;flex:1}
+#upd{color:var(--mut);font-size:12px}
+button{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:4px 10px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chip{font-size:12px;padding:2px 8px;border-radius:99px;background:var(--card);border:1px solid var(--line);white-space:nowrap}
+main{max-width:760px;margin:0 auto;padding:4px 10px}
+.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--idle);border-radius:10px;padding:8px 11px;margin:10px 0}
+.card.ok{border-left-color:var(--ok)}.card.run{border-left-color:var(--run)}.card.warn{border-left-color:var(--warn)}.card.err{border-left-color:var(--err)}
+.ct{display:flex;gap:8px;align-items:baseline;margin-bottom:2px}
+.ct b{flex:1;font-size:15px}
+.sum{color:var(--mut);font-size:12px;text-align:right}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--idle);flex:none;position:relative;top:-1px}
+.dot.ok{background:var(--ok)}.dot.run{background:var(--run)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+.row{padding:6px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.rl{display:flex;flex-wrap:wrap;column-gap:8px;align-items:baseline}
+.lab{flex:1 1 9em;min-width:0;overflow-wrap:anywhere;font-size:14px}
+.val{font-variant-numeric:tabular-nums;font-size:14px;text-align:right;margin-left:auto}
+.st{font-size:11px;padding:0 6px;border-radius:99px;border:1px solid currentColor;margin-left:6px;white-space:nowrap}
+.st.ok{color:var(--ok)}.st.run{color:var(--run)}.st.warn{color:var(--warn)}.st.err{color:var(--err)}.st.idle{color:var(--idle)}
+.sub{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+.bar{height:5px;background:var(--bar);border-radius:3px;margin-top:4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--run)}
+.row.ok .bar i{background:var(--ok)}.row.warn .bar i{background:var(--warn)}.row.err .bar i{background:var(--err)}
+details summary{color:var(--mut);font-size:12px;cursor:pointer}
+pre{margin:4px 0 0;background:var(--pre);border-radius:6px;padding:6px 8px;font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
+  white-space:pre-wrap;overflow-wrap:anywhere;max-height:11em;overflow:auto}
+.note{color:var(--mut);font-size:12px;margin-top:4px}
+.empty{color:var(--mut);padding:30px 4px;text-align:center}
+#off{display:none;background:var(--err);color:#fff;border-radius:10px;padding:8px 11px;margin:10px 0;font-size:14px}
+body.offline main #groups,body.offline main #att{opacity:.55}
+</style>
+</head>
+<body>
+<header>
+  <div class="top"><h1>Arena status</h1><span id="upd">loading…</span><button id="rf" aria-label="refresh">↻</button></div>
+  <div class="chips" id="chips"></div>
+</header>
+<main><div id="off"></div><div id="att"></div><div id="groups"><div class="empty">loading…</div></div></main>
+<script>
+"use strict";
+// Group by kind prefix; the first match wins. A record's own "group" overrides this.
+const GROUPS = [
+  ["splat.train", "3DGS training"], ["splat.stage", "3DGS pipeline stages"], ["splat.result", "3DGS results"],
+  ["scan.", "Scan app"], ["arena.", "Arena runs"], ["gpu", "GPUs"], ["container", "Containers"],
+  ["host", "Machines"], ["status.", "Status service"], ["", "Other"]];
+const LEVEL = {failed: "err", down: "err", warn: "warn", stopped: "warn", running: "run", queued: "idle", up: "ok", ok: "ok", done: "ok"};
+const RANK = {err: 0, warn: 1, run: 2, idle: 3, ok: 4};
+const KEEP = "arena-status-last";  // last good snapshot, also read by the proxy's offline page
+let last = null, fetchedAt = 0, offlineSince = null;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null && text !== "") e.textContent = String(text);
+  return e;
+}
+function age(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 90) return s + "s";
+  if (s < 5400) return Math.round(s / 60) + "m";
+  if (s < 172800) return Math.floor(s / 3600) + "h" + String(Math.floor(s % 3600 / 60)).padStart(2, "0");
+  return Math.floor(s / 86400) + "d";
+}
+function num(v) {
+  if (typeof v !== "number") return String(v);
+  if (Math.abs(v) >= 1000) return (v / 1000).toFixed(1) + "k";
+  return Number.isInteger(v) ? String(v) : v.toFixed(Math.abs(v) < 1 ? 3 : 2);
+}
+function level(r) { return r.stale ? "warn" : (LEVEL[r.state] || "idle"); }
+function group(r) { return r.group || GROUPS.find(([p]) => r.kind.startsWith(p))[1]; }
+
+function valueText(r) {
+  if (r.summary) return r.summary;
+  const p = r.progress;
+  if (p && p.done !== undefined && p.done !== null) {
+    return p.total ? `${num(p.done)} / ${num(p.total)} · ${Math.round(100 * p.done / p.total)}%` : `${num(p.done)} ${p.unit || ""}`;
+  }
+  if (r.metrics) return Object.entries(r.metrics).map(([k, v]) => `${k.toUpperCase()} ${num(v)}`).join(" · ");
+  return "";
+}
+function subText(r, now) {
+  const b = [];
+  if (r.stage) b.push(r.stage);
+  if (r.summary && r.progress && r.progress.total) b.push(`${num(r.progress.done)} / ${num(r.progress.total)}`);
+  if ((r.summary || r.progress) && r.metrics && r.state !== "done") b.push(Object.entries(r.metrics).map(([k, v]) => `${k} ${num(v)}`).join(" · "));
+  if (r.rate) b.push(`${r.rate.toFixed(1)} ${(r.progress && r.progress.unit) || ""}/s`);
+  if (r.eta_s) b.push(`ETA ${age(r.eta_s)}`);
+  if (r.started && ["running", "up", "queued"].includes(r.state)) b.push(`${r.state === "up" ? "up" : "elapsed"} ${age(now - r.started)}`);
+  if (r.duration_s) b.push(`took ${age(r.duration_s)}`);
+  if (r.finished) b.push(`finished ${age(now - r.finished)} ago`);
+  if (r.last_output) b.push(`last output ${age(now - r.last_output)} ago`);
+  for (const [k, v] of Object.entries(r.fields || {})) if (v !== null && v !== "") b.push(`${k}: ${v}`);
+  if (r.parent) b.push(`from ${r.parent}`);
+  if (r.stale) b.push(`STALE: no report for ${age(now - r.updated)}`);
+  return b.join(" · ");
+}
+function barOf(r) {
+  if (typeof r.bar === "number") return r.bar;
+  const p = r.progress;
+  return p && p.total ? p.done / p.total : null;
+}
+
+function renderRow(r, now) {
+  const lv = level(r), rw = el("div", "row " + lv);
+  const rl = el("div", "rl"), lab = el("span", "lab", r.name);
+  if (lv !== "ok" || r.state === "done") lab.append(el("span", "st " + lv, r.stale ? "stale" : r.state));
+  rl.append(lab, el("span", "val", valueText(r)));
+  rw.append(rl);
+  const sub = subText(r, now);
+  if (sub) rw.append(el("div", "sub", sub + (r.host && last.multi ? ` · ${r.host}` : "")));
+  const bar = barOf(r);
+  if (bar !== null) { const b = el("div", "bar"), i = el("i"); i.style.width = (100 * Math.min(1, Math.max(0, bar))).toFixed(1) + "%"; b.append(i); rw.append(b); }
+  if (r.log && r.log.length) {
+    const d = el("details"); d.open = lv === "err";
+    d.append(el("summary", "", "log"), el("pre", "", r.log.join("\n"))); rw.append(d);
+  }
+  if (r.note) rw.append(el("div", "note", r.note));
+  return rw;
+}
+
+function render() {
+  if (!last) return;
+  const now = last.now + (Date.now() / 1000 - fetchedAt);
+  const chips = document.getElementById("chips"), groups = document.getElementById("groups"), att = document.getElementById("att");
+  chips.replaceChildren(); groups.replaceChildren(); att.replaceChildren();
+  last.multi = Object.keys(last.hosts).length > 1;
+  for (const [h, t] of Object.entries(last.hosts).sort()) {
+    const stale = now - t > 180, ch = el("span", "chip");
+    ch.append(el("span", "dot " + (stale ? "err" : "ok")), document.createTextNode(` ${h} · ${age(now - t)}`));
+    chips.append(ch);
+  }
+  const byGroup = new Map(GROUPS.map(([, g]) => [g, []]));
+  for (const r of last.records) { const g = group(r); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(r); }
+  const bad = last.records.filter(r => ["err", "warn"].includes(level(r)));
+  if (bad.length) {
+    const c = el("div", "card err"), t = el("div", "ct");
+    t.append(el("span", "dot err"), el("b", "", "Needs attention"), el("span", "sum", String(bad.length))); c.append(t);
+    for (const r of bad.sort((a, b) => RANK[level(a)] - RANK[level(b)])) c.append(renderRow(r, now));
+    att.append(c);
+  }
+  for (const [g, rs] of byGroup) {
+    if (!rs.length) continue;
+    rs.sort((a, b) => RANK[level(a)] - RANK[level(b)] || (a.order ?? 0) - (b.order ?? 0) || (b.started || b.finished || 0) - (a.started || a.finished || 0) || a.name.localeCompare(b.name));
+    const lv = ["err", "warn", "run", "ok", "idle"].find(l => rs.some(r => level(r) === l));
+    const c = el("div", "card " + lv), t = el("div", "ct");
+    const n = {}; for (const r of rs) n[r.state] = (n[r.state] || 0) + 1;
+    t.append(el("span", "dot " + lv), el("b", "", g), el("span", "sum", Object.entries(n).map(([s, k]) => `${k} ${s}`).join(" · ")));
+    c.append(t);
+    for (const r of rs) c.append(renderRow(r, now));
+    groups.append(c);
+  }
+  if (!last.records.length) groups.append(el("div", "empty", "No records yet."));
+  document.getElementById("upd").textContent = "page " + age(Date.now() / 1000 - fetchedAt) + " ago";
+}
+
+async function load() {
+  try {
+    const r = await fetch("api/status", {cache: "no-store", credentials: "same-origin"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    last = await r.json(); fetchedAt = Date.now() / 1000; offlineSince = null;
+    try { localStorage.setItem(KEEP, JSON.stringify({at: fetchedAt, data: {...last, records: last.records.map(({log, ...x}) => x)}})); } catch (_) {}
+    document.body.classList.remove("offline"); document.getElementById("off").style.display = "none";
+    render();
+  } catch (e) {
+    if (!last) {
+      try { const k = JSON.parse(localStorage.getItem(KEEP)); if (k) { last = k.data; fetchedAt = k.at; } } catch (_) {}
+    }
+    if (offlineSince === null) offlineSince = fetchedAt || Date.now() / 1000;
+    const off = document.getElementById("off");
+    off.textContent = `Status server not reachable (dell switched off or tunnel down) · last contact ${fetchedAt ? new Date(fetchedAt * 1000).toLocaleString() + " (" + age(Date.now() / 1000 - fetchedAt) + " ago)" : "never"} · showing the last data · retrying every 30 s`;
+    off.style.display = "block"; document.body.classList.add("offline");
+    render();
+  }
+}
+document.getElementById("rf").onclick = load;
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+setInterval(load, 30000);
+setInterval(() => { if (last) document.getElementById("upd").textContent = "page " + age(Date.now() / 1000 - fetchedAt) + " ago"; }, 5000);
+load();
+</script>
+</body>
+</html>
