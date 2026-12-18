@@ -46,6 +46,8 @@ pre{margin:4px 0 0;background:var(--pre);border-radius:6px;padding:6px 8px;font:
   white-space:pre-wrap;overflow-wrap:anywhere;max-height:11em;overflow:auto}
 .note{color:var(--mut);font-size:12px;margin-top:4px}
 .empty{color:var(--mut);padding:30px 4px;text-align:center}
+#off{display:none;background:var(--err);color:#fff;border-radius:10px;padding:8px 11px;margin:10px 0;font-size:14px}
+body.offline main #groups,body.offline main #att{opacity:.55}
 </style>
 </head>
 <body>
@@ -53,7 +55,7 @@ pre{margin:4px 0 0;background:var(--pre);border-radius:6px;padding:6px 8px;font:
   <div class="top"><h1>Arena status</h1><span id="upd">loading…</span><button id="rf" aria-label="refresh">↻</button></div>
   <div class="chips" id="chips"></div>
 </header>
-<main><div id="att"></div><div id="groups"><div class="empty">loading…</div></div></main>
+<main><div id="off"></div><div id="att"></div><div id="groups"><div class="empty">loading…</div></div></main>
 <script>
 "use strict";
 // Group by kind prefix; the first match wins. A record's own "group" overrides this.
@@ -63,7 +65,8 @@ const GROUPS = [
   ["host", "Machines"], ["status.", "Status service"], ["", "Other"]];
 const LEVEL = {failed: "err", down: "err", warn: "warn", stopped: "warn", running: "run", queued: "idle", up: "ok", ok: "ok", done: "ok"};
 const RANK = {err: 0, warn: 1, run: 2, idle: 3, ok: 4};
-let last = null, fetchedAt = 0;
+const KEEP = "arena-status-last";  // last good snapshot, also read by the proxy's offline page
+let last = null, fetchedAt = 0, offlineSince = null;
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -174,10 +177,19 @@ async function load() {
   try {
     const r = await fetch("api/status", {cache: "no-store", credentials: "same-origin"});
     if (!r.ok) throw new Error("HTTP " + r.status);
-    last = await r.json(); fetchedAt = Date.now() / 1000;
+    last = await r.json(); fetchedAt = Date.now() / 1000; offlineSince = null;
+    try { localStorage.setItem(KEEP, JSON.stringify({at: fetchedAt, data: {...last, records: last.records.map(({log, ...x}) => x)}})); } catch (_) {}
+    document.body.classList.remove("offline"); document.getElementById("off").style.display = "none";
     render();
   } catch (e) {
-    document.getElementById("upd").textContent = "fetch failed: " + e.message;
+    if (!last) {
+      try { const k = JSON.parse(localStorage.getItem(KEEP)); if (k) { last = k.data; fetchedAt = k.at; } } catch (_) {}
+    }
+    if (offlineSince === null) offlineSince = fetchedAt || Date.now() / 1000;
+    const off = document.getElementById("off");
+    off.textContent = `Status server not reachable (dell switched off or tunnel down) · last contact ${fetchedAt ? new Date(fetchedAt * 1000).toLocaleString() + " (" + age(Date.now() / 1000 - fetchedAt) + " ago)" : "never"} · showing the last data · retrying every 30 s`;
+    off.style.display = "block"; document.body.classList.add("offline");
+    render();
   }
 }
 document.getElementById("rf").onclick = load;

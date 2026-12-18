@@ -163,3 +163,8 @@ def test_module_runs_without_a_workspace(tmp_path: pathlib.Path) -> None:
     r = subprocess.run([sys.executable, "-m", "arena_cli.status", "emit", "x", "y", "ok"], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert list((tmp_path / "records").rglob("x~y.json"))
+
+
+def test_push_skips_quietly_when_the_serving_host_is_away(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["push", "--profile", "host", "--ssh", "status-host.invalid", "--remote", "true"]) == 0
+    assert "skipped" in capsys.readouterr().err

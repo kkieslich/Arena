@@ -124,8 +124,16 @@ def main(argv: list[str] | None = None) -> int:
             store.replace(recs, f"{a.source}.{part['source']}", host)
     elif a.cmd == "push":
         body = json.dumps({"host": host_name(), "sent": time.time(), "batches": _batch(a.profile)}, separators=(",", ":")).encode()
-        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", a.ssh, a.remote]
-        r = subprocess.run(ssh, input=body, capture_output=True, timeout=60)
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", a.ssh, a.remote]
+        try:
+            r = subprocess.run(ssh, input=body, capture_output=True, timeout=40)
+        except subprocess.TimeoutExpired:
+            print(f"arena status push: {a.ssh} did not answer, skipped", file=sys.stderr)
+            return 0
+        if r.returncode == 255:
+            # the serving host is away (switched off, network down): drop this pass; the next one sends fresh state
+            print(f"arena status push: {a.ssh} unreachable, skipped: {r.stderr.decode('utf-8', 'replace').strip()[-160:]}", file=sys.stderr)
+            return 0
         if r.returncode:
             sys.stderr.write(r.stderr.decode("utf-8", "replace"))
         return r.returncode

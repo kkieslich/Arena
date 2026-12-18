@@ -56,6 +56,19 @@ Or write `<store>/records/<host>/<source>/<kind>~<name>.json` atomically (temp f
 
 `v`, `id`, `updated`, `host` and `source` are set by the store.
 
+### Kinds in use
+| Kind | Name | States | Reported by |
+|---|---|---|---|
+| `arena.hub`, `arena.target` | hub, target name | `up`/`warn`/`down`, `running`/`ok` | sampler (hub `GET /hub/targets`) |
+| `splat.stage` | scene | `queued` → `running` (`stage` = step) → `done` / `failed` | pipeline (`sc_full.sh`); adapter until then |
+| `splat.train` | run | `queued` → `running` (`progress` in steps, `rate`, `eta_s`, `metrics.train_psnr`) → `done` (`metrics` psnr/ssim/lpips) / `failed` / `stopped` | trainer launcher; adapter (TensorBoard events) until then |
+| `splat.result` | run | `done` | adapter (`results.txt`) until `splat.train` carries the metrics |
+| `scan.server`, `scan.watcher` | service | `up` / `running` (streaming) / `down` | samplers on the scan host |
+| `scan.upload` | recording | `running` (`stage`: uploading, final poses pending) → `done` / `warn` | sampler; the watcher once it emits |
+| `host`, `gpu`, `container` | machine, GPU, container | `ok`/`warn`, `running`/`ok`, `running` | samplers |
+
+Use `parent` to chain them: `splat.train/<run>` → `splat.stage/<scene>` → `scan.upload/<recording>`.
+
 ### A new job type
 Pick a `kind` and emit from the job itself, at its state changes and from its progress loop. Nothing in this package
 or the page changes. Add a row to `GROUPS` in page.html only if the kind should get its own group heading.
@@ -83,6 +96,11 @@ python3 -m arena_cli.status serve --listen unix:$HOME/.local/state/arena/run/sta
 - `--auth-file` holds `user:bcrypt-hash` lines (the format Caddy's `basic_auth` uses; needs the `bcrypt` module). Every request is checked, so the service never answers without credentials, whatever forwards to it.
 - A unix socket is created with mode 600.
 - To reach it from outside the network, forward a port to the socket (for example `ssh -R`) and put TLS in front. The forwarding host holds no data and no page.
+
+### When the serving host is away
+- The page keeps the last good snapshot in the browser. When `/api/status` stops answering, it keeps showing that snapshot, dimmed, under an "offline since" banner, and retries every 30 s.
+- A proxy in front can serve a static page on 502/503/504 that reads the same snapshot (`localStorage["arena-status-last"]`, `{at, data}`), so a reload during the outage still shows when contact was lost.
+- `push` drops a pass when the serving host is unreachable (exit 0, one line on stderr). Nothing queues up; the next pass sends fresh state.
 
 Remote hosts push their samples to the serving host:
 
