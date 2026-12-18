@@ -21,6 +21,17 @@ ros2 launch arena_bringup arena_runtime.launch.py \
   robot.mobile.local_planner:=mppi
 ```
 
+Each contestant of a benchmark can bring its own flow map. `flow_map` is the file, `flow_key` the map inside it. Without
+`flow_map` the planner starts with zero flow (the shortest path) until a grid arrives on `flow_topic`. A `flow_map` that
+does not load fails the launch:
+
+```yaml
+contestants:
+  - {name: mppi_p_old, mobile: {driver: nav2, global_planner: cflow, local_planner: mppi, flow_map: /maps/edit.npz, flow_key: p_old}}
+  - {name: mppi_p_hat, mobile: {driver: nav2, global_planner: cflow, local_planner: mppi, flow_map: /maps/edit.npz, flow_key: p_hat}}
+  - {name: mppi_no_flow, mobile: {driver: nav2, global_planner: cflow, local_planner: mppi}}
+```
+
 With external `drl` local planners (`crowdnav`):
 
 ```bash
@@ -28,4 +39,13 @@ ros2 launch arena_bringup arena_runtime.launch.py \
   robot.mobile:=drl \
   robot.mobile.planner:=crowdnav \
   robot.mobile.global_planner:=nav2/cflow
+```
+
+## Do two flow maps give different routes?
+
+`cflow_route_check` asks the robot's own planner stack (footprint, inflation, flow weights), without a simulation, in a few
+seconds per world. It fails an edit whose maps give the same route, or that sends the robot through a gap it does not fit:
+
+```bash
+ros2 run arena_cflow_planner cflow_route_check <world dir> --start 10.2 3.25 --goal 31.4 18.1 --keys p_old p_hat
 ```
