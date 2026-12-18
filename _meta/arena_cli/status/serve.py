@@ -209,7 +209,7 @@ def _sampler_loop(profile: str, store: Store, interval: float, stop: threading.E
 
 
 def _reaper(stop: threading.Event) -> None:
-    while not stop.wait(60):
+    while not stop.wait(15):
         try:
             for run in viser.reap():
                 print(f"arena status: stopped the idle viewer of {run}", flush=True)

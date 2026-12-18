@@ -127,12 +127,13 @@ def test_view_relays_the_websocket_on_the_bare_path(served: str, upstream: _Vise
     while len(got) < 11:
         got += s.recv(64)
     assert got == b"frame bytes"
-    assert viser.CLIENTS.idle_for("r1", time.time(), 0) == 0.0  # someone watches
+    assert viser.CLIENTS.watching("r1", time.time()) == 1
+    assert viser.CLIENTS.idle_for("r1", time.time(), 0) == 0.0
     s.close()
     deadline = time.time() + 5
-    while viser.CLIENTS.open.get("r1") and time.time() < deadline:
+    while viser.CLIENTS.conns and time.time() < deadline:
         time.sleep(0.05)
-    assert viser.CLIENTS.open.get("r1") == 0
+    assert not viser.CLIENTS.conns and viser.CLIENTS.watching("r1", time.time()) == 0
 
 
 def test_view_starts_a_viewer_or_says_why_not(served: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,6 +149,7 @@ def test_view_starts_a_viewer_or_says_why_not(served: str, monkeypatch: pytest.M
 
 
 def _fake_podman(monkeypatch: pytest.MonkeyPatch, names: set[str], ports: dict[str, int] | None = None) -> list[str]:
+    """podman with these containers running; returns the podman calls made."""
     calls: list[str] = []
     monkeypatch.setattr(viser, "containers", lambda: set(names))
     monkeypatch.setattr(viser, "port_of", lambda c: (ports or {}).get(c))
@@ -155,20 +157,19 @@ def _fake_podman(monkeypatch: pytest.MonkeyPatch, names: set[str], ports: dict[s
     return calls
 
 
-def test_one_viewer_at_a_time_and_not_beside_two_trainings(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_newest_request_wins_but_not_beside_two_trainings(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log = tmp_path / "started"
     cmd = tmp_path / "view_run.sh"
     cmd.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
     cmd.chmod(0o755)
     monkeypatch.setattr(viser, "VIEW_CMD", str(cmd))
     assert viser.ensure_viewer("r1", finished=False)[0] == "none"
-    _fake_podman(monkeypatch, {"kki_view_r2"})
+    calls = _fake_podman(monkeypatch, {"kki_view_r2", "kki_exp_a", "great_napier"})
+    assert viser.ensure_viewer("r1", finished=True) == ("starting", "")  # the open viewer of r2 makes way
+    assert calls == ["stop -t 5 kki_view_r2"] and log.read_text() == "r1\n"
+    calls = _fake_podman(monkeypatch, {"kki_view_r2", "kki_exp_a", "kki_exp_b"})
     state, msg = viser.ensure_viewer("r1", finished=True)
-    assert state == "busy" and "r2" in msg
-    _fake_podman(monkeypatch, {"kki_exp_a", "kki_exp_b", "great_napier"})
-    assert viser.ensure_viewer("r1", finished=True)[0] == "busy"
-    _fake_podman(monkeypatch, {"kki_exp_a", "great_napier"})
-    assert viser.ensure_viewer("r1", finished=True) == ("starting", "")
+    assert state == "busy" and "2 trainings" in msg and calls == []  # the GPU is full: nothing stopped or started
     assert log.read_text() == "r1\n"
     _fake_podman(monkeypatch, {"kki_view_r1"}, {"kki_view_r1": 41000})
     assert viser.ensure_viewer("r1", finished=True)[0] == "ready"
@@ -180,16 +181,23 @@ def test_one_viewer_at_a_time_and_not_beside_two_trainings(tmp_path: pathlib.Pat
 
 
 def test_idle_viewers_stop_and_watched_or_new_ones_stay(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = 10_000.0
+    now = time.time()
     clients = viser.Clients()
     monkeypatch.setattr(viser, "CLIENTS", clients)
-    monkeypatch.setattr(viser, "IDLE_STOP_S", 900.0)
+    monkeypatch.setattr(viser, "IDLE_STOP_S", 120.0)
     calls = _fake_podman(monkeypatch, set())
-    monkeypatch.setattr(viser, "viewer_starts", lambda: {"old": now - 1000, "watched": now - 5000, "restarted": now - 10})
-    clients.enter("watched")
+    starts = {"old": now - 1000, "watched": now - 5000, "restarted": now - 10, "dropped": now - 1000}
+    monkeypatch.setattr(viser, "viewer_starts", lambda: starts)
+    clients.touch(clients.enter("watched"))
     clients.last["restarted"] = now - 5000  # an earlier viewer of the run was left long ago; this one just started
-    assert viser.reap(now) == ["old"]
-    assert calls == ["stop -t 10 kki_view_old"]
+    dropped = clients.enter("dropped")  # a phone closed the tab without closing the socket: no pong since
+    clients.conns[dropped] = ("dropped", now - 200)
+    clients.last["dropped"] = now - 200
+    assert clients.watching("dropped", now) == 0 and clients.watching("watched", now) == 1
+    assert sorted(viser.reap(now)) == ["dropped", "old"]
+    assert sorted(calls) == ["stop -t 10 kki_view_dropped", "stop -t 10 kki_view_old"]
+    clients.conns[dropped] = ("dropped", now - 20)  # silent for less than STALE_S: still there
+    assert clients.watching("dropped", now) == 1
 
 
 def test_running_trainings_get_a_live_link(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:

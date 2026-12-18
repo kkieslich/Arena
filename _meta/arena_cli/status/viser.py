@@ -6,8 +6,10 @@ splats. viser serves its single-file page relative to its root and accepts the w
 the `/view/<run>` prefix and splices the two sockets: nothing about viser changes, and whatever forwards to `serve`
 (a plain port forward on the VPS) only needs to pass websockets through.
 
-A finished run has no viser; `ensure_viewer` starts one on demand (the splat pipeline's `grut/view_run.sh`, one viewer at
-a time, GPU 1 only, refused while the GPU is busy with trainings), and `reap` stops it after a while without a client.
+A finished run has no viser; `ensure_viewer` starts one on demand (the splat pipeline's `grut/view_run.sh`, GPU 1, refused
+while two trainings use it). There is one user, so the newest request wins: opening another run stops the open viewer.
+`reap` stops a viewer 2 min after its last client. A client counts as gone once its websocket has been silent for
+STALE_S: viser pings every 20 s and a browser answers, but a phone that drops a tab often never closes the socket.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 
 RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -28,34 +31,52 @@ HOP_BY_HOP = {"authorization", "connection", "keep-alive", "proxy-authorization"
 VIEW_CMD = os.environ.get("ARENA_SPLAT_VIEW_CMD", "/data/apptainer_cache/kki/splat/tools_main/grut/view_run.sh")
 VIEW_PREFIX = "kki_view_"
 TRAIN_PREFIX = "kki_exp_"
-IDLE_STOP_S = float(os.environ.get("ARENA_SPLAT_VIEW_IDLE_S", "900"))
+IDLE_STOP_S = float(os.environ.get("ARENA_SPLAT_VIEW_IDLE_S", "120"))
+STALE_S = 35.0  # viser (websockets) pings every 20 s; a live browser's pong arrives well within this
 MAX_TRAININGS_FOR_VIEW = 2
 
 
 class Clients:
-    """Open websocket relays per run, so an on-demand viewer can be stopped once nobody watches."""
+    """Websocket relays per run and when the browser last sent anything, so a viewer can be stopped once nobody
+    watches."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.open: dict[str, int] = {}
-        self.last: dict[str, float] = {}
+        self.conns: dict[int, tuple[str, float]] = {}  # relay id -> (run, last bytes from the browser)
+        self.last: dict[str, float] = {}  # run -> last sign of any client
+        self._next = 0
 
-    def enter(self, run: str) -> None:
+    def enter(self, run: str) -> int:
         with self.lock:
-            self.open[run] = self.open.get(run, 0) + 1
+            self._next += 1
+            self.conns[self._next] = (run, time.time())
             self.last[run] = time.time()
+            return self._next
 
-    def leave(self, run: str) -> None:
+    def touch(self, conn: int) -> None:
         with self.lock:
-            self.open[run] = max(0, self.open.get(run, 0) - 1)
-            self.last[run] = time.time()
+            if conn in self.conns:
+                run = self.conns[conn][0]
+                self.conns[conn] = (run, time.time())
+                self.last[run] = time.time()
+
+    def leave(self, conn: int) -> None:
+        with self.lock:
+            run, _ = self.conns.pop(conn, ("", 0.0))
+            if run:
+                self.last[run] = time.time()
+
+    def watching(self, run: str, now: float) -> int:
+        """Clients of the run that are not silent for STALE_S."""
+        with self.lock:
+            return sum(1 for r, t in self.conns.values() if r == run and now - t < STALE_S)
 
     def idle_for(self, run: str, now: float, started: float) -> float:
-        """Seconds without a client since the later of the last client and the viewer's start (a new viewer must not
-        inherit the idle time of an earlier one for the same run)."""
+        """Seconds since the run's last live client, counted from the viewer's start at the earliest (a new viewer must
+        not inherit an earlier one's idle time)."""
+        if self.watching(run, now):
+            return 0.0
         with self.lock:
-            if self.open.get(run):
-                return 0.0
             return now - max(self.last.get(run, started), started)
 
 
@@ -122,14 +143,17 @@ def _scenes(root: str, run: str) -> list[str]:
 # --- relaying ---------------------------------------------------------------------------------------------------------
 
 
-def _pipe(src: socket.socket | io.BufferedIOBase, dst: socket.socket) -> None:
-    """Copy until EOF; src is a socket or the handler's buffered reader (it may hold bytes already read)."""
+def _pipe(src: socket.socket | io.BufferedIOBase, dst: socket.socket, seen: Callable[[], None] | None = None) -> None:
+    """Copy until EOF; src is a socket or the handler's buffered reader (it may hold bytes already read). `seen` is
+    called for every chunk."""
     read = src.read1 if isinstance(src, io.BufferedIOBase) else src.recv
     try:
         while True:
             b = read(65536)
             if not b:
                 break
+            if seen:
+                seen()
             dst.sendall(b)
     except OSError:
         pass
@@ -158,13 +182,12 @@ def relay(handler: BaseHTTPRequestHandler, run: str, port: int, path: str) -> No
             lines.append(f"{k}: {v}")
     lines.append("Connection: Upgrade" if ws else "Connection: close")
     handler.close_connection = True
-    if ws:
-        CLIENTS.enter(run)
+    conn = CLIENTS.enter(run) if ws else 0
     try:
         up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
         t = None
         if ws:  # only a websocket sends after its request; GET has no body
-            t = threading.Thread(target=_pipe, args=(handler.rfile, up), daemon=True)  # pyright: ignore[reportArgumentType]
+            t = threading.Thread(target=_pipe, args=(handler.rfile, up, lambda: CLIENTS.touch(conn)), daemon=True)  # pyright: ignore[reportArgumentType]
             t.start()
         _pipe(up, handler.connection)
         if t:  # viser closed: stop reading the browser too
@@ -175,7 +198,7 @@ def relay(handler: BaseHTTPRequestHandler, run: str, port: int, path: str) -> No
             t.join(timeout=5)
     finally:
         if ws:
-            CLIENTS.leave(run)
+            CLIENTS.leave(conn)
         up.close()
 
 
@@ -204,18 +227,18 @@ _start_lock = threading.Lock()
 
 
 def ensure_viewer(run: str, finished: bool) -> tuple[str, str]:
-    """Start the on-demand viewer for a finished run if the GPU allows; (state, message) with state in
-    `ready`, `starting`, `busy`, `none`."""
+    """Start the on-demand viewer for a finished run if the GPU allows, stopping any other one (the newest request
+    wins); (state, message) with state in `ready`, `starting`, `busy`, `none`."""
     if not finished or not RUN_NAME.match(run):
         return "none", "no finished checkpoint for this run"
-    with _start_lock:
+    with _start_lock:  # one check-stop-start at a time, so two requests cannot both start a viewer
         names = containers()
         if (VIEW_PREFIX + run) in names:
             return ("ready", "") if port_of(VIEW_PREFIX + run) else ("starting", "")
-        if others := viewers(names):
-            return "busy", f"another viewer is open ({', '.join(others)}); one at a time"
         if len(trainings(names)) >= MAX_TRAININGS_FOR_VIEW:
             return "busy", f"{len(trainings(names))} trainings are using the GPU; try again when one has finished"
+        for other in viewers(names):
+            _podman("stop", "-t", "5", VIEW_PREFIX + other, timeout=60)
         try:
             r = subprocess.run([VIEW_CMD, run], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
