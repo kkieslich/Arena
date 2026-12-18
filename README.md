@@ -62,6 +62,8 @@ Tune via [`_meta/docker/features/vllm/config.yaml`](_meta/docker/features/vllm/c
 | `port` / `proxy_port` | `8000` / `4000` | vllm / LiteLLM ports |
 
 After editing, re-run `arena feature vllm update` to recreate the container.
+
+`reasoning_parser` (default `qwen3`) sets vLLM's `--reasoning-parser`. To serve the vision-language model that `arena-assets splat-segment --detect` asks, set `model: Qwen/Qwen2.5-VL-7B-Instruct`, `reasoning_parser: none` (the default `qwen3` parser files a non-thinking model's answers as reasoning) and a `gpu_memory_utilization` that holds its weights (about 17 GB), then run it with `--vlm-model qwen`.
 The container will start automatically on source and continue running in the background. To free up GPU memory, stop it with `arena feature docker stop`.
 
 ## Usage
