@@ -21,6 +21,12 @@ def test_the_package_registers_this_module_as_the_task_layer() -> None:
     assert entry.load() is layer
 
 
+def test_the_layer_loads_a_crowd_alone() -> None:
+    from arena_runtime.env.task_layer import CrowdLayer
+
+    assert isinstance(layer, CrowdLayer)
+
+
 def _node(**declared: str) -> object:
     from arena_rclpy_mixins.ROSParamServer import ROSParamServer
 
