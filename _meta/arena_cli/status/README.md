@@ -126,3 +126,12 @@ python3 -m arena_cli.status splat-view list
 - **Initial view:** `viewer/camera.json` (`{position, target, fov}` in the PLY's coordinates), if the pipeline writes one. Otherwise the scene origin looking along +z: with COLMAP and VIO poses that is a capture camera. If the origin lies outside the scene, the viewer frames the whole scene.
 - **Viewer files:** `index.js`, `index.css` and the wasm decoders of `@playcanvas/supersplat-viewer`. They are fetched from the npm registry once (by `prepare`), checked against the pinned sha512, kept in `<store>/vendor/`, and served by `serve` itself. The phone makes no third-party requests.
 - **Options:** `?webgl` forces WebGL; `?budget=1` caps the splat budget (millions) on weak phones.
+- **Colours:** runs with PPISP post-processing learn an exposure and colour correction per training photo. A free camera has no photo, so the viewer shows the Gaussians without it, and the page says so. Colours can differ from the photos and from the renders the metrics come from.
+
+## Remote viewer (viser)
+`/view/<run>/` shows a run in 3DGRUT's own viser viewer: it renders on dell's GPU and streams frames, so the browser downloads no splats. `serve` relays the page and its websocket to the viser port on the host, behind the same auth; the browser's credentials stay with `serve`.
+
+- **Running trainings** get a **View live** button. Every `kki_exp_<run>` container publishes viser on a loopback port; `serve` asks `podman port`. The view shows the training as it goes; it renders once the camera moves.
+- **Finished trainings** get an **Exact view (GPU)** button (on runs with a `ckpt_last.pt`). Opening it starts `kki_view_<run>` with the pipeline's `grut/view_run.sh` (`$ARENA_SPLAT_VIEW_CMD`, default the deployed `tools_main` copy). It loads the last checkpoint on GPU 1 and is ready after about a minute; the page waits and reloads itself. Only one such viewer runs at a time, and none while two trainings run (the page says *busy*). `serve` stops a viewer after 15 min without a connected browser (`$ARENA_SPLAT_VIEW_IDLE_S`).
+- **Controls:** the viser panel includes the trainer's own controls (*Do Training*, *Terminate GUI*, *Export Model*). Anyone with the page login can pause a running training by unticking *Do Training*; on a finished run, *Terminate GUI* ends the viewer.
+- **Phones:** works in a phone browser; the panel becomes a bottom sheet over about half the screen, and a one-finger drag turns the view.

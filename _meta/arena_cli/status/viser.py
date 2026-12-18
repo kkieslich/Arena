@@ -12,18 +12,20 @@ a time, GPU 1 only, refused while the GPU is busy with trainings), and `reap` st
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import socket
 import subprocess
 import threading
 import time
-from typing import Any
+from http.server import BaseHTTPRequestHandler
 
 RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 VISER_PORT = "8080/tcp"
 HOP_BY_HOP = {"authorization", "connection", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "host"}
-VIEW_CMD = os.environ.get("ARENA_SPLAT_VIEW_CMD", "/data/apptainer_cache/kki/splat/splat_capture/grut/view_run.sh")
+# the splat pipeline's viewer launcher (scancapture grut/view_run.sh) in its deployed main copy
+VIEW_CMD = os.environ.get("ARENA_SPLAT_VIEW_CMD", "/data/apptainer_cache/kki/splat/tools_main/grut/view_run.sh")
 VIEW_PREFIX = "kki_view_"
 TRAIN_PREFIX = "kki_exp_"
 IDLE_STOP_S = float(os.environ.get("ARENA_SPLAT_VIEW_IDLE_S", "900"))
@@ -48,11 +50,13 @@ class Clients:
             self.open[run] = max(0, self.open.get(run, 0) - 1)
             self.last[run] = time.time()
 
-    def idle_for(self, run: str, now: float) -> float:
+    def idle_for(self, run: str, now: float, started: float) -> float:
+        """Seconds without a client since the later of the last client and the viewer's start (a new viewer must not
+        inherit the idle time of an earlier one for the same run)."""
         with self.lock:
             if self.open.get(run):
                 return 0.0
-            return now - self.last.get(run, now)
+            return now - max(self.last.get(run, started), started)
 
 
 CLIENTS = Clients()
@@ -118,9 +122,9 @@ def _scenes(root: str, run: str) -> list[str]:
 # --- relaying ---------------------------------------------------------------------------------------------------------
 
 
-def _pipe(src: Any, dst: socket.socket) -> None:
+def _pipe(src: socket.socket | io.BufferedIOBase, dst: socket.socket) -> None:
     """Copy until EOF; src is a socket or the handler's buffered reader (it may hold bytes already read)."""
-    read = src.read1 if hasattr(src, "read1") else src.recv
+    read = src.read1 if isinstance(src, io.BufferedIOBase) else src.recv
     try:
         while True:
             b = read(65536)
@@ -136,7 +140,7 @@ def _pipe(src: Any, dst: socket.socket) -> None:
             pass
 
 
-def relay(handler: Any, run: str, port: int, path: str) -> None:
+def relay(handler: BaseHTTPRequestHandler, run: str, port: int, path: str) -> None:
     """Send the handler's request to 127.0.0.1:port under `path` and splice both directions until they close.
 
     The browser's credentials stay here (Authorization is dropped); a plain request asks for `Connection: close`, a
@@ -158,10 +162,17 @@ def relay(handler: Any, run: str, port: int, path: str) -> None:
         CLIENTS.enter(run)
     try:
         up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-        t = threading.Thread(target=_pipe, args=(handler.rfile, up), daemon=True)
-        t.start()
+        t = None
+        if ws:  # only a websocket sends after its request; GET has no body
+            t = threading.Thread(target=_pipe, args=(handler.rfile, up), daemon=True)  # pyright: ignore[reportArgumentType]
+            t.start()
         _pipe(up, handler.connection)
-        t.join(timeout=1 if not ws else None)
+        if t:  # viser closed: stop reading the browser too
+            try:
+                handler.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+            t.join(timeout=5)
     finally:
         if ws:
             CLIENTS.leave(run)
@@ -177,6 +188,16 @@ def trainings(names: set[str]) -> list[str]:
 
 def viewers(names: set[str]) -> list[str]:
     return sorted(n[len(VIEW_PREFIX) :] for n in names if n.startswith(VIEW_PREFIX))
+
+
+def viewer_starts() -> dict[str, float]:
+    """Running on-demand viewers and when each started (unix time)."""
+    out = {}
+    for ln in (_podman("ps", "--filter", f"name=^{VIEW_PREFIX}", "--format", "{{.Names}} {{.StartedAt}}") or "").splitlines():
+        name, _, started = ln.partition(" ")
+        if name.startswith(VIEW_PREFIX) and started.strip().isdigit():
+            out[name[len(VIEW_PREFIX) :]] = float(started)
+    return out
 
 
 _start_lock = threading.Lock()
@@ -201,7 +222,6 @@ def ensure_viewer(run: str, finished: bool) -> tuple[str, str]:
             return "none", f"could not start the viewer: {e}"
         if r.returncode:
             return "none", f"could not start the viewer: {(r.stderr or r.stdout).strip()[-300:]}"
-        CLIENTS.leave(run)  # starts the idle clock
         return "starting", ""
 
 
@@ -209,8 +229,8 @@ def reap(now: float | None = None) -> list[str]:
     """Stop on-demand viewers nobody has watched for IDLE_STOP_S; returns the stopped runs."""
     now = now or time.time()
     stopped = []
-    for run in viewers(containers()):
-        if CLIENTS.idle_for(run, now) >= IDLE_STOP_S:
+    for run, started in viewer_starts().items():
+        if CLIENTS.idle_for(run, now, started) >= IDLE_STOP_S:
             _podman("stop", "-t", "10", VIEW_PREFIX + run, timeout=60)
             stopped.append(run)
     return stopped

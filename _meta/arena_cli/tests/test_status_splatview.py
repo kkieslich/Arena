@@ -21,7 +21,7 @@ PROPS = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity
 
 
 def _ply(path: pathlib.Path, points: list[tuple[float, float, float]]) -> None:
-    head = "ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % len(points)
+    head = f"ply\nformat binary_little_endian 1.0\nelement vertex {len(points)}\n"
     head += "".join(f"property float {p}\n" for p in PROPS) + "end_header\n"
     with open(path, "wb") as f:
         f.write(head.encode())
@@ -130,3 +130,12 @@ def test_finished_runs_get_a_view_link(splat_root: pathlib.Path, monkeypatch: py
     (splat_root / "runs" / "exp" / "results.txt").write_text("good_30k   psnr: 27.2,  ssim: 0.76,  lpips: 0.55,   N=2489070\nraw_30k   psnr: 27.1,  ssim: 0.76,  lpips: 0.55,   N=2479976\n")
     recs = {r["name"]: r for r in splat.results({})}
     assert recs["good_30k"]["links"][0]["href"] == "splat/good_30k/" and "links" not in recs["raw_30k"]
+
+
+def test_page_says_when_ppisp_colours_are_missing(splat_root: pathlib.Path) -> None:
+    scene = _run(splat_root, "pp_30k", ROOM)
+    meta = splatview.ready("pp_30k")
+    assert meta is not None and b"PPISP" not in splatview.page("pp_30k", meta)
+    (scene / "parsed.yaml").write_text("n_iterations: 30000\npost_processing:\n  method: ppisp\n  use_controller: true\nrender:\n  method: 3dgut\n")
+    assert splatview.post_processing(str(scene)) == "ppisp"
+    assert b"PPISP per-photo tone/colour not applied" in splatview.page("pp_30k", meta)

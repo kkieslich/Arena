@@ -70,6 +70,21 @@ def scene_dir(run: str) -> str | None:
     return max(done, key=os.path.getmtime) if done else None
 
 
+def post_processing(scene: str) -> str:
+    """The run's post-processing method from its parsed.yaml (`post_processing:` / `  method: ppisp`), or ""."""
+    try:
+        with open(os.path.join(scene, "parsed.yaml"), encoding="utf-8") as f:
+            block = False
+            for ln in f:
+                if not ln.startswith(" "):
+                    block = ln.rstrip() == "post_processing:"
+                elif block and ln.strip().startswith("method:"):
+                    return ln.split(":", 1)[1].strip().strip("'\"")
+    except OSError:
+        pass
+    return ""
+
+
 def _source_id(scene: str) -> dict[str, Any]:
     st = os.stat(os.path.join(scene, SOURCE))
     return {"size": st.st_size, "mtime": int(st.st_mtime)}
@@ -289,6 +304,10 @@ def page(run: str, meta: dict[str, Any]) -> bytes:
     }
     js = json.dumps(boot).replace("</", "<\\/")
     title = f"{run} · 3DGS"
+    scene = scene_dir(run)
+    note = ""
+    if scene and post_processing(scene) == "ppisp":
+        note = '<span class="note" title="PPISP learns an exposure and colour correction per training photo; a free camera has no photo, so the Gaussians are shown as they are. Colours can differ from the photos and from the renders the metrics are computed on.">PPISP per-photo tone/colour not applied</span>'
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -302,11 +321,12 @@ html,body{{height:100%;margin:0;overflow:hidden;background:#1a1a1c}}
 #arena-bar{{position:fixed;top:0;left:0;z-index:1000;display:flex;gap:10px;align-items:center;padding:6px 10px;
   font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#e6e9ed;background:rgba(0,0,0,.45);border-bottom-right-radius:8px}}
 #arena-bar a{{color:#9cc2ff;text-decoration:none}}
+#arena-bar .note{{color:#b8bec7;font-size:12px}}
 </style>
 <script type="application/json" id="boot">{js}</script>
 </head>
 <body>
-<div id="arena-bar"><a href="../../">&#8592; status</a><span>{_esc(run)}</span></div>
+<div id="arena-bar"><a href="../../">&#8592; status</a><span>{_esc(run)}</span>{note}</div>
 <script type="module">
 import {{ createViewer }} from "../../vendor/{VIEWER_DIR}/index.js";
 const boot = JSON.parse(document.getElementById("boot").textContent);
