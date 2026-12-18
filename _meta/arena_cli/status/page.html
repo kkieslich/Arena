@@ -45,6 +45,8 @@ details summary{color:var(--mut);font-size:12px;cursor:pointer}
 pre{margin:4px 0 0;background:var(--pre);border-radius:6px;padding:6px 8px;font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
   white-space:pre-wrap;overflow-wrap:anywhere;max-height:11em;overflow:auto}
 .note{color:var(--mut);font-size:12px;margin-top:4px}
+.links{margin-top:5px;display:flex;gap:8px;flex-wrap:wrap}
+.links a{font-size:13px;padding:3px 10px;border:1px solid var(--line);border-radius:12px;color:var(--run);text-decoration:none}
 .empty{color:var(--mut);padding:30px 4px;text-align:center}
 #off{display:none;background:var(--err);color:#fff;border-radius:10px;padding:8px 11px;margin:10px 0;font-size:14px}
 body.offline main #groups,body.offline main #att{opacity:.55}
@@ -65,6 +67,7 @@ const GROUPS = [
   ["host", "Machines"], ["status.", "Status service"], ["", "Other"]];
 const LEVEL = {failed: "err", down: "err", warn: "warn", stopped: "warn", running: "run", queued: "idle", up: "ok", ok: "ok", done: "ok"};
 const RANK = {err: 0, warn: 1, run: 2, idle: 3, ok: 4};
+const LINK = /^(?![a-z][a-z0-9+.-]*:|\/\/|\/)(?!.*\.\.)[A-Za-z0-9._~\/-]+(\?[A-Za-z0-9._~=&-]*)?$/i;  // relative links on this site only
 const KEEP = "arena-status-last";  // last good snapshot, also read by the proxy's offline page
 let last = null, fetchedAt = 0, offlineSince = null;
 
@@ -135,6 +138,12 @@ function renderRow(r, now) {
     d.append(el("summary", "", "log"), el("pre", "", r.log.join("\n"))); rw.append(d);
   }
   if (r.note) rw.append(el("div", "note", r.note));
+  const links = (r.links || []).filter(l => l && typeof l.href === "string" && LINK.test(l.href));
+  if (links.length) {
+    const d = el("div", "links");
+    for (const l of links) { const a = el("a", "", l.label || "open"); a.href = l.href; d.append(a); }
+    rw.append(d);
+  }
   return rw;
 }
 

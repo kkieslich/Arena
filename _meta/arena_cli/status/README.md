@@ -53,6 +53,7 @@ Or write `<store>/records/<host>/<source>/<kind>~<name>.json` atomically (temp f
 | `started`, `finished`, `last_output` | unix time | elapsed, finished-ago, last-output-ago |
 | `ttl_s` | number | how long a live state stays fresh without a new report |
 | `bar`, `note`, `group`, `order` | | display: bar 0..1 without progress, small print, group override, order within a group |
+| `links` | `[{label, href}]` | buttons under the row; `href` must be a relative path on the status site (`splat/<run>/`), anything else is not shown |
 
 `v`, `id`, `updated`, `host` and `source` are set by the store.
 
@@ -110,3 +111,27 @@ Remote hosts push their samples to the serving host:
 ```bash
 python3 -m arena_cli.status push --profile laptop --ssh dell --remote 'PYTHONPATH=<Arena>/_meta python3 -m arena_cli.status ingest --source laptop'
 ```
+
+## 3DGS viewer
+Finished trainings get a **View** button on the page (on `splat.train` and `splat.result`). It opens `/splat/<run>/`, the SuperSplat viewer (PlayCanvas, MIT) on a compressed copy of the run's `export_last.ply`, behind the same auth as the page.
+
+```bash
+python3 -m arena_cli.status splat-view prepare r1754_p1a_i_30k r1754_refactor_30k   # given runs
+python3 -m arena_cli.status splat-view prepare --recent 3 --max 1                    # cron: the newest finished run without a copy
+python3 -m arena_cli.status splat-view list
+```
+
+- **Conversion:** `splat-transform` (npm, pinned version) in a podman container built on first use. It runs without network, at `nice 19` on 4 CPUs (`--cpus`), with one GPU for the SOG k-means (`--gpu N`, a CDI index, default `$ARENA_SPLAT_GPU` or 1; never dell's GPU 0). About 10 s and 0.5 GB of GPU memory for 2.5 M Gaussians. `--gpu cpu` also works, but takes hours. It writes `viewer/scene.sog` (SOG, about 20x smaller than the PLY: 617 MB to 30 MB) and `viewer/meta.json` next to the export, once per export: a new export gets a new copy.
+- **Orientation:** the scenes are −y up. The conversion keeps the PLY's coordinates; the viewer turns splat content 180° about z (the 3DGS/COLMAP y-down convention), which puts them upright.
+- **Initial view:** `viewer/camera.json` (`{position, target, fov}` in the PLY's coordinates), if the pipeline writes one. Otherwise the scene origin looking along +z: with COLMAP and VIO poses that is a capture camera. If the origin lies outside the scene, the viewer frames the whole scene.
+- **Viewer files:** `index.js`, `index.css` and the wasm decoders of `@playcanvas/supersplat-viewer`. They are fetched from the npm registry once (by `prepare`), checked against the pinned sha512, kept in `<store>/vendor/`, and served by `serve` itself. The phone makes no third-party requests.
+- **Options:** `?webgl` forces WebGL; `?budget=1` caps the splat budget (millions) on weak phones.
+- **Colours:** runs with PPISP post-processing learn an exposure and colour correction per training photo. A free camera has no photo, so the viewer shows the Gaussians without it, and the page says so. Colours can differ from the photos and from the renders the metrics come from.
+
+## Remote viewer (viser)
+`/view/<run>/` shows a run in 3DGRUT's own viser viewer: it renders on dell's GPU and streams frames, so the browser downloads no splats. `serve` relays the page and its websocket to the viser port on the host, behind the same auth; the browser's credentials stay with `serve`.
+
+- **Running trainings** get a **View live** button. Every `kki_exp_<run>` container publishes viser on a loopback port; `serve` asks `podman port`. The view shows the training as it goes; it renders once the camera moves.
+- **Finished trainings** get an **Exact view (GPU)** button (on runs with a `ckpt_last.pt`). Opening it starts `kki_view_<run>` with the pipeline's `grut/view_run.sh` (`$ARENA_SPLAT_VIEW_CMD`, default the deployed `tools_main` copy). It loads the last checkpoint on GPU 1 and is ready after about a minute; the page waits and reloads itself. Only one such viewer runs: opening another run stops the open one (one user, the newest request wins). None starts while two trainings run on the GPU (the page says *busy*). `serve` stops a viewer 2 min after its last browser leaves (`$ARENA_SPLAT_VIEW_IDLE_S`). A browser whose websocket has been silent for 35 s counts as gone: viser pings every 20 s, and phones often drop a tab without closing the socket.
+- **Controls:** the viser panel includes the trainer's own controls (*Do Training*, *Terminate GUI*, *Export Model*). Anyone with the page login can pause a running training by unticking *Do Training*; on a finished run, *Terminate GUI* ends the viewer.
+- **Phones:** works in a phone browser; the panel becomes a bottom sheet over about half the screen, and a one-finger drag turns the view.

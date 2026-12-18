@@ -17,6 +17,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from arena_cli.status import splatview, viser
 from arena_cli.status.record import Record, make
 from arena_cli.status.samplers import sh, tail_lines
 
@@ -142,6 +143,17 @@ def _running(ctx: dict[str, Any]) -> set[str]:
     return ctx["containers"]
 
 
+def view_links(run: str, live: bool = False) -> list[dict[str, str]] | None:
+    """Viewer links: live viser of a running training; for a finished run the compressed copy in the browser
+    (splatview.py) and the exact render by viser on the GPU, started on demand (viser.py)."""
+    if live:
+        return [{"label": "View live", "href": f"view/{run}/"}]
+    links = [{"label": "View", "href": f"splat/{run}/"}] if splatview.ready(run) else []
+    if viser.finished(run):
+        links.append({"label": "Exact view (GPU)", "href": f"view/{run}/"})
+    return links or None
+
+
 def _metrics(m: dict[str, Any]) -> dict[str, float]:
     return {k[5:]: round(float(v), 4) for k, v in m.items() if k in ("mean_psnr", "mean_ssim", "mean_lpips")}
 
@@ -176,7 +188,7 @@ def training(ctx: dict[str, Any]) -> list[Record]:
                     m = _metrics(json.load(f))
             except (OSError, ValueError):
                 m = {}
-            recs.append(make("splat.train", name, "done", metrics=m, finished=os.path.getmtime(mfile), duration_s=dur, **common))
+            recs.append(make("splat.train", name, "done", metrics=m, finished=os.path.getmtime(mfile), duration_s=dur, links=view_links(name), **common))
         elif live:
             rate = step / dur if step and dur and dur > 30 else None
             eta = (total - step) / rate if rate and total and step is not None else None
@@ -187,6 +199,7 @@ def training(ctx: dict[str, Any]) -> list[Record]:
                     "splat.train",
                     name,
                     "running",
+                    links=view_links(name, live=viser.TRAIN_PREFIX + name in running),
                     rate=rate,
                     eta_s=eta,
                     metrics={"train_psnr": round(psnr, 3)} if psnr is not None else None,
@@ -250,7 +263,7 @@ def results(ctx: dict[str, Any]) -> list[Record]:
         if not m:
             continue
         name, p, s, lp, n = m.groups()
-        recs.append(make("splat.result", name, "done", metrics={"psnr": float(p), "ssim": float(s), "lpips": float(lp)}, fields={"gaussians": f"{int(n) / 1e6:.1f} M"} if n else None, order=len(recs)))
+        recs.append(make("splat.result", name, "done", metrics={"psnr": float(p), "ssim": float(s), "lpips": float(lp)}, fields={"gaussians": f"{int(n) / 1e6:.1f} M"} if n else None, order=len(recs), links=view_links(name)))
         if len(recs) >= 10:
             break
     return recs
