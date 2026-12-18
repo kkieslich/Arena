@@ -69,7 +69,7 @@ class Auth:
 
 
 def snapshot(store: Store) -> dict[str, Any]:
-    recs = store.load()
+    recs = store.merged()
     hosts: dict[str, float] = {}
     for r in recs:
         h = r.get("host", "?")

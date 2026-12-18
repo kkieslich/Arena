@@ -67,6 +67,11 @@ def validate(rec: object) -> Record:
     return out
 
 
+def is_sampler(rec: Mapping[str, Any]) -> bool:
+    """Whether a built-in sampler made the record (source `sampler.*`, or `<remote>.sampler.*` after ingest)."""
+    return "sampler" in str(rec.get("source", "")).split(".")
+
+
 class Store:
     def __init__(self, root: str | None = None) -> None:
         self.root = os.path.join(root or default_dir(), "records")
@@ -126,6 +131,25 @@ class Store:
                 age = now - float(rec.get("updated", 0))
                 rec["stale"] = rec.get("state") in LIVE_STATES and age > float(rec.get("ttl_s", DEFAULT_TTL_S))
                 out.append(rec)
+        return out
+
+    def merged(self, now: float | None = None) -> list[Record]:
+        """load(), one record per (host, id): a producer's own report wins over a sampler's for the same thing, and
+        the sampler only fills keys the producer left out (e.g. step progress read from a log while the job reports
+        its states). This lets a job adopt `emit` step by step while its adapter still runs."""
+        groups: dict[tuple[str, str], list[Record]] = {}
+        for rec in self.load(now):
+            groups.setdefault((rec.get("host", ""), rec["id"]), []).append(rec)
+        out = []
+        for recs in groups.values():
+            recs.sort(key=lambda r: (not is_sampler(r), float(r.get("updated", 0))), reverse=True)
+            top = dict(recs[0])
+            for other in recs[1:]:
+                for k, v in other.items():
+                    top.setdefault(k, v)
+            if len(recs) > 1:
+                top["sources"] = [r.get("source") for r in recs]
+            out.append(top)
         return out
 
     def prune(self, now: float | None = None) -> int:

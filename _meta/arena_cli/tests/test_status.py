@@ -168,3 +168,11 @@ def test_module_runs_without_a_workspace(tmp_path: pathlib.Path) -> None:
 def test_push_skips_quietly_when_the_serving_host_is_away(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["push", "--profile", "host", "--ssh", "status-host.invalid", "--remote", "true"]) == 0
     assert "skipped" in capsys.readouterr().err
+
+
+def test_a_producers_own_report_wins_and_the_adapter_fills_gaps(store: Store) -> None:
+    store.replace([make("splat.train", "r1", "running", progress={"done": 900, "total": 30000, "unit": "step"}, rate=12.0)], "sampler.splat.training", "dell")
+    store.put(make("splat.train", "r1", "running", stage="train", parent="splat.stage/s1"), host="dell")
+    (rec,) = store.merged()
+    assert rec["source"] == "emit" and rec["stage"] == "train" and rec["progress"]["done"] == 900 and rec["rate"] == 12.0
+    assert rec["sources"] == ["emit", "sampler.splat.training"]
