@@ -18,7 +18,9 @@ arena status emit   KIND NAME STATE [--stage S] [--progress DONE/TOTAL[:UNIT]] [
 arena status sample --profile P            print one sampling pass as JSON
 arena status ingest [--source S] [--host H] < batch.json
 arena status push   --profile P --ssh HOST --remote CMD     sample here, ingest there
-arena status list                          records in the store"""
+arena status list                          records in the store
+arena status splat-view prepare RUN... | --recent DAYS [--max N]   compressed copies for the 3DGS web viewer
+arena status splat-view list"""
 
 
 def _kv(items: list[str], numeric: bool) -> dict[str, object]:
@@ -80,13 +82,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ssh", required=True)
     p.add_argument("--remote", required=True, help="command on the ssh host that runs `arena status ingest`")
     sub.add_parser("list")
+    sv = sub.add_parser("splat-view", add_help=False)
+    sv.add_argument("rest", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     store = Store(a.store)
 
     if a.cmd == "serve":
+        from arena_cli.status import splatview
         from arena_cli.status.serve import Auth, serve
 
-        serve(a.listen, store, Auth(None if a.no_auth else a.auth_file), a.profile, a.interval)
+        serve(a.listen, store, Auth(None if a.no_auth else a.auth_file), a.profile, a.interval, splatview.viewer_dir(a.store))
     elif a.cmd == "emit":
         log = None
         if a.log_file:
@@ -137,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
         if r.returncode:
             sys.stderr.write(r.stderr.decode("utf-8", "replace"))
         return r.returncode
+    elif a.cmd == "splat-view":
+        from arena_cli.status import splatview
+
+        return splatview.main(a.rest, a.store)
     elif a.cmd == "list":
         now = time.time()
         for r in sorted(store.load(now), key=lambda r: (r.get("host", ""), r["kind"], r["name"])):

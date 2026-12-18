@@ -53,6 +53,7 @@ Or write `<store>/records/<host>/<source>/<kind>~<name>.json` atomically (temp f
 | `started`, `finished`, `last_output` | unix time | elapsed, finished-ago, last-output-ago |
 | `ttl_s` | number | how long a live state stays fresh without a new report |
 | `bar`, `note`, `group`, `order` | | display: bar 0..1 without progress, small print, group override, order within a group |
+| `links` | `[{label, href}]` | buttons under the row; `href` must be a relative path on the status site (`splat/<run>/`), anything else is not shown |
 
 `v`, `id`, `updated`, `host` and `source` are set by the store.
 
@@ -110,3 +111,18 @@ Remote hosts push their samples to the serving host:
 ```bash
 python3 -m arena_cli.status push --profile laptop --ssh dell --remote 'PYTHONPATH=<Arena>/_meta python3 -m arena_cli.status ingest --source laptop'
 ```
+
+## 3DGS viewer
+Finished trainings get a **View** button on the page (on `splat.train` and `splat.result`). It opens `/splat/<run>/`, the SuperSplat viewer (PlayCanvas, MIT) on a compressed copy of the run's `export_last.ply`, behind the same auth as the page.
+
+```bash
+python3 -m arena_cli.status splat-view prepare r1754_p1a_i_30k r1754_refactor_30k   # given runs
+python3 -m arena_cli.status splat-view prepare --recent 3 --max 1                    # cron: the newest finished run without a copy
+python3 -m arena_cli.status splat-view list
+```
+
+- **Conversion:** `splat-transform` (npm, pinned version) in a podman container built on first use. It runs without network, at `nice 19` on 4 CPUs (`--cpus`), with one GPU for the SOG k-means (`--gpu N`, a CDI index, default `$ARENA_SPLAT_GPU` or 1; never dell's GPU 0). About 10 s and 0.5 GB of GPU memory for 2.5 M Gaussians. `--gpu cpu` also works, but takes hours. It writes `viewer/scene.sog` (SOG, about 20x smaller than the PLY: 617 MB to 30 MB) and `viewer/meta.json` next to the export, once per export: a new export gets a new copy.
+- **Orientation:** the scenes are −y up. The conversion keeps the PLY's coordinates; the viewer turns splat content 180° about z (the 3DGS/COLMAP y-down convention), which puts them upright.
+- **Initial view:** `viewer/camera.json` (`{position, target, fov}` in the PLY's coordinates), if the pipeline writes one. Otherwise the scene origin looking along +z: with COLMAP and VIO poses that is a capture camera. If the origin lies outside the scene, the viewer frames the whole scene.
+- **Viewer files:** `index.js`, `index.css` and the wasm decoders of `@playcanvas/supersplat-viewer`. They are fetched from the npm registry once (by `prepare`), checked against the pinned sha512, kept in `<store>/vendor/`, and served by `serve` itself. The phone makes no third-party requests.
+- **Options:** `?webgl` forces WebGL; `?budget=1` caps the splat budget (millions) on weak phones.
