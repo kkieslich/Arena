@@ -77,6 +77,9 @@ or the page changes. Add a row to `GROUPS` in page.html only if the kind should 
 `emit` upserts one record (source `emit`). A sampler or a remote batch owns a source and replaces its whole set each
 pass, so things it stops reporting disappear. Finished records are dropped after 72 h, stale live ones after 24 h.
 
+When a producer and a sampler report the same `<kind>/<name>`, the page shows the producer's record and the sampler
+only fills keys it left out. So a job can adopt `emit` for its states while an adapter still supplies, say, step progress.
+
 ## Built-in samplers
 For things that do not report by themselves yet (`serve --profile`, `sample`, `push`):
 
