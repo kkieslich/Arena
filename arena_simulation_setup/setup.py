@@ -60,6 +60,7 @@ setup(
         f'{package_name}.kg': ['packages/*.toml'],
         f'{package_name}.generative.scenario': ['agent_types/*.yaml', 'promptgen/*.yaml', 'promptgen/*.md', 'promptgen/prompts/*.yaml'],
         f'{package_name}.generative.flowedit': ['demand_classes.yaml', 'demand_proposals.yaml'],
+        f'{package_name}.generative.flowedit.buildings': ['crowd.yaml', 'rule.md'],
     },
     data_files=[
         ('share/' + package_name, ['package.xml']),
