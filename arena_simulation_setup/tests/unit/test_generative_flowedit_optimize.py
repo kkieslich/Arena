@@ -132,6 +132,24 @@ def test_the_search_finds_the_best_layout_of_a_small_site(corridor: Path) -> Non
     assert max(best.cost) >= optimizer._bound(1.5 * reference.state.seconds) - 1e-9
 
 
+def test_the_search_says_which_movable_objects_it_leaves_out_and_why(corridor: Path) -> None:
+    doc = yaml.safe_load((corridor / "world.yaml").read_text())
+    # a bin that stands past every zone: the classifier calls it movable, the search has no room to move it in
+    doc["levels"][0]["objects"].append({"name": "stray_bin", "model": "Common/Object/trash_bin", "pose": [30.0, 2.0, 0.0, 0.0, 0.0, 0.0]})
+    (corridor / "world.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+    place.clear_cache()
+    settings = OP.Settings(jobs=1, restarts=1, steps=20, margins=(1.5,), curve=(0,), shortlist=1, rounds=1)
+    building = OP.Building(_search(corridor), _one_locker, group_occupancies(), scenario=_scenario(corridor), step_m=6.0, settings=settings, fixed=["south_sign"])
+    census = {r["name"]: r for r in building.census}
+    assert census["stray_bin"]["searched"] is False and census["stray_bin"]["left_out"] == ["it lies in no zone"]
+    assert census["south_sign"]["searched"] is False and census["south_sign"]["left_out"] == ["site config fixes it"]
+    searched = [r for r in building.census if r["searched"]]
+    assert {r["name"] for r in searched} == {c.name for c in building.objects}
+    assert all(r["left_out"] == [] and isinstance(r["other_poses"], int) and 0.0 < r["in_home_zone"] <= 1.0 for r in searched)
+    # the fixed architecture is no part of it
+    assert "pillar_1" not in census and "hose_outlet" not in census
+
+
 def test_layouts_keep_every_rule_stay_within_the_reference_and_gain_by_every_object_they_move(corridor: Path) -> None:
     building = _building(corridor)
     found = OP.Optimizer(building).run()

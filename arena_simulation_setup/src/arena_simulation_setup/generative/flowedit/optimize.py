@@ -193,6 +193,9 @@ class Building:
         known = [c if (m := moves.get(c.name)) is None else attrs.evolve(c, x=m.to_x, y=m.to_y, yaw=m.to_yaw, z=m.z, footprint=m.new_footprint) for c in known]
         #: The objects the optimizer moves, and the ones that stay but walkers stop at
         self.objects = MV.as_groups([c for c in known if c.is_movable and not any(fnmatch.fnmatchcase(c.name, pattern) for pattern in fixed)], together)
+        #: Every object the classifier calls movable: whether the search moves it, why not, how much of it stands in its
+        #: home zone, and (once the poses are known) how many other poses it may take
+        self.census = self._census(known, fixed)
         self._locked = frozenset(o for o, c in enumerate(self.objects) if c.name in moves)
         gone = {name for c in self.objects for name in (c.name, *c.rigid_children)}
         self.fixed_stops = [c for c in known if c.name not in gone and c.has_demand and c.footprint is not None]
@@ -207,6 +210,10 @@ class Building:
         self._cane = next((self.names.index(g) for g in CANE_GROUPS if g in self.names), None)
         self._price_spots()
         self._price_poses(step_m)
+        unit = {name: o for o, c in enumerate(self.objects) for name in (c.name, *c.rigid_children)}
+        for row in self.census:
+            if row["searched"]:
+                row["other_poses"] = len(self.poses[unit[row["name"]]]) - 1
         self._price_stops()
         self._loading_failed = set(self._spot_on(self.site, LOADING, search.loading).failed)
         #: The seats at the tables, and who reaches them on the site as it is
@@ -224,6 +231,30 @@ class Building:
         self.forbidden: list[frozenset[tuple[str, int, int]]] = []
 
     # --- setting up -----------------------------------------------------------------------------------------------------
+
+    def _census(self, known: Sequence[MV.ClassifiedObject], fixed: Sequence[str]) -> list[dict[str, Any]]:
+        """Per object the classifier calls movable: `searched`, else every reason it is `left_out` (the site config
+        fixes it, it has no footprint, its home zone is an excluded one, it lies in no zone), and the share of its
+        footprint in its home zone (`in_home_zone`), where the search keeps it."""
+        shapes = {z.name: z.shape() for z in self.site.world.levels[self.level].zones if len(z.polygon) >= 3}
+        searched = {name for c in self.objects for name in (c.name, *c.rigid_children)}
+        rows = []
+        for c in known:
+            if not c.category.is_movable:
+                continue
+            fp = c.footprint
+            reasons = []
+            if c.name not in searched:
+                if any(fnmatch.fnmatchcase(c.name, pattern) for pattern in fixed):
+                    reasons.append("site config fixes it")
+                if fp is None or c.local_footprint is None:
+                    reasons.append("no footprint")
+                elif c.home_zone is None:
+                    zone = MV._home_zone(shapes, c.x, c.y, fp)
+                    reasons.append(f"its zone {zone} is excluded" if zone is not None else "it lies in no zone")
+            share = round(fp.intersection(shapes[c.home_zone]).area / fp.area, 3) if fp is not None and fp.area > 0 and c.home_zone in shapes else None
+            rows.append({"name": c.name, "category": str(c.category), "home_zone": c.home_zone, "in_home_zone": share, "searched": c.name in searched, "left_out": reasons})
+        return rows
 
     def _price_spots(self) -> None:
         """What every station spot costs the groups beside its robots: their trips and the long-cane users' guidance."""
@@ -1063,7 +1094,8 @@ class Found:
     the best stations there (`stations_only`), the best layout per drive margin (`picks`), the `front` between the
     worst-off group's cost and the drive seconds, the best layout per number of moved objects (`curve`) and the
     `shortlist` for the crowd-response step, the best first; `bound` is a cost no layout of the search can have less of,
-    per margin; `traces` the runs' best cost by step; `broken` the layouts refused."""
+    per margin; `traces` the runs' best cost by step; `broken` the layouts refused; `objects` the building's census of
+    the objects the classifier calls movable (`Building.census`)."""
 
     reference: Certified
     stations_only: Certified
@@ -1074,6 +1106,7 @@ class Found:
     bound: Mapping[float, float]
     traces: Mapping[float, Sequence[Sequence[tuple[int, float]]]]
     broken: int
+    objects: Sequence[Mapping[str, Any]] = ()
 
     def change(self, layout: Certified) -> dict[str, float]:
         """Per group, the seconds an hour its members lose more than with the best stations on the site as it is."""
@@ -1204,7 +1237,7 @@ class Optimizer:
         if step_b is not None:
             responses = step_b([LayoutCandidate(place.apply_layout(b.site_of(c), c.layout, check=False), c.layout, c.relocations) for c in shortlist])
             shortlist = sorted(spread(lambda pair: b.respond(*pair), list(zip(shortlist, responses, strict=True)), s.jobs), key=lambda c: c.rank)
-        return Found(self.reference, stations_only, picks, _front(valid), curve, shortlist, {m: self._bound(cap) for m, cap in caps.items()}, traces, sum(isinstance(c, Broken) for c in self.seen.values()))
+        return Found(self.reference, stations_only, picks, _front(valid), curve, shortlist, {m: self._bound(cap) for m, cap in caps.items()}, traces, sum(isinstance(c, Broken) for c in self.seen.values()), tuple(b.census))
 
     def _best(self, states: Sequence[State], margin: float, most: int | None = None) -> Certified | None:
         """The best of `states` that passes every rule within `margin` and, with `most`, moves at most that many:

@@ -774,6 +774,7 @@ def _optimized(args: argparse.Namespace, space: _Space, stations_of: Any, groups
     site: dict[str, Any] = {} if config is None else {"links": config.links, "exclude": config.exclude, "fixed": config.fixed_objects, "together": config.object_groups}
     building = OP.Building(space.search, stations_of, groups, scenario=scenario, settings=settings, **site)
     _log(f"moving {len(building.objects)} objects ({sum(len(p) for p in building.poses)} poses) and the stations ({json.dumps({name: len(pool) for name, pool in building.stations.pools.items()})} spots)")
+    _log(_census_line(building.census))
     found = OP.Optimizer(building).run()
     _log(f"reference: the quickest stations on the site as it is, {found.reference.seconds:.1f} s of driving per job; {found.broken} layouts refused for a rule")
     for margin, c in found.picks.items():
@@ -782,6 +783,15 @@ def _optimized(args: argparse.Namespace, space: _Space, stations_of: Any, groups
         _log(f"at most {count:3d} objects moved: worst-off {c.worst[0]} {c.worst[1]:.2f} s/h; {_changes(found, c)}")
     _log("(the search's own score: a crowd-response step has still to judge the shortlist)")
     return found
+
+
+def _census_line(census: Sequence[Mapping[str, Any]]) -> str:
+    """The objects the classifier calls movable that the search does not move, each with why, and those it searches that
+    stand partly outside their home zone or have no other pose."""
+    left = [f"{r['name']} ({'; '.join(r['left_out'])})" for r in census if not r["searched"]]
+    stuck = [r["name"] for r in census if r["searched"] and r.get("other_poses") == 0]
+    outside = [f"{r['name']} {r['in_home_zone']:.0%}" for r in census if r["searched"] and r["in_home_zone"] is not None and r["in_home_zone"] < 0.9]
+    return f"{len(census)} objects the classifier calls movable, {len(census) - len(left)} searched; left out: {', '.join(left) or 'none'}; searched with no other pose: {', '.join(stuck) or 'none'}; searched, under 90 % in their home zone: {', '.join(outside) or 'none'}"
 
 
 def _changes(found: Any, layout: Any) -> str:  # noqa: ANN401 - an optimize.Found, an optimize.Certified
@@ -804,6 +814,7 @@ def _found_record(found: Any) -> dict[str, Any]:  # noqa: ANN401 - an optimize.F
         "front": [record(c) for c in found.front],
         "shortlist": [record(c) for c in found.shortlist],
         "refused": found.broken,
+        "objects": [dict(r) for r in found.objects],
     }
 
 
