@@ -58,6 +58,17 @@ def generate_launch_description() -> LaunchDescription:
         description="Whether to launch goal_to_plan_bridge alongside planner_server.",
     )
 
+    flow_map = LaunchArgument(
+        "flow_map",
+        default_value="",
+        description="Crowd-flow map file the planner loads (empty = flow_grid topic only).",
+    )
+    flow_key = LaunchArgument(
+        "flow_key",
+        default_value="",
+        description="Map inside the flow_map file, e.g. p_old or p_hat (empty = p_hat).",
+    )
+
     planner_name = PythonExpression(
         ['"cflow_isotropic" if "', kind.substitution, '" == "isotropic" else "cflow"']
     )
@@ -88,6 +99,8 @@ def generate_launch_description() -> LaunchDescription:
             "arena_env_node": arena_env_node.substitution,
             "env_namespace": LaunchConfiguration("env_namespace", default=""),
             "mobile_caps": mobile_caps.substitution,
+            "flow_map": flow_map.substitution,
+            "flow_key": flow_key.substitution,
             "sensors_json": sensors_json.substitution,
         }.items(),
     )
