@@ -163,6 +163,29 @@ def test_an_anchored_forecast_without_change_is_the_base_map() -> None:
     assert np.allclose(anchored(base, forecast, forecast), base)
 
 
+def test_an_anchored_forecast_keeps_the_base_total_and_stays_non_negative() -> None:
+    rng = np.random.default_rng(2)
+    base, edit, fbase = (rng.random((6, 7, M.BINS)) for _ in range(3))
+    edit[2, 3] = 0.0
+    out = anchored(3.5 * base, edit, fbase)
+    assert out.sum() == pytest.approx(3.5 * base.sum()) and (out >= 0.0).all()
+
+
+def test_an_anchored_forecast_of_a_right_base_forecast_is_the_edit_forecast() -> None:
+    rng = np.random.default_rng(3)
+    fbase, edit = rng.random((4, 5, M.BINS)), rng.random((4, 5, M.BINS))
+    assert np.allclose(anchored(2.0 * fbase, edit, fbase), edit / edit.sum() * 2.0 * fbase.sum())
+
+
+def test_an_anchored_forecast_leaves_no_queue_at_a_moved_object() -> None:
+    # A recorded queue of 10 at the old spot; the model sees a smaller queue (4) there and moves it 3 cells on.
+    recorded, before, after = (np.full((1, 6, M.BINS), 0.1) for _ in range(3))
+    recorded[0, 1, M.STANDING], before[0, 1, M.STANDING], after[0, 4, M.STANDING] = 10.0, 4.0, 4.0
+    out = anchored(recorded, after, before)
+    assert out[0, 1, M.STANDING] < 0.05 * recorded[0, 1, M.STANDING]  # the old spot keeps only its background (adding: 3.6 of 10)
+    assert out[0, 4, M.STANDING] > 0.9 * recorded[0, 1, M.STANDING]  # the recorded queue moved with the object (adding: 6.5)
+
+
 def test_maps_match_arena_evaluation() -> None:
     flow = pytest.importorskip("arena_evaluation.processing.flow")
     pl = pytest.importorskip("polars")
