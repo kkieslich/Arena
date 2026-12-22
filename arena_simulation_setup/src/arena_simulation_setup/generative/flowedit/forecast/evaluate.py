@@ -7,8 +7,9 @@ the JSD in bits against it, as `process_benchmark` pools them. Scoring against t
 - **transplanted**: a base map with the mass within `TRANSPLANT_M` of the edited object moved with it (`move`, headings
   turned by its yaw change), copied to the new object (`insert`, from the object it copies) or dropped (`remove`); other
   edits leave it stale.
-- **anchored** forecast: a recorded base map plus the demand model's change (forecast of the edit minus forecast of the
-  base). It reads recorded flow, so it is not an H1 forecaster.
+- **anchored** forecast: a recorded base map moved by the demand model's change (forecast of the edit against forecast of
+  the base), relatively: of each cell's recorded flow it keeps the share the model says stays and moves the rest to where
+  the model's flow grows. It reads recorded flow, so it is not an H1 forecaster.
 """
 
 from __future__ import annotations
@@ -281,13 +282,24 @@ class Forecaster:
 
 
 def anchored(base_map: np.ndarray, forecast_edit: np.ndarray, forecast_base: np.ndarray) -> np.ndarray:
-    """The recorded base map plus the forecast change, as distributions, negative cells cut to zero."""
+    """The recorded base map moved by the forecast change, with the base map's total.
+
+    As distributions a, e, b: where the model's flow falls (b > e), the cell keeps the share e / b of its recorded flow
+    a; the flow taken off is spread over the cells where the model's flow grows, in proportion to e - b there. No
+    parameter, mass kept, nothing cut at zero. Adding the change instead (max(0, a + e - b)) takes off the model's own
+    amount b - e: where the recorded queue is larger than the model's (or half a cell beside it) the rest stays behind as
+    a queue at an object that is gone, and where it is smaller the cut at zero drops flow the gain still adds elsewhere.
+    """
     import numpy as np
 
     a, e, b = normalized(base_map), normalized(forecast_edit), normalized(forecast_base)
     if a is None or e is None or b is None:
         return base_map
-    return np.maximum(0.0, a + e - b) * float(base_map.sum())
+    gain = np.maximum(e - b, 0.0)
+    gone = a * np.divide(np.maximum(b - e, 0.0), b, out=np.zeros_like(b), where=b > 0)
+    total = float(gain.sum())
+    moved = a if total <= 0.0 else a - gone + gain * (float(gone.sum()) / total)
+    return moved * float(base_map.sum())
 
 
 # --- transplanted baseline -------------------------------------------------------------------------------------------
