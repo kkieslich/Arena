@@ -4,7 +4,8 @@ Nothing in it comes from a recorded run. Per world (`raster`):
 - **channels** (`CHANNELS`, one (ny, nx) layer each, on the base world's 0.5 m flow grid): the rooms, the free space people
   walk (HumanSim's clearance, `scene._free`), its clearance, the open and the locked doors (`gated`), the entrances (doors
   in one room only, weighted by the settings' entrance rate), one layer per room purpose, and the people's start points
-  and idle stops as the reader draws them at the expected crowd's seeds (`scene.CROWD_SEEDS`, none of them a run's).
+  and idle stops as the reader draws them at the expected crowd's seeds (`scene.CROWD_SEEDS`, none of them a run's),
+  with where the walkers who pass through come in and leave (`model.Stream`).
 - **need channels** (`NEED_CHANNELS`, one stack per need the graph's objects satisfy): the fronts of its objects weighted
   by capacity and by dwell, their queue spots, the walking distance to the nearest front (as exp(-d / NEAR_M)), and the
   need's expected trips per person, spread over the rooms.
@@ -292,9 +293,10 @@ def raster(site: Site, scene: Scene, settings: Mapping[str, Any], *, demand: boo
         room_x.append((purpose, shape))
 
     people = scene.people
-    layers["starts"] = _splat(grid, [p.start for p in people], [p.weight for p in people])
-    stop_pts = [s for p in people for s in p.stops]
-    stop_w = [p.weight / len(p.stops) for p in people for _ in p.stops]
+    passing = scene.streams
+    layers["starts"] = _splat(grid, [*(p.start for p in people), *(s.start for s in passing)], [*(p.weight for p in people), *(s.present for s in passing)])
+    stop_pts = [*(s for p in people for s in p.stops), *(s.end for s in passing)]
+    stop_w = [*(p.weight / len(p.stops) for p in people for _ in p.stops), *(s.present for s in passing)]
     layers["stops"] = _splat(grid, stop_pts, stop_w)
     channels = np.stack([layers[c] for c in CHANNELS]).astype(np.float32)
 
@@ -372,7 +374,7 @@ def raster(site: Site, scene: Scene, settings: Mapping[str, Any], *, demand: boo
         for name, _, _ in EDGE_KINDS[1:]:
             edges[name] = _edges([], np.zeros((0, 0)))
 
-    people_n = float(sum(p.weight for p in people))
+    people_n = float(sum(p.weight for p in people) + sum(s.present for s in passing))
     room_n = max(1, int(rooms_mask.sum()))
     return Raster(
         world=site.name,

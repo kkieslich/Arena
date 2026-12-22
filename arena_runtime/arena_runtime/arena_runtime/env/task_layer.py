@@ -267,6 +267,22 @@ class TaskLayer(typing.Protocol):
     async def next_episode(self, *, previous: EpisodeRecord, queued: TaskModeOverrides) -> TaskModeOverrides: ...
 
 
+class CrowdScenario(typing.Protocol):
+    """A task layer's scenario loading, bound to an env whose crowd runs alone (`crowd_host.py`): no robots, no episode."""
+
+    async def reset(self, *, scenario: str, seed: int, parked: Sequence[str]) -> tuple[Sequence[Obstacle], Sequence[DynamicObstacle]]:
+        """The objects and the people of `scenario` at `seed`, with the floor of the `parked` spots (docked objects robots
+        stand at) closed to the crowd; ValueError for a spot the world does not have."""
+        ...
+
+
+@typing.runtime_checkable
+class CrowdLayer(typing.Protocol):
+    """A TaskLayer that can load a crowd scenario into an env without robots or an episode."""
+
+    def crowd_scenario(self, *, node: ArenaMixinNode, ctx: TaskContext) -> CrowdScenario: ...
+
+
 def task_layer_name(name: str = "") -> str:
     """name, else $ARENA_TASK_LAYER, else task_generator."""
     return name or os.environ.get(TASK_LAYER_ENV) or DEFAULT_TASK_LAYER

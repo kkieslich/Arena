@@ -193,8 +193,12 @@ class SiteConfig:
     added_walls: tuple[site_walls.AddedWall, ...] = ()
     #: optional directional tactile guide polylines supplementing or overriding `level.tactile_paths`
     tactile_paths: tuple[Any, ...] = ()
+    #: objects a layout search leaves where they are, by name or `fnmatch` pattern: fixed on site, or not the site's to
+    #: move; and objects that only move together (`optimize`)
+    fixed_objects: tuple[str, ...] = ()
+    object_groups: tuple[tuple[str, ...], ...] = ()
 
-    KEYS = ("site", "scenario", "exclude", "entrances", "courier_access", "outlets", "tactile_paths", "flow_split", "crowd_side", "crowd_density", "links", "removed_walls", "added_walls")
+    KEYS = ("site", "scenario", "exclude", "entrances", "courier_access", "outlets", "tactile_paths", "flow_split", "crowd_side", "crowd_density", "links", "removed_walls", "added_walls", "fixed_objects", "object_groups")
 
     @property
     def placements(self) -> dict[str, Placement]:
@@ -297,7 +301,12 @@ class SiteConfig:
         else:
             tactile_geom = None
         facts = place.SiteFacts(tuple(entrances), courier, outlets, tactile_paths=tactile_geom)
-        return cls(str(doc["site"]), str(doc.get("scenario") or SCENARIO), tuple(doc.get("exclude", place.EXCLUDED_ZONES)), facts, tuple(split), side, density, path, links, removed, added, tuple(tactile_list))
+        groups = doc.get("object_groups") or []
+        if any(not isinstance(group, list) or len(group) < 2 for group in groups):
+            raise ValueError(f"{where}object_groups: lists of two or more object names that move together")
+        return cls(
+            str(doc["site"]), str(doc.get("scenario") or SCENARIO), tuple(doc.get("exclude", place.EXCLUDED_ZONES)), facts, tuple(split), side, density, path, links, removed, added, tuple(tactile_list), tuple(str(n) for n in doc.get("fixed_objects") or ()), tuple(tuple(str(n) for n in group) for group in groups)
+        )
 
     @classmethod
     def load(cls, path: Path) -> SiteConfig:
@@ -320,6 +329,8 @@ class SiteConfig:
             "crowd_side": self.crowd_side,
             "crowd_density": None if self.crowd_density is None else attrs.asdict(self.crowd_density),
             "links": [dict(z) for z in self.links],
+            **({"fixed_objects": list(self.fixed_objects)} if self.fixed_objects else {}),
+            **({"object_groups": [list(group) for group in self.object_groups]} if self.object_groups else {}),
             "pins": {name: list(p.pin) for name, p in self.placements.items() if p.pin is not None},
             **({"removed_walls": [w.record() for w in self.removed_walls]} if self.removed_walls else {}),
             **({"added_walls": [w.record() for w in self.added_walls]} if self.added_walls else {}),
