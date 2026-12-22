@@ -8,8 +8,8 @@ from typing import Any
 
 import shapely
 import shapely.affinity
-import shapely.ops
 import yaml
+from shapely.geometry.base import BaseGeometry
 
 HALF = math.pi / 2
 #: zones keep this from the wall line, so two zones meet in a seam twice as wide [m]
@@ -59,14 +59,14 @@ class Plan:
     def obj(self, name: str, model: str, x: float, y: float, yaw: float = 0.0) -> None:
         self.objects.append({"name": name, "model": model, "pose": [round(x, 3), round(y, 3), round(yaw, 5)]})
 
-    def floor(self) -> shapely.Geometry:
+    def floor(self) -> BaseGeometry:
         return shapely.unary_union([shapely.box(*z["rect"]) for z in self.zones])
 
     def walls(self) -> list[list[list[float]]]:
         net = shapely.unary_union([self.floor().boundary] + [shapely.box(*z["rect"]).boundary for z in self.zones if z["walled"]])
         if self.doors:
             net = net.difference(shapely.unary_union([shapely.LineString(d["span"]).buffer(0.02, cap_style="flat") for d in self.doors]))
-        merged = net if isinstance(net, shapely.LineString) else shapely.ops.linemerge(net)
+        merged = net if isinstance(net, shapely.LineString) else shapely.line_merge(net)
         out = []
         for part in getattr(merged, "geoms", [merged]):
             path = [[round(x, 3), round(y, 3)] for x, y in shapely.simplify(part, 0.001).coords]

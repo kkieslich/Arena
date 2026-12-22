@@ -12,12 +12,15 @@ import random
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import attrs
 import yaml
 
 from .plan import HALF, MIN_DOOR_M, THROAT_M, Plan
+
+if TYPE_CHECKING:
+    from ..build import Duration
 
 RULE = Path(__file__).with_name("rule.md")
 CROWD = Path(__file__).with_name("crowd.yaml")
@@ -193,6 +196,13 @@ def layout(family: Family, name: str, rng: random.Random) -> Plan:
     return p
 
 
+def _dwell(d: Duration | None) -> dict[str, float]:
+    """A class's dwell as the mapping a sequence step takes: a bare number is its mean."""
+    if d is None:
+        return {}
+    return {"mean": float(d)} if isinstance(d, (int, float)) else {k: float(v) for k, v in d.items()}
+
+
 def visitor(classes: list[str]) -> str:
     """The agent type that gives the objects their dwell, as `flowedit build` reads it. The reader draws its own people."""
     from ..prefill import load_classes
@@ -201,7 +211,7 @@ def visitor(classes: list[str]) -> str:
     steps = {}
     for c in classes:
         block = table[c].block or {}
-        steps[c] = {"target": block["type"], "interaction": "QUEUE_USE", "duration": dict(table[c].dwell or {}), "satisfies": dict(block["satisfies"])}
+        steps[c] = {"target": block["type"], "interaction": "QUEUE_USE", "duration": _dwell(table[c].dwell), "satisfies": dict(block["satisfies"])}
     needs = {need: {"initial": {"mean": 60.0}, "decay_rate": {"mean": 0.1}} for c in classes for need in (table[c].block or {})["satisfies"]}
     doc = {"name": "visitor", "mode": "behavior_tree", "extends": "adult", "needs": needs, "utility_weights": dict.fromkeys(needs, 1.0), "initial_sequence": "use", "sequences": {"use": {"steps": steps, "then": "use"}}}
     return yaml.safe_dump(doc, sort_keys=False, default_flow_style=None, width=200)
@@ -224,7 +234,7 @@ def place(p: Plan, family: Family, root: Path, rng: random.Random) -> None:
     doors = shapely.union_all([shapely.LineString(d["span"]) for d in p.doors])
     corridors = sorted(n for n in rooms if n.startswith(("corridor", "passage")))
     for cls, low, high in family.needs:
-        block, dwell = table[cls].block or {}, dict(table[cls].dwell or {})
+        block, dwell = table[cls].block or {}, _dwell(table[cls].dwell)
         model = (MEDICAL if family.name in ("clinic", "hospital", "school") else {}).get(cls, MODEL[cls])
         resolve_footprints(site, [model])
         spots_here: list[tuple[float, float]] = []
@@ -343,7 +353,7 @@ def _one(args: tuple[str, str, int, Path]) -> dict[str, Any]:
 def main() -> int:
     from multiprocessing import Pool
 
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     ap.add_argument("out", type=Path)
     ap.add_argument("--rule", type=Path, default=RULE)
     ap.add_argument("--seed", help="another seed than the rule's sha256 (`dev...` only: never part of the pool)")

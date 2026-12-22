@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -90,7 +90,7 @@ class Plane:
         self.dist = dist
         cost = np.where((dist <= INFLATION_M), np.floor(252.0 * np.exp(-COST_SCALING * (dist - INSCRIBED_M))), 0.0)
         factor = 1.0 + COST_WEIGHT * np.clip(cost, 0, 252)
-        ids = np.full(self.trav.shape, -1)
+        ids: np.ndarray = np.full(self.trav.shape, -1)
         ids[self.trav] = np.arange(int(self.trav.sum()))
         rows, cols, vals = [], [], []
         ny, nx = ids.shape
@@ -156,7 +156,7 @@ def wall_mask(p: Plane, rooms: Mapping[str, np.ndarray]) -> np.ndarray:
     import shapely
     from scipy import ndimage as ndi
 
-    labels, n = ndi.label(p.ob, structure=np.ones((3, 3)))
+    labels, n = cast(tuple[np.ndarray, int], ndi.label(p.ob, structure=np.ones((3, 3))))
     sizes = np.bincount(labels.ravel(), minlength=n + 1)
     rr, cc = np.nonzero(p.ob)
     drop = np.zeros(n + 1, dtype=bool)
