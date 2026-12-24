@@ -265,6 +265,7 @@ words a goto as walking directions through the world's doors and openings.
 | `job_timeout`, `job_timeout_per_m` | 300, 5 | seconds a job leg may drive from its start, its waits before a busy dock apart, and a trip to a charger from its dispatch, before it is abandoned and the robot goes home: `job_timeout` plus `job_timeout_per_m` per metre of its route estimate; `job_timeout: 0` for none |
 | `leg_timeout_moving` | true | a job leg past its timeout is abandoned even while the robot moves; `false`: it drives on while it moves and ends once the robot stands at its dock without docking, stands elsewhere (jam rule) or reaches `leg_timeout_cap` (see **Ends**) |
 | `leg_timeout_cap` | 2 | with `leg_timeout_moving: false`: a leg ends at this many times its timeout whatever the robot does; 0 for no cap |
+| `pick` | `fullest` | which free robot a queued job is offered to first: `fullest` battery, `nearest` to the job's first dock, or `fewest` jobs taken this episode (see **Jobs**) |
 
 - Jobs are drawn from `RNG.stream("robots", "fleet")` alone, so a seed releases the same jobs at the same times in
   every world. Released jobs queue until a robot is free.
@@ -275,8 +276,12 @@ words a goto as walking directions through the world's doors and openings.
   approach and the hold, not for the whole drive, and a robot waiting in the walkway before a busy dock is part of
   the traffic. A loaded robot drives straight on to its second dock. Queued jobs go to free robots oldest first,
   whether or not their first dock is busy.
-- **Jobs.** Each tick, queued jobs go to free robots at or above `charge_below`, fullest battery first (a robot whose
-  charge is unknown last). Before a robot takes a job the mode estimates its energy: the straight-line distance from
+- **Jobs.** Each tick, queued jobs go to free robots at or above `charge_below`, in `pick` order, a robot whose charge
+  is unknown last in every order. `fullest` (the default) offers a job to the fullest battery first; robots parked on
+  chargers stay fullest, so with the default they take most jobs, and of equals the first in robot order. `nearest`
+  offers it to the shortest route estimate to the job's first dock (straight line times `detour`), ties by the
+  fullest. `fewest` offers it to the robot that has taken the fewest jobs this episode, ties by the nearest, then the
+  fullest, which spreads the jobs over the fleet. Before a robot takes a job the mode estimates its energy: the straight-line distance from
   the robot to the first dock, on to the second and on to the charger nearest the second, times `detour`, at
   `wh_per_m` (so the reserve is what is left once the robot could be at a charger), plus the robot's standby power
   (the power profile's `static_power_w`) over `load_s + unload_s`. When that would leave less than `reserve` percent

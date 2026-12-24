@@ -31,6 +31,7 @@ CROWD_OFF_KEY = "fleet_parking"
 #: when a robot goes to charge (`charge_rule`), and what a jam on a charging trip does (`charge_jam`)
 CHARGE_RULES = ("threshold", "need")
 CHARGE_JAMS = ("home", "retry")
+PICKS = ("fullest", "nearest", "fewest")
 
 
 @attrs.frozen
@@ -174,6 +175,7 @@ class TM_Fleet(TM_Robots):
     _no_power_s: ParamHandle[float]
     _no_power_rise: ParamHandle[float]
     _keep_crowd_off: ParamHandle[bool]
+    _pick: ParamHandle[str]
 
     def __init__(self, **kwargs: typing.Unpack[TaskModeKwargs]) -> None:
         super().__init__(**kwargs)
@@ -215,6 +217,7 @@ class TM_Fleet(TM_Robots):
         self._no_power_s = self._params.NO_POWER_S
         self._no_power_rise = self._params.NO_POWER_RISE
         self._keep_crowd_off = self._params.KEEP_CROWD_OFF
+        self._pick = self._params.PICK
 
         self._chargers: list[str] = []
         self._xy: dict[str, tuple[float, float]] = {}
@@ -251,6 +254,7 @@ class TM_Fleet(TM_Robots):
         self._soc_next = math.inf  # when the next line of soc_log is due
         self._need_for: dict[int, str] = {}  # job index -> the robot that charges because no free robot could take it (one_need_charge)
         self._start_check: set[str] = set()  # robots whose start charge charge_at_start has not looked at yet
+        self._taken: dict[str, int] = {}  # robot -> jobs it has taken this episode, for `pick` fewest
 
     async def reset(self) -> ResetPlan:
         plan = await super().reset()
@@ -276,6 +280,8 @@ class TM_Fleet(TM_Robots):
             docks = (self._loading.value, self._locker.value)
         if self._charge_rule.value not in CHARGE_RULES or self._charge_jam.value not in CHARGE_JAMS:
             raise ValueError(f"task.fleet.charge_rule is one of {', '.join(CHARGE_RULES)} and task.fleet.charge_jam one of {', '.join(CHARGE_JAMS)}, not {self._charge_rule.value!r} and {self._charge_jam.value!r}")
+        if self._pick.value not in PICKS:
+            raise ValueError(f"task.fleet.pick is one of {', '.join(PICKS)}, not {self._pick.value!r}")
         if set(docks) & set(homes):
             raise ValueError(f"task.fleet.homes names {sorted(set(docks) & set(homes))}, where jobs load and unload")
         if self._charge_below.value > self._charge_until.value:
@@ -314,6 +320,7 @@ class TM_Fleet(TM_Robots):
         self._tracks, self._home_tracks, self._home_jammed, self._jams = {}, set(), {}, itertools.count()
         self._overdue = {}
         self._need_for = {}
+        self._taken = dict.fromkeys(self._home, 0)
         self._start_check = {name for name, home in self._home.items() if home in self._chargers} if self._charge_at_start.value else set()
         for robot in robots:
             start = robot.resolve_target(GoToPhase(target=self._home[robot.name])).pose
@@ -337,7 +344,7 @@ class TM_Fleet(TM_Robots):
         return plan
 
     async def tick(self, ended: Mapping[str, PhaseState], assigned: Collection[str]) -> None:
-        """Release due jobs; follow each robot's leg, charge, timeout and jam; let robots that reach a dock's approach take it or hold in place before it, longest waiting first; give queued jobs to free robots, fullest first, send robots to chargers, lowest first, top up free robots at chargers whose holders are away, and send the rest home."""
+        """Release due jobs, follow each robot's leg, charge, timeout and jam, and let robots that reach a dock's approach take it or hold in place before it, longest waiting first. Give queued jobs to free robots in `pick` order, send robots to chargers, lowest first, top up free robots at chargers whose holders are away, and send the rest home."""
         now = self.node.sim_time.to_seconds() - self._t0
         while self._next.release_s <= now:
             job = self._next
@@ -473,11 +480,11 @@ class TM_Fleet(TM_Robots):
                 self._logger.info(f"{name} waits for {dock}, held by {self._docks.get(dock, 'a robot before it')}, {now:.1f} s")
 
     async def _hand_out_jobs(self, now: float) -> None:
-        """Give each queued job, oldest first, to the fullest free robot whose battery the job would leave at `reserve` or more; a fuller robot it would leave below goes to charge first, unless it is charged to `charge_until` already. With `one_need_charge` only the fullest robot that cannot take the job goes to charge, once per job, and only when no free robot can take it; the job waits."""
+        """Give each queued job, oldest first, to the first free robot in `pick` order whose battery the job would leave at `reserve` or more. A robot before it that the job would leave below goes to charge first, unless it is charged to `charge_until` already. With `one_need_charge` only the fullest robot that cannot take the job goes to charge, once per job, and only when no free robot can take it, and the job waits."""
         for job in list(self._queue):
             docks = self._docks_of(job)
             short: list[tuple[str, float, float]] = []
-            for name in self._takers():
+            for name in self._takers(docks[0]):
                 energy_wh, left = self._job_energy(name, job, docks)
                 soc = self._soc(name)
                 if left is not None and left < self._reserve.value and soc is not None and soc < self._charge_until.value:
@@ -492,6 +499,7 @@ class TM_Fleet(TM_Robots):
                     del self._run[name]
                     break
                 self._queue.remove(job)
+                self._taken[name] += 1
                 self._logger.info(f"{name} takes {job.kind} {job.index}, {energy_wh:.2f} Wh, {now:.1f} s")
                 self._note(f"job.{job.index}.robot", name)
                 self._note(f"job.{job.index}.assigned", _s(now))
@@ -500,7 +508,7 @@ class TM_Fleet(TM_Robots):
                 break
             else:
                 if short and job.index not in self._need_for:
-                    name, energy_wh, left = short[0]
+                    name, energy_wh, left = max(short, key=lambda entry: self._soc(entry[0]) or 0.0)
                     self._logger.info(f"no free robot can take {job.kind} {job.index}: the fullest, {name}, needs {energy_wh:.2f} Wh and would keep {left:.1f} %, it charges first")
                     self._queue_charge(name, f"job {job.index}", now)
                     self._need_for[job.index] = name
@@ -520,12 +528,23 @@ class TM_Fleet(TM_Robots):
         self._note(f"charge.{charge}.outcome", "withdrawn")
         self._note(f"charge.{charge}.reason", f"job {index} taken by {taker}")
 
-    def _takers(self) -> list[str]:
-        """Free robots that may take a job, fullest battery first, those whose charge is unknown last."""
+    def _takers(self, dock: str) -> list[str]:
+        """Free robots that may take a job whose first dock is `dock`, in `pick` order, those whose charge is unknown last."""
         idle = [name for name, state in self._state.items() if state in (_State.PARKED, _State.FREE) and name not in self._charge_queue]
         if not self._by_need:
             idle = [name for name in idle if (soc := self._soc(name)) is None or soc >= self._charge_below.value]
-        return sorted(idle, key=lambda name: (self._soc(name) is None, -(self._soc(name) or 0.0)))
+
+        def key(name: str) -> tuple[bool, float, float, float]:
+            soc = self._soc(name)
+            fullest = -(soc or 0.0)
+            if self._pick.value == "fullest":
+                return (soc is None, fullest, 0.0, 0.0)
+            route_m = math.dist(self._where(name), self._xy[dock]) * self._detour.value
+            if self._pick.value == "nearest":
+                return (soc is None, route_m, fullest, 0.0)
+            return (soc is None, float(self._taken[name]), route_m, fullest)
+
+        return sorted(idle, key=key)
 
     @property
     def _by_need(self) -> bool:

@@ -90,6 +90,11 @@ class FleetParams(ParamGroup):
         "Walkers route round the robots' parking spots: the dock of each robot's home and of every charger is walled off for the crowd simulator alone (the robots' map and planners stay as they are), so a walker never walks into a parking spot or stops at a robot parked there. false: the crowd treats them as free floor.",
     )
     JOB_TIMEOUT_PER_M = Param[float]("job_timeout_per_m", 5.0, "Seconds the timeout grows by per metre of the route estimate (straight line times detour): from where a job leg starts to its dock, to the charger for a charging trip.", constraint=Range(0.0, 3600.0))
+    PICK = Param[str](
+        "pick",
+        "fullest",
+        "Which free robot a queued job is offered to first. fullest: the fullest battery. nearest: the shortest route estimate to the job's first dock (straight line times detour), ties by the fullest. fewest: the fewest jobs taken this episode, ties by the nearest, then the fullest. A robot whose charge is unknown comes last in every order; the reserve check applies to each robot it is offered to.",
+    )
 
 
 @ROBOTS_MODES.register(Modes.TM_Robots.FLEET, namespace=_NS, schema=FleetParams)
