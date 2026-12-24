@@ -266,6 +266,7 @@ words a goto as walking directions through the world's doors and openings.
 | `leg_timeout_moving` | true | a job leg past its timeout is abandoned even while the robot moves; `false`: it drives on while it moves and ends once the robot stands at its dock without docking, stands elsewhere (jam rule) or reaches `leg_timeout_cap` (see **Ends**) |
 | `leg_timeout_cap` | 2 | with `leg_timeout_moving: false`: a leg ends at this many times its timeout whatever the robot does; 0 for no cap |
 | `pick` | `fullest` | which free robot a queued job is offered to first: `fullest` battery, `nearest` to the job's first dock, or `fewest` jobs taken this episode (see **Jobs**) |
+| `stuck_s` | 0 | the job guard: a free robot away from its home must have moved `jam_progress_m` within this many seconds to take a job (see **Stuck robots**); 0 turns it off |
 
 - Jobs are drawn from `RNG.stream("robots", "fleet")` alone, so a seed releases the same jobs at the same times in
   every world. Released jobs queue until a robot is free.
@@ -328,6 +329,14 @@ words a goto as walking directions through the world's doors and openings.
   where it stood after the reset, or the trip ends (so a home that stays blocked gives one row, not one a minute). Without this
   a robot whose navigation died on a leg that timed out stood where it was until its next job. Robots parked at their
   home (arrived), holding before a dock or a charger, running a task from outside, or stopped at 0 % are not watched.
+- **Stuck robots** (`stuck_s`). A robot on its way home is free, and the jam rule resets one that stands there only
+  after `jam_window_s`, so a robot whose navigation died where a job ended (Stage 1's locker_2 trap: no plan after
+  unloading) took the next job, which then jammed in turn. With `stuck_s` above 0 a free robot away from its home takes a job only if it has moved
+  `jam_progress_m` within the last `stuck_s` seconds: one just off a job, a charge or a task from outside takes the
+  next only once it has moved that far on its way home, or is home. A robot is home when it is parked there (arrived)
+  or within `jam_goal_m` of it. One that stands the whole window is stuck (`stuck.<k>`, a warning) and takes no job until
+  it has moved on or is home; the jam rule's reset on its way home (`jam_home`) brings it home and resets its
+  navigation. A tick without the robot's pose decides nothing. Charging trips and top-ups are not affected.
 - **Charging.** Free robots under `charge_below` join the charger queue and wait at their home. Queued robots go to
   a charger lowest battery first (ties by queue time, then name): a robot parked on its charger home charges there,
   any other takes, in this order, a charger whose holder is away (on a job, or freed), one whose holder yields, or one
@@ -397,6 +406,8 @@ with 3 decimals; battery charges are percent with 2.
 | `jam.<k>.trip` | `home` for a robot jammed on its way home (`jam_home`): no job or charge ended |
 | `jam.<k>.action` | `retry` for a charging trip that goes on to its charger (`charge_jam: retry`); `reset` for a trip home whose home had no free cell: the navigation was reset where the robot stood, no teleport |
 | `jam.<k>.robot_m` | the distance to the nearest other robot then (a robot-robot jam is one within a robot's length) |
+| `stuck.<k>.robot`, `stuck.<k>.at` | with `stuck_s`: a free robot that stood `stuck_s` away from its home, and when |
+| `stuck.<k>.ended` | when it had moved on, was home or had left the free robots (a job is not among them) |
 
 `<i>` is the job's index in the stream, `<n>`, `<m>` and `<k>` count from 0 per episode. A job without `ended` was still
 queued or running when the episode ended; a job without `robot` was never assigned. For the robot service measures (kkieslich/arena-evaluation `evaluation infra`, its metrics README): task time T is the restricted mean of `ended - released` up to a horizon fixed per study, from the Kaplan-Meier estimate over the jobs released after the warm-up, a job not completed (open at the episode end, failed or abandoned) censored at its elapsed time, so the slow jobs an episode cuts off still count; success rate is completed jobs over ended ones; charger queue time is `dispatched - queued`; tasks per hour count completed jobs per hour of `ended`; the premise check's fleet capacity is the robots times 3600 over the busy time per completed job plus the time out of service per completed job, counting each `charged` charge from `dispatched` to `ended` and each top-up's trip from `dispatched` to `started` (to `ended` for one abandoned on its way). The mode also logs each release, assignment, end, refusal, charge and empty battery at info or warning level.

@@ -1662,6 +1662,63 @@ def test_fleet_offers_a_job_to_a_robot_whose_charge_is_unknown_last_in_every_pic
         assert record.log["job.0.robot"] == taker
 
 
+@pytest.mark.parametrize(("stuck_s", "taker"), [(0.0, "r1"), (10.0, "r0")])
+def test_fleet_gives_no_job_to_a_free_robot_standing_away_from_its_home_and_logs_it_stuck(stuck_s: float, taker: str) -> None:
+    mode, managers, node, record = _fleet(job_list=["1 delivery locker_1", "30 delivery locker_1", "40 delivery locker_1"], stuck_s=stuck_s, top_up=False)
+    asyncio.run(mode.reset())
+    _socs(managers, r0=50.0, r1=90.0, r2=50.0, r3=50.0)
+    for name, (x, y) in (("r0", (0.5, 0.5)), ("r1", LOADING_XY), ("r2", (1.0, 3.0)), ("r3", (4.0, 3.0))):
+        managers[name].pose = _pose(x, y)
+    _at(node, 1.0)
+    _tick(mode)
+    assert record.log["job.0.robot"] == "r1"
+    managers["r1"].pose = _pose(*LOCKER_XY)
+    _complete_job(mode, node, "r1", 10.0)
+    assert record.log["job.0.outcome"] == "completed" and _phase_text(managers["r1"]) == "park at bay_2"
+    # it got no plan after unloading (Stage 1's locker_2 trap): it stands at the locker, 5.1 m from its home
+    for t in (15.0, 21.0, 30.0):
+        _at(node, t)
+        _tick(mode)
+    assert record.log["job.1.robot"] == taker
+    if not stuck_s:
+        assert not any(field.startswith("stuck.") for field in record.log)
+        return
+    assert (record.log["stuck.0.robot"], record.log["stuck.0.at"]) == ("r1", "21.001") and "stuck.0.ended" not in record.log
+    assert any(level == "warning" and line.startswith("r1 stands 5.1 m from its home bay_2") for level, line in record.lines)
+    managers["r1"].pose = _pose(LOCKER_XY[0] - 0.6, LOCKER_XY[1])
+    _at(node, 40.0)
+    _tick(mode)
+    assert record.log["stuck.0.ended"] == "40.001" and record.log["job.2.robot"] == "r1"
+
+
+@pytest.mark.parametrize(("stuck_s", "assigned"), [(0.0, "10.001"), (10.0, "11.001")])
+def test_fleet_gives_a_robot_off_a_job_the_next_one_only_once_it_has_moved_on_its_way_home(stuck_s: float, assigned: str) -> None:
+    mode, managers, node, record = _fleet(job_list=["1 delivery locker_1", "5 delivery locker_1"], stuck_s=stuck_s, top_up=False)
+    asyncio.run(mode.reset())
+    _socs(managers, r0=50.0, r1=90.0, r2=50.0, r3=50.0)
+    managers["r1"].pose = _pose(*LOADING_XY)
+    _at(node, 1.0)
+    _tick(mode, {}, ("r0", "r2", "r3"))
+    assert record.log["job.0.robot"] == "r1"
+    _tick(mode)
+    _tick(mode, {"r1": _met()})
+    managers["r1"].pose = _pose(*LOCKER_XY)
+    _at(node, 5.0)
+    _tick(mode)
+    assert "job.1.robot" not in record.log
+    # unloaded with job 1 queued: with the guard it heads home first and takes job 1 once it has moved jam_progress_m
+    _at(node, 10.0)
+    _tick(mode, {"r1": _met()})
+    assert record.log["job.0.outcome"] == "completed"
+    if stuck_s:
+        assert "job.1.robot" not in record.log and _phase_text(managers["r1"]) == "park at bay_2"
+    managers["r1"].pose = _pose(LOCKER_XY[0] - 0.6, LOCKER_XY[1])
+    _at(node, 11.0)
+    _tick(mode)
+    assert (record.log["job.1.robot"], record.log["job.1.assigned"]) == ("r1", assigned)
+    assert not any(field.startswith("stuck.") for field in record.log)
+
+
 def test_fleet_a_jammed_charging_trip_goes_on_to_its_charger_when_jams_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     mode, managers, node, record = _fleet(monkeypatch, jobs="", homes=["bay_1", "bay_2", "bay_3", "bay_4"], charge_jam="retry", job_timeout=400.0, job_timeout_per_m=0.0)
     asyncio.run(mode.reset())
