@@ -31,6 +31,7 @@ CROWD_OFF_KEY = "fleet_parking"
 #: when a robot goes to charge (`charge_rule`), and what a jam on a charging trip does (`charge_jam`)
 CHARGE_RULES = ("threshold", "need")
 CHARGE_JAMS = ("home", "retry")
+PICKS = ("fullest", "nearest", "fewest")
 
 
 @attrs.frozen
@@ -174,6 +175,8 @@ class TM_Fleet(TM_Robots):
     _no_power_s: ParamHandle[float]
     _no_power_rise: ParamHandle[float]
     _keep_crowd_off: ParamHandle[bool]
+    _pick: ParamHandle[str]
+    _stuck_s: ParamHandle[float]
 
     def __init__(self, **kwargs: typing.Unpack[TaskModeKwargs]) -> None:
         super().__init__(**kwargs)
@@ -215,6 +218,8 @@ class TM_Fleet(TM_Robots):
         self._no_power_s = self._params.NO_POWER_S
         self._no_power_rise = self._params.NO_POWER_RISE
         self._keep_crowd_off = self._params.KEEP_CROWD_OFF
+        self._pick = self._params.PICK
+        self._stuck_s = self._params.STUCK_S
 
         self._chargers: list[str] = []
         self._xy: dict[str, tuple[float, float]] = {}
@@ -251,6 +256,11 @@ class TM_Fleet(TM_Robots):
         self._soc_next = math.inf  # when the next line of soc_log is due
         self._need_for: dict[int, str] = {}  # job index -> the robot that charges because no free robot could take it (one_need_charge)
         self._start_check: set[str] = set()  # robots whose start charge charge_at_start has not looked at yet
+        self._taken: dict[str, int] = {}  # robot -> jobs it has taken this episode, for `pick` fewest
+        self._moves: dict[str, deque[tuple[float, float, float]]] = {}  # free robot away from its home -> its positions over the last stuck_s
+        self._standing: set[str] = set()  # free robots away from their home that have not moved jam_progress_m within stuck_s: they take no job
+        self._stuck: dict[str, int] = {}  # robot that stood stuck_s away from its home -> its index in the stuck table, until it moves on or is home
+        self._stucks = itertools.count()
 
     async def reset(self) -> ResetPlan:
         plan = await super().reset()
@@ -276,6 +286,8 @@ class TM_Fleet(TM_Robots):
             docks = (self._loading.value, self._locker.value)
         if self._charge_rule.value not in CHARGE_RULES or self._charge_jam.value not in CHARGE_JAMS:
             raise ValueError(f"task.fleet.charge_rule is one of {', '.join(CHARGE_RULES)} and task.fleet.charge_jam one of {', '.join(CHARGE_JAMS)}, not {self._charge_rule.value!r} and {self._charge_jam.value!r}")
+        if self._pick.value not in PICKS:
+            raise ValueError(f"task.fleet.pick is one of {', '.join(PICKS)}, not {self._pick.value!r}")
         if set(docks) & set(homes):
             raise ValueError(f"task.fleet.homes names {sorted(set(docks) & set(homes))}, where jobs load and unload")
         if self._charge_below.value > self._charge_until.value:
@@ -314,6 +326,8 @@ class TM_Fleet(TM_Robots):
         self._tracks, self._home_tracks, self._home_jammed, self._jams = {}, set(), {}, itertools.count()
         self._overdue = {}
         self._need_for = {}
+        self._taken = dict.fromkeys(self._home, 0)
+        self._moves, self._standing, self._stuck, self._stucks = {}, set(), {}, itertools.count()
         self._start_check = {name for name, home in self._home.items() if home in self._chargers} if self._charge_at_start.value else set()
         for robot in robots:
             start = robot.resolve_target(GoToPhase(target=self._home[robot.name])).pose
@@ -337,7 +351,7 @@ class TM_Fleet(TM_Robots):
         return plan
 
     async def tick(self, ended: Mapping[str, PhaseState], assigned: Collection[str]) -> None:
-        """Release due jobs; follow each robot's leg, charge, timeout and jam; let robots that reach a dock's approach take it or hold in place before it, longest waiting first; give queued jobs to free robots, fullest first, send robots to chargers, lowest first, top up free robots at chargers whose holders are away, and send the rest home."""
+        """Release due jobs, follow each robot's leg, charge, timeout and jam, and let robots that reach a dock's approach take it or hold in place before it, longest waiting first. Give queued jobs to free robots in `pick` order, those standing away from their home apart (`stuck_s`), send robots to chargers, lowest first, top up free robots at chargers whose holders are away, and send the rest home."""
         now = self.node.sim_time.to_seconds() - self._t0
         while self._next.release_s <= now:
             job = self._next
@@ -380,6 +394,7 @@ class TM_Fleet(TM_Robots):
         await self._watch_jams(now)
         await self._watch_docks(now)
 
+        self._watch_stuck(now)
         await self._hand_out_jobs(now)
         await self._send_to_chargers(now)
         await self._top_up_robots(now)
@@ -473,11 +488,11 @@ class TM_Fleet(TM_Robots):
                 self._logger.info(f"{name} waits for {dock}, held by {self._docks.get(dock, 'a robot before it')}, {now:.1f} s")
 
     async def _hand_out_jobs(self, now: float) -> None:
-        """Give each queued job, oldest first, to the fullest free robot whose battery the job would leave at `reserve` or more; a fuller robot it would leave below goes to charge first, unless it is charged to `charge_until` already. With `one_need_charge` only the fullest robot that cannot take the job goes to charge, once per job, and only when no free robot can take it; the job waits."""
+        """Give each queued job, oldest first, to the first free robot in `pick` order whose battery the job would leave at `reserve` or more. A robot before it that the job would leave below goes to charge first, unless it is charged to `charge_until` already. With `one_need_charge` only the fullest robot that cannot take the job goes to charge, once per job, and only when no free robot can take it, and the job waits."""
         for job in list(self._queue):
             docks = self._docks_of(job)
             short: list[tuple[str, float, float]] = []
-            for name in self._takers():
+            for name in self._takers(docks[0]):
                 energy_wh, left = self._job_energy(name, job, docks)
                 soc = self._soc(name)
                 if left is not None and left < self._reserve.value and soc is not None and soc < self._charge_until.value:
@@ -492,6 +507,7 @@ class TM_Fleet(TM_Robots):
                     del self._run[name]
                     break
                 self._queue.remove(job)
+                self._taken[name] += 1
                 self._logger.info(f"{name} takes {job.kind} {job.index}, {energy_wh:.2f} Wh, {now:.1f} s")
                 self._note(f"job.{job.index}.robot", name)
                 self._note(f"job.{job.index}.assigned", _s(now))
@@ -500,7 +516,7 @@ class TM_Fleet(TM_Robots):
                 break
             else:
                 if short and job.index not in self._need_for:
-                    name, energy_wh, left = short[0]
+                    name, energy_wh, left = max(short, key=lambda entry: self._soc(entry[0]) or 0.0)
                     self._logger.info(f"no free robot can take {job.kind} {job.index}: the fullest, {name}, needs {energy_wh:.2f} Wh and would keep {left:.1f} %, it charges first")
                     self._queue_charge(name, f"job {job.index}", now)
                     self._need_for[job.index] = name
@@ -520,12 +536,23 @@ class TM_Fleet(TM_Robots):
         self._note(f"charge.{charge}.outcome", "withdrawn")
         self._note(f"charge.{charge}.reason", f"job {index} taken by {taker}")
 
-    def _takers(self) -> list[str]:
-        """Free robots that may take a job, fullest battery first, those whose charge is unknown last."""
-        idle = [name for name, state in self._state.items() if state in (_State.PARKED, _State.FREE) and name not in self._charge_queue]
+    def _takers(self, dock: str) -> list[str]:
+        """Free robots that may take a job whose first dock is `dock`, in `pick` order, those whose charge is unknown last, none standing away from its home (`stuck_s`)."""
+        idle = [name for name, state in self._state.items() if state in (_State.PARKED, _State.FREE) and name not in self._charge_queue and name not in self._standing]
         if not self._by_need:
             idle = [name for name in idle if (soc := self._soc(name)) is None or soc >= self._charge_below.value]
-        return sorted(idle, key=lambda name: (self._soc(name) is None, -(self._soc(name) or 0.0)))
+
+        def key(name: str) -> tuple[bool, float, float, float]:
+            soc = self._soc(name)
+            fullest = -(soc or 0.0)
+            if self._pick.value == "fullest":
+                return (soc is None, fullest, 0.0, 0.0)
+            route_m = math.dist(self._where(name), self._xy[dock]) * self._detour.value
+            if self._pick.value == "nearest":
+                return (soc is None, route_m, fullest, 0.0)
+            return (soc is None, float(self._taken[name]), route_m, fullest)
+
+        return sorted(idle, key=key)
 
     @property
     def _by_need(self) -> bool:
@@ -1232,6 +1259,49 @@ class TM_Fleet(TM_Robots):
         await robot.reset_navigation()
         done = f"reset to {target}" if home is not None else "its navigation reset where it stands"
         self._logger.warning(f"{name} jammed on its way home to {target}: under {self._jam_progress_m.value:g} m in {self._jam_window_s.value:g} s, {done}, {now:.1f} s")
+
+    def _watch_stuck(self, now: float) -> None:
+        """`stuck_s`: a free robot away from its home that has not moved `jam_progress_m` within the last `stuck_s` seconds takes no job (`_takers`), and one that stood the whole window is logged stuck (`stuck.<k>`) until it moves on, is home or leaves the free robots."""
+        window = self._stuck_s.value
+        if window <= 0.0:
+            return
+        for name, state in self._state.items():
+            if state not in (_State.PARKED, _State.FREE) or self._home_reached(name):
+                self._moves.pop(name, None)
+                self._standing.discard(name)
+                self._end_stuck(name, now)
+                continue
+            if self._ctx.robots[name].pose is None:
+                continue
+            x, y = self._where(name)
+            track = self._moves.setdefault(name, deque())
+            track.append((now, x, y))
+            while len(track) > 1 and now - track[1][0] >= window:
+                track.popleft()
+            t0, x0, y0 = track[0]
+            if any(math.dist((x0, y0), (px, py)) >= self._jam_progress_m.value for _, px, py in track):
+                self._standing.discard(name)
+                self._end_stuck(name, now)
+                continue
+            self._standing.add(name)
+            if now - t0 >= window and name not in self._stuck:
+                index = next(self._stucks)
+                self._stuck[name] = index
+                self._note(f"stuck.{index}.robot", name)
+                self._note(f"stuck.{index}.at", _s(now))
+                home = self._home[name]
+                self._logger.warning(f"{name} stands {math.dist((x, y), self._xy[home]):.1f} m from its home {home}: under {self._jam_progress_m.value:g} m in {window:g} s, it takes no job until it moves on or is home, {now:.1f} s")
+
+    def _home_reached(self, name: str) -> bool:
+        if self._state[name] is _State.PARKED and name in self._arrived:
+            return True
+        return self._ctx.robots[name].pose is not None and math.dist(self._where(name), self._xy[self._home[name]]) <= self._jam_goal_m.value
+
+    def _end_stuck(self, name: str, now: float) -> None:
+        index = self._stuck.pop(name, None)
+        if index is not None:
+            self._note(f"stuck.{index}.ended", _s(now))
+            self._logger.info(f"{name} is no longer stuck, {now:.1f} s")
 
     # OUTSIDE TASKS AND PLUMBING
 
